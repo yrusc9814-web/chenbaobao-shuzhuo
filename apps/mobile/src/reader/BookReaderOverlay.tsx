@@ -53,11 +53,13 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import {
-  colors,
+  darkColors,
+  lightColors,
   radii,
   readerPaperThemes,
   SansText,
   SerifText,
+  useTheme,
   type ReaderPaperKey,
   type ReaderPaperTheme,
 } from '../theme';
@@ -122,6 +124,8 @@ import {
   clampParagraphIndex,
   clampReaderFontSize,
   resolveChapterSlotIndex,
+  resolveEffectiveReaderPaperTheme,
+  resolvePaperThemeOnAppDarkChange,
   resolveReaderEntry,
   resolveReaderProgressAnchors,
   stepReaderFontSize,
@@ -557,6 +561,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     ref,
   ) {
     const insets = useSafeAreaInsets();
+    const { colors: appColors, isDark: isAppDark } = useTheme();
     const reduceMotion = useEffectiveReducedMotion();
     const chapters = session.chapters;
     const entry = useMemo(
@@ -589,7 +594,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [chapterSlot, setChapterSlot] = useState(initialChapterSlot);
     const [paragraphIndex, setParagraphIndex] = useState(initialParagraphIndex);
     const [panel, setPanel] = useState<ReaderPanel>('none');
-    const [paperKey, setPaperKey] = useState<ReaderPaperKey>(session.preferences.paperTheme);
+    /** 同步初始化纸色与手动覆盖状态，避免深色模式首帧闪白。 */
+    const initialHasManualPaperOverride = session.hasPersistedPaperTheme === true;
+    const initialPaperKey = resolveEffectiveReaderPaperTheme({
+      savedPaperTheme: session.preferences.paperTheme,
+      hasManualPaperOverride: initialHasManualPaperOverride,
+      isAppDark,
+    });
+    const [paperKey, setPaperKey] = useState<ReaderPaperKey>(initialPaperKey);
     const [fontSize, setFontSize] = useState(() => clampReaderFontSize(session.preferences.fontSize));
     const [bodyFonts, setBodyFonts] = useState(INITIAL_READER_FONTS);
     /**
@@ -789,7 +801,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     });
     /** 卸载兜底 flush 用的稳定引用（卸载清理里不能依赖 useCallback 的最新绑定）。 */
     const flushSecondsRef = useRef<() => Promise<void>>(async () => {});
-    const paperKeyRef = useRef(paperKey);
+    const paperKeyRef = useRef(initialPaperKey);
+    /** 当前阅读器会话是否已由用户在 Aa 面板手动选择过纸色（手动锁定后不被全局深色覆盖）。 */
+    const hasManualPaperOverrideRef = useRef(initialHasManualPaperOverride);
+    const autoAppliedNightRef = useRef(
+      !initialHasManualPaperOverride && isAppDark && initialPaperKey === 'night',
+    );
+    const prevAppDarkRef = useRef(isAppDark);
     const modeRef = useRef(mode);
     /** 打开时的轮次快照：reset 成功后立即递增，任何残余写入都会被服务层拒绝。 */
     const epochRef = useRef(session.progress.resetEpoch);
@@ -1575,7 +1593,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     // 打开即把持久化纸色同步给宿主（StatusBar 联动），不等用户首次切换。
     useEffect(() => {
       onPaperThemeChange?.(paperKeyRef.current);
-    }, [onPaperThemeChange]);
+    }, [onPaperThemeChange, session]);
 
     /* ---------------- 纸色交叉淡化（单层纯色覆盖，绝不复制列表） ---------------- */
     const departingOpacity = useSharedValue(0);
@@ -1593,12 +1611,25 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       setDepartingPaper(null);
     }, []);
 
-    const switchPaper = useCallback(
-      (nextKey: ReaderPaperKey) => {
+    const applyPaperTheme = useCallback(
+      (
+        nextKey: ReaderPaperKey,
+        options: { readonly persist: boolean; readonly animate?: boolean },
+      ) => {
         const currentKey = paperKeyRef.current;
         if (nextKey === currentKey) {
+          onPaperThemeChange?.(nextKey);
+          if (options.persist) {
+            const driver = getMobileDatabase();
+            if (driver !== null) {
+              void saveReaderPreferences(driver, { paperTheme: nextKey }).catch(() => {
+                // 偏好写入失败不打断阅读：下一次切换会再次尝试。
+              });
+            }
+          }
           return;
         }
+        const shouldAnimate = options.animate !== false;
         crossfadeGenerationRef.current += 1;
         const gen = crossfadeGenerationRef.current;
         if (crossfadeTimerRef.current !== null) {
@@ -1606,40 +1637,80 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           crossfadeTimerRef.current = null;
         }
         cancelAnimation(departingOpacity);
-        departingOpacity.value = 1;
-        setDepartingPaper(readerPaperThemes[currentKey]);
+        if (shouldAnimate) {
+          departingOpacity.value = 1;
+          setDepartingPaper(readerPaperThemes[currentKey]);
+        } else {
+          departingOpacity.value = 0;
+          setDepartingPaper(null);
+        }
         setPaperKey(nextKey);
         paperKeyRef.current = nextKey;
-        const duration = reduceMotion ? REDUCED_MOTION_DURATION_MS : CROSSFADE_MS;
-        crossfadeTimerRef.current = setTimeout(() => {
-          clearDepartingForGen(gen);
-        }, duration + 80);
-        requestAnimationFrame(() => {
-          if (!mountedRef.current || gen !== crossfadeGenerationRef.current) {
-            return;
-          }
-          departingOpacity.value = withTiming(
-            0,
-            { duration, easing: Easing.out(Easing.quad) },
-            (finished) => {
-              'worklet';
-              if (!finished) {
-                return;
-              }
-              runOnJS(clearDepartingForGen)(gen);
-            },
-          );
-        });
-        onPaperThemeChange?.(nextKey);
-        const driver = getMobileDatabase();
-        if (driver !== null) {
-          void saveReaderPreferences(driver, { paperTheme: nextKey }).catch(() => {
-            // 偏好写入失败不打断阅读：下一次切换会再次尝试。
+        if (shouldAnimate) {
+          const duration = reduceMotion ? REDUCED_MOTION_DURATION_MS : CROSSFADE_MS;
+          crossfadeTimerRef.current = setTimeout(() => {
+            clearDepartingForGen(gen);
+          }, duration + 80);
+          requestAnimationFrame(() => {
+            if (!mountedRef.current || gen !== crossfadeGenerationRef.current) {
+              return;
+            }
+            departingOpacity.value = withTiming(
+              0,
+              { duration, easing: Easing.out(Easing.quad) },
+              (finished) => {
+                'worklet';
+                if (!finished) {
+                  return;
+                }
+                runOnJS(clearDepartingForGen)(gen);
+              },
+            );
           });
+        }
+        onPaperThemeChange?.(nextKey);
+        if (options.persist) {
+          const driver = getMobileDatabase();
+          if (driver !== null) {
+            void saveReaderPreferences(driver, { paperTheme: nextKey }).catch(() => {
+              // 偏好写入失败不打断阅读：下一次切换会再次尝试。
+            });
+          }
         }
       },
       [clearDepartingForGen, departingOpacity, onPaperThemeChange, reduceMotion],
     );
+
+    const switchPaper = useCallback(
+      (nextKey: ReaderPaperKey) => {
+        hasManualPaperOverrideRef.current = true;
+        autoAppliedNightRef.current = false;
+        applyPaperTheme(nextKey, { persist: true, animate: true });
+      },
+      [applyPaperTheme],
+    );
+
+    // 运行中全局深浅色切换：未手动锁死纸色时支持浅切深与深切浅双向联动。
+    useEffect(() => {
+      const prevIsDark = prevAppDarkRef.current;
+      prevAppDarkRef.current = isAppDark;
+      const nextKey = resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: paperKeyRef.current,
+        fallbackPaperTheme: session.preferences.paperTheme,
+        hasManualPaperOverride: hasManualPaperOverrideRef.current,
+        autoAppliedNight: autoAppliedNightRef.current,
+        prevIsDark,
+        nextIsDark: isAppDark,
+      });
+      if (nextKey !== paperKeyRef.current) {
+        if (!prevIsDark && isAppDark && !hasManualPaperOverrideRef.current && nextKey === 'night') {
+          autoAppliedNightRef.current = true;
+        } else if (prevIsDark && !isAppDark && !hasManualPaperOverrideRef.current) {
+          autoAppliedNightRef.current = false;
+        }
+        applyPaperTheme(nextKey, { persist: false, animate: true });
+      }
+    }, [applyPaperTheme, isAppDark, session.preferences.paperTheme]);
 
     const departingStyle = useAnimatedStyle(() => ({ opacity: departingOpacity.value }));
 
@@ -2723,8 +2794,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             ? ''
             : (highlight.notes.find((note) => note.source === 'ai_companion')?.body ?? '');
         const well =
-          paperTheme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
-        const markerColor = paperTheme.key === 'night' ? paperTheme.ink2 : colors.done;
+          paperTheme.key === 'night' ? 'rgba(234,228,215,0.08)' : lightColors.wash;
+        const markerColor = paperTheme.key === 'night' ? paperTheme.ink2 : lightColors.done;
+        const warningColor =
+          paperTheme.key === 'night' ? darkColors.warning : lightColors.warning;
 
         const body = (
           <View
@@ -2745,7 +2818,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 pointerEvents="none"
                 style={[
                   styles.paragraphMarker,
-                  { backgroundColor: isEvidenceTarget ? colors.warning : markerColor },
+                  { backgroundColor: isEvidenceTarget ? warningColor : markerColor },
                 ]}
               />
             )}
@@ -2936,7 +3009,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 {
                   borderColor: paperTheme.hairline,
                   backgroundColor:
-                    paperTheme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash,
+                    paperTheme.key === 'night' ? 'rgba(234,228,215,0.08)' : lightColors.wash,
                 },
                 pressed ? styles.pressed : null,
               ]}
@@ -3142,7 +3215,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               styles.evidenceBar,
               {
                 backgroundColor:
-                  paperTheme.key === 'night' ? 'rgba(234,228,215,0.10)' : colors.wash,
+                  paperTheme.key === 'night' ? 'rgba(234,228,215,0.10)' : lightColors.wash,
                 borderBottomColor: paperTheme.hairline,
               },
               pressed ? styles.pressed : null,
@@ -3248,7 +3321,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="收起面板"
-              style={[styles.scrim, { backgroundColor: colors.ink, opacity: 0.22 }]}
+              style={[styles.scrim, { backgroundColor: appColors.scrim }]}
               onPress={() => {
                 updatePanel('none');
               }}
@@ -3449,7 +3522,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                           fontSize: 13.5,
                           lineHeight: 18,
                           fontWeight: confirmReset ? '600' : '400',
-                          color: confirmReset ? colors.warning : paperTheme.ink2,
+                          color: confirmReset
+                            ? (paperTheme.key === 'night' ? darkColors.warning : lightColors.warning)
+                            : paperTheme.ink2,
                         }}
                       >
                         {confirmReset ? '确认从头重读' : '从头重读'}

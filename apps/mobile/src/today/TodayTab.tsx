@@ -43,7 +43,7 @@ import {
   useCheckinOnlyMe,
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
-import { colors, SansText, SerifText } from '../theme';
+import { SansText, SerifText, useTheme } from '../theme';
 import { CheckinHistoryPanel } from './CheckinHistoryPanel';
 import {
   buildActionRows,
@@ -143,6 +143,7 @@ function CheckinComposer({
   readonly onInputFocus: (input: RefObject<TextInput | null>) => void;
   readonly onInputBlur: (input: RefObject<TextInput | null>) => void;
 }): React.JSX.Element {
+  const { colors } = useTheme();
   const empty = draft.trim().length === 0;
   const [height, setHeight] = useState<number>(CHECKIN_GROW_LIMITS.min);
   return (
@@ -199,6 +200,7 @@ export function TodayTab({
   onCheckinExpandedChange,
   closeCheckinToken,
 }: TodayTabProps): React.JSX.Element {
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   /** 宿主回调走 ref：`useToday` 的 options 保持稳定引用，避免每次渲染重订阅。 */
   const onDataChangedRef = useRef<(() => void) | null>(null);

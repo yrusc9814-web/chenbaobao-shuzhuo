@@ -12,6 +12,8 @@
 
 export {
   colors,
+  lightColors,
+  darkColors,
   readerPaperThemes,
   radii,
   resolveCoverRadius,
@@ -25,6 +27,8 @@ export {
 } from './tokens';
 
 export type {
+  ThemeColors,
+  ThemePosterColors,
   ReaderPaperKey,
   ReaderPaperTheme,
   TypeTier,
@@ -32,6 +36,20 @@ export type {
   ResponsiveTypography,
   ShelfLayout,
 } from './tokens';
+
+export {
+  resolveThemeMode,
+  getThemeColors,
+  describeAppThemeModeLabel,
+} from './theme-mode';
+
+export type { ResolvedThemeScheme } from './theme-mode';
+
+export { ThemeProvider, useTheme } from './ThemeContext';
+
+export type { ThemeContextValue, ThemeProviderProps } from './ThemeContext';
+
+export type { AppThemeMode } from '../db/app-meta';
 
 export { SerifText, SansText } from './Typography';
 

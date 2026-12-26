@@ -9,7 +9,7 @@
 import { View } from 'react-native';
 
 import { Hairline, QuietCapsule } from '../components';
-import { colors, SansText, SerifText } from '../theme';
+import { SansText, SerifText, useTheme } from '../theme';
 import type { CheckinHistoryStatus } from './use-today';
 import type { CheckinHistoryRow } from './view-model';
 
@@ -26,6 +26,7 @@ export function CheckinHistoryPanel({
   rows,
   onRetry,
 }: CheckinHistoryPanelProps): React.JSX.Element {
+  const { colors } = useTheme();
   if ((status === 'idle' || status === 'loading') && rows.length === 0) {
     return (
       <View style={{ marginTop: 10 }}>

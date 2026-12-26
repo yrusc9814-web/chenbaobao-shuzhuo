@@ -6,7 +6,7 @@ const config: ExpoConfig = {
   version: '0.1.0',
   scheme: 'glint',
   orientation: 'portrait',
-  userInterfaceStyle: 'light',
+  userInterfaceStyle: 'automatic',
   icon: './assets/icon.png',
   /* newArchEnabled 在 Expo SDK 57 中已默认启用，ExpoConfig 类型不再接受该字段（TS2353），故移除。 */
   ios: {

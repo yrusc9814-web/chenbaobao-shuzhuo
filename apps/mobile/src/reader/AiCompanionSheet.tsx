@@ -30,7 +30,7 @@ import { ArrowUp, Sparkles } from 'lucide-react-native';
 
 import { getErrorCopy } from '@glint/core';
 
-import { colors, radii, SansText, SerifText, type ReaderPaperTheme } from '../theme';
+import { lightColors, radii, SansText, SerifText, useTheme, type ReaderPaperTheme } from '../theme';
 import type { AiCompanionOutcome } from '../ai/passage-companion';
 import {
   COMPANION_SNAP_POINTS,
@@ -100,6 +100,7 @@ export function AiCompanionSheet({
   onSaveAsNote,
   savedAsNote,
 }: AiCompanionSheetProps): ReactElement {
+  const { colors } = useTheme();
   const [question, setQuestion] = useState('');
   const [saving, setSaving] = useState(false);
   /** 软键盘高度：仅在 Android 上由系统给出（iOS 不触发，恒为 0）。 */
@@ -125,7 +126,7 @@ export function AiCompanionSheet({
     };
   }, []);
 
-  const wellBackground = theme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
+  const wellBackground = theme.key === 'night' ? 'rgba(234,228,215,0.08)' : lightColors.wash;
   const primaryText = theme.paper;
 
   const phase: SheetPhase = useMemo(
@@ -169,11 +170,12 @@ export function AiCompanionSheet({
         {...props}
         appearsOnIndex={0}
         disappearsOnIndex={-1}
-        opacity={0.2}
+        opacity={1}
         pressBehavior="close"
+        style={[props.style, { backgroundColor: colors.scrim }]}
       />
     ),
-    [],
+    [colors.scrim],
   );
 
   return (

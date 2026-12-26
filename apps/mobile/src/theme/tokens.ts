@@ -18,12 +18,102 @@
 export const SERIF_FONT_FAMILY = 'GlintSerifSC_400Regular' as const;
 
 /**
- * Baize Folio 全量色板。
+ * 海报色（11 键，与 `packages/core/src/poster/palette.ts` 的 `POSTER_HUES` 逐字对齐）。
  *
- * 分三层：台呢（ground）、纸面（paper）、双界面墨色（indigo 链接 / 近黑实心键）；
- * 另加启动宣纸底与 PO-3 刷题语义色。海报色单独收在 `poster` 里，规则更严。
+ * 绝不用于按钮 / 标签 / 图标 / 文字 / 卡片背景；只做书封、插画、头像的平面色块。
  */
-export const colors = {
+const posterColors = {
+  orange: '#F2681C',
+  rust: '#C9500F',
+  yellow: '#F6C32C',
+  cobalt: '#2457E6',
+  cream: '#F4EEDD',
+  pink: '#F2A7B8',
+  rose: '#E8527A',
+  plum: '#4B2A63',
+  leaf: '#1F7A4D',
+  mint: '#BFE3D0',
+  night: '#12231C',
+} as const;
+
+/** 海报色对象类型（浅色与深色共用同一套书封色相）。 */
+export interface ThemePosterColors {
+  readonly orange: string;
+  readonly rust: string;
+  readonly yellow: string;
+  readonly cobalt: string;
+  readonly cream: string;
+  readonly pink: string;
+  readonly rose: string;
+  readonly plum: string;
+  readonly leaf: string;
+  readonly mint: string;
+  readonly night: string;
+}
+
+/**
+ * Baize Folio 语义色板接口（浅色与深色严格对称）。
+ *
+ * 分三层：台呢（ground）、纸面（paper）、双界面墨色（indigo 链接 / 实心键）；
+ * 另加派生控件语义色、启动宣纸底与 PO-3 刷题语义色。海报色单独收在 `poster` 里，规则更严。
+ */
+export interface ThemeColors {
+  // ---- 台呢层 ----
+  readonly baize: string;
+  readonly baizeDeep: string;
+  readonly baizeLift: string;
+  readonly onBaize: string;
+  readonly onBaize2: string;
+  readonly onBaize3: string;
+  readonly baizeHairline: string;
+  readonly baizeChip: string;
+  readonly baizeChipText: string;
+  readonly baizePlusRing: string;
+
+  // ---- 纸面层 ----
+  readonly sheet: string;
+  readonly wash: string;
+  readonly hairline: string;
+  readonly ink: string;
+  readonly ink2: string;
+  readonly ink3: string;
+  readonly coverEdge: string;
+
+  // ---- 双界面墨色与控件语义派生键 ----
+  readonly link: string;
+  readonly key: string;
+  readonly keyText: string;
+  readonly feltKeyBg: string;
+  readonly feltKeyText: string;
+  readonly chipSelectedBg: string;
+  readonly chipSelectedText: string;
+  readonly feltChipSelectedBg: string;
+  readonly feltChipSelectedText: string;
+
+  // ---- 启动宣纸底 ----
+  readonly splashPaper: string;
+
+  // ---- 刷题 / 数据语义（PO-3）----
+  readonly done: string;
+  readonly doneText: string;
+  readonly correctOptionTint: string;
+  readonly warning: string;
+
+  // ---- 叠卡、遮罩、开关与提示条派生键 ----
+  readonly cardStackShade: string;
+  readonly scrim: string;
+  readonly switchTrackOff: string;
+  readonly switchTrackOn: string;
+  readonly switchThumb: string;
+  readonly toastBg: string;
+  readonly toastText: string;
+
+  // ---- 海报色：仅限内容 ----
+  readonly poster: ThemePosterColors;
+}
+
+/** 浅色主题色板（100% 保留原有 `colors` 色值，仅追加语义派生键）。 */
+export const lightColors: ThemeColors = {
   // ---- 台呢层：每屏的地面，永远铺在内容之下 ----
   /** 台呢主色：屏幕背景，状态栏与手势条下方也铺满。 */
   baize: '#0E3B2C',
@@ -67,6 +157,13 @@ export const colors = {
   link: '#3B36D9',
   /** 近黑：每屏唯一实心胶囊键的填充；台呢上反转为白底墨字。 */
   key: '#1B1B1F',
+  keyText: '#FFFFFF',
+  feltKeyBg: '#FFFFFF',
+  feltKeyText: '#17171A',
+  chipSelectedBg: '#FFFFFF',
+  chipSelectedText: '#17171A',
+  feltChipSelectedBg: '#FFFFFF',
+  feltChipSelectedText: '#17171A',
 
   // ---- 启动宣纸底（图标 / Splash 背景）----
   /** 宣纸底：图标与 SplashScreen 背景色。 */
@@ -75,31 +172,83 @@ export const colors = {
   // ---- 刷题 / 数据语义（PO-3）----
   /** 已完成 / 进度：勾环、进度线、数据条的填充；不用亮绿。 */
   done: '#0E3B2C',
+  doneText: '#FFFFFF',
   /** 选对选项的极淡高亮底（不算实心键）。 */
   correctOptionTint: '#EAF3EE',
   /** 选错 / 逾期：锈橙，只做 13.5pt 文字与描边，禁止红色大面积填色。 */
   warning: '#C9500F',
 
+  // ---- 叠卡、遮罩、开关与提示条 ----
+  cardStackShade: '#F4F2EC',
+  scrim: 'rgba(0,0,0,0.42)',
+  switchTrackOff: '#9A9CA1',
+  switchTrackOn: '#0E3B2C',
+  switchThumb: '#FFFFFF',
+  toastBg: '#1B1B1F',
+  toastText: '#FFFFFF',
+
   // ---- 海报色：仅限内容 ----
-  /**
-   * 海报色（11 键，与 `packages/core/src/poster/palette.ts` 的 `POSTER_HUES` 逐字对齐）。
-   *
-   * 绝不用于按钮 / 标签 / 图标 / 文字 / 卡片背景；只做书封、插画、头像的平面色块。
-   */
-  poster: {
-    orange: '#F2681C',
-    rust: '#C9500F',
-    yellow: '#F6C32C',
-    cobalt: '#2457E6',
-    cream: '#F4EEDD',
-    pink: '#F2A7B8',
-    rose: '#E8527A',
-    plum: '#4B2A63',
-    leaf: '#1F7A4D',
-    mint: '#BFE3D0',
-    night: '#12231C',
-  },
-} as const;
+  poster: posterColors,
+};
+
+/** 深色主题色板（Baize Nocturne 深松台呢 + 夜墨纸面，禁用纯黑与死白）。 */
+export const darkColors: ThemeColors = {
+  // ---- 台呢层 ----
+  baize: '#08241B',
+  baizeDeep: '#051912',
+  baizeLift: '#0F3327',
+  onBaize: '#EAE4D7',
+  onBaize2: '#9AB5A8',
+  onBaize3: '#729485',
+  baizeHairline: 'rgba(234,228,215,0.12)',
+  baizeChip: 'rgba(234,228,215,0.09)',
+  baizeChipText: '#C8D9D0',
+  baizePlusRing: 'rgba(234,228,215,0.24)',
+
+  // ---- 纸面层 ----
+  sheet: '#10201A',
+  wash: '#162A22',
+  hairline: 'rgba(234,228,215,0.13)',
+  ink: '#EAE4D7',
+  ink2: '#A3B8AE',
+  ink3: '#7A9689',
+  coverEdge: 'rgba(234,228,215,0.14)',
+
+  // ---- 双界面墨色与控件语义 ----
+  link: '#8FA8FF',
+  key: '#EAE4D7',
+  keyText: '#10201A',
+  feltKeyBg: '#EAE4D7',
+  feltKeyText: '#10201A',
+  chipSelectedBg: '#10201A',
+  chipSelectedText: '#EAE4D7',
+  feltChipSelectedBg: '#EAE4D7',
+  feltChipSelectedText: '#10201A',
+
+  // ---- 启动宣纸底 ----
+  splashPaper: '#08241B',
+
+  // ---- 刷题 / 数据语义（PO-3）----
+  done: '#3AA37B',
+  doneText: '#08241B',
+  correctOptionTint: '#16382B',
+  warning: '#E06D2E',
+
+  // ---- 叠卡、遮罩、开关与提示条 ----
+  cardStackShade: '#091410',
+  scrim: 'rgba(3,10,7,0.68)',
+  switchTrackOff: '#243E33',
+  switchTrackOn: '#3AA37B',
+  switchThumb: '#EAE4D7',
+  toastBg: '#183127',
+  toastText: '#EAE4D7',
+
+  // ---- 海报色：与浅色完全一致，不改书封色相 ----
+  poster: posterColors,
+};
+
+/** 静态兜底色板（浅色），供无 React Context 的测试或工具代码兼容使用。 */
+export const colors: ThemeColors = lightColors;
 
 /**
  * 轻阅读器三档护眼纸色（DESIGN.md PO-2）。

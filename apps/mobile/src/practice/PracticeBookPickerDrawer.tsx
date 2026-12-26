@@ -14,7 +14,7 @@
  * 视觉红线：零渐变、零模糊、零投影；纸面只用 `colors.sheet` + `colors.hairline`
  * 描边，选中勾环复用 `CheckRing`（`colors.done` 实心圆 + 白勾）；颜色只取 `../theme`。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import {
   Modal,
@@ -38,7 +38,7 @@ import Animated, {
 
 import { CheckRing, Hairline } from '../components';
 import { useEffectiveReducedMotion } from '../components/motion';
-import { colors, radii, SansText, SerifText } from '../theme';
+import { radii, SansText, SerifText, useTheme, type ThemeColors } from '../theme';
 
 /** 选书抽屉的 props。 */
 export interface PracticeBookPickerDrawerProps {
@@ -59,6 +59,8 @@ export function PracticeBookPickerDrawer({
   onSelect,
   onClose,
 }: PracticeBookPickerDrawerProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
@@ -130,7 +132,7 @@ export function PracticeBookPickerDrawer({
   );
 
   const maskStyle = useAnimatedStyle(() => ({
-    opacity: progress.value * 0.48,
+    opacity: progress.value,
   }));
 
   const cardStyle = useAnimatedStyle(() => ({
@@ -158,7 +160,7 @@ export function PracticeBookPickerDrawer({
           },
         ]}
       >
-        {/* 遮罩：纸面墨绿底按上限 0.48 淡入；点空白处关闭。 */}
+        {/* 遮罩：按主题遮罩色淡入；点空白处关闭。 */}
         <Animated.View style={[StyleSheet.absoluteFill, styles.mask, maskStyle]}>
           <Pressable
             onPress={handleRequestClose}
@@ -234,6 +236,8 @@ function AnimatedBookRow({
   readonly selected: boolean;
   readonly onPick: () => void;
 }): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const rowProgress = useSharedValue(reduceMotion ? 1 : 0);
 
@@ -266,7 +270,11 @@ function AnimatedBookRow({
         accessibilityRole="button"
         accessibilityState={{ selected }}
         accessibilityLabel={title}
-        style={({ pressed }) => [styles.row, pressed ? styles.pressed : null]}
+        style={({ pressed }) => [
+          styles.row,
+          selected ? styles.rowSelected : null,
+          pressed ? styles.pressed : null,
+        ]}
       >
         <SerifText
           variant="name"
@@ -286,14 +294,14 @@ function AnimatedBookRow({
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) => StyleSheet.create({
   modalRoot: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
   mask: {
-    backgroundColor: colors.baizeDeep,
+    backgroundColor: colors.scrim,
   },
   drawerCard: {
     width: '84%',
@@ -342,6 +350,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     columnGap: 12,
   },
+  rowSelected: {
+    backgroundColor: colors.wash,
+  },
   rowTitle: {
     flex: 1,
     color: colors.ink2,
@@ -357,3 +368,14 @@ const styles = StyleSheet.create({
     opacity: 0.85,
   },
 });
+
+const themedStylesCache = new WeakMap<ThemeColors, ReturnType<typeof createStyles>>();
+function getThemedStyles(colors: ThemeColors): ReturnType<typeof createStyles> {
+  const cached = themedStylesCache.get(colors);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const created = createStyles(colors);
+  themedStylesCache.set(colors, created);
+  return created;
+}

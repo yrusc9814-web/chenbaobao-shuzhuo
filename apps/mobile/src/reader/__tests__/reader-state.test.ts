@@ -18,6 +18,8 @@ import {
   clampParagraphIndex,
   clampReaderFontSize,
   resolveChapterSlotIndex,
+  resolveEffectiveReaderPaperTheme,
+  resolvePaperThemeOnAppDarkChange,
   resolvePersistParagraphIndex,
   resolveReaderEntry,
   resolveReaderMode,
@@ -453,5 +455,183 @@ describe('resolvePersistParagraphIndex：末段落库口径', () => {
         paragraphCount: 0,
       }),
     ).toBe(0);
+  });
+});
+
+describe('resolveEffectiveReaderPaperTheme：打开阅读器时的纸色与深色联动', () => {
+  it('未手动锁死纸色且全局为深色时优先采用 night', () => {
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'white',
+        hasManualPaperOverride: false,
+        isAppDark: true,
+      }),
+    ).toBe('night');
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'warm',
+        hasManualPaperOverride: false,
+        isAppDark: true,
+      }),
+    ).toBe('night');
+  });
+
+  it('未手动锁死纸色且全局为浅色时沿用 savedPaperTheme', () => {
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'white',
+        hasManualPaperOverride: false,
+        isAppDark: false,
+      }),
+    ).toBe('white');
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'warm',
+        hasManualPaperOverride: false,
+        isAppDark: false,
+      }),
+    ).toBe('warm');
+  });
+
+  it('已手动锁死纸色时无论全局深浅一律尊重用户选择', () => {
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'white',
+        hasManualPaperOverride: true,
+        isAppDark: true,
+      }),
+    ).toBe('white');
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'warm',
+        hasManualPaperOverride: true,
+        isAppDark: true,
+      }),
+    ).toBe('warm');
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'night',
+        hasManualPaperOverride: true,
+        isAppDark: false,
+      }),
+    ).toBe('night');
+  });
+
+  it('非法纸色脏值安全回退 white', () => {
+    expect(
+      resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'sepia' as 'white',
+        hasManualPaperOverride: true,
+        isAppDark: false,
+      }),
+    ).toBe('white');
+  });
+});
+
+describe('resolvePaperThemeOnAppDarkChange：运行中全局深浅色切换联动', () => {
+  it('全局由浅切深且当前会话未手动锁死时切到 night', () => {
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'white',
+        hasManualPaperOverride: false,
+        prevIsDark: false,
+        nextIsDark: true,
+      }),
+    ).toBe('night');
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'warm',
+        hasManualPaperOverride: false,
+        prevIsDark: false,
+        nextIsDark: true,
+      }),
+    ).toBe('night');
+  });
+
+  it('当前会话已手动锁死纸色时，全局由浅切深保持用户选择', () => {
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'white',
+        hasManualPaperOverride: true,
+        prevIsDark: false,
+        nextIsDark: true,
+      }),
+    ).toBe('white');
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'warm',
+        hasManualPaperOverride: true,
+        prevIsDark: false,
+        nextIsDark: true,
+      }),
+    ).toBe('warm');
+  });
+
+  it('全局由深切浅时，仅对自动应用的 night 回退到 fallbackPaperTheme', () => {
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'night',
+        hasManualPaperOverride: false,
+        autoAppliedNight: true,
+        prevIsDark: true,
+        nextIsDark: false,
+      }),
+    ).toBe('white');
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'night',
+        fallbackPaperTheme: 'warm',
+        hasManualPaperOverride: false,
+        autoAppliedNight: true,
+        prevIsDark: true,
+        nextIsDark: false,
+      }),
+    ).toBe('warm');
+    // 手动锁定的 night 不回退。
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'night',
+        hasManualPaperOverride: true,
+        autoAppliedNight: false,
+        prevIsDark: true,
+        nextIsDark: false,
+      }),
+    ).toBe('night');
+    // 历史持久化 warm 时浅切深不覆盖。
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'warm',
+        hasManualPaperOverride: true,
+        prevIsDark: false,
+        nextIsDark: true,
+      }),
+    ).toBe('warm');
+  });
+
+  it('未标记自动夜读的深切浅或同态重渲染保持当前纸色不变', () => {
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'night',
+        hasManualPaperOverride: false,
+        prevIsDark: true,
+        nextIsDark: false,
+      }),
+    ).toBe('night');
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'warm',
+        hasManualPaperOverride: false,
+        prevIsDark: true,
+        nextIsDark: true,
+      }),
+    ).toBe('warm');
+    expect(
+      resolvePaperThemeOnAppDarkChange({
+        currentPaperTheme: 'white',
+        hasManualPaperOverride: false,
+        prevIsDark: false,
+        nextIsDark: false,
+      }),
+    ).toBe('white');
   });
 });

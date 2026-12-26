@@ -51,7 +51,7 @@ import {
 } from '@shopify/react-native-skia';
 import type { SkFont } from '@shopify/react-native-skia';
 
-import { colors, SansText, SerifText } from '../../theme';
+import { SansText, SerifText, useTheme } from '../../theme';
 import {
   REDUCED_MOTION_DURATION_MS,
   useEffectiveReducedMotion,
@@ -292,6 +292,7 @@ export function MotionBlurRollingCounter({
   active = true,
   style,
 }: MotionBlurRollingCounterProps): ReactElement {
+  const { colors } = useTheme();
   const reduceMotion = useEffectiveReducedMotion();
 
   // 数字字形来源：模块级 typeface 单例缓存（skiaSerifFont.ts），按字号派生
@@ -476,6 +477,7 @@ export function AnimatedLeaderboardScoreText({
   surface = 'paper',
   style,
 }: AnimatedLeaderboardScoreTextProps): ReactElement {
+  const { colors } = useTheme();
   const reduceMotion = useEffectiveReducedMotion();
   const score = Math.max(0, Math.floor(value));
   const refresh = useSharedValue(1);

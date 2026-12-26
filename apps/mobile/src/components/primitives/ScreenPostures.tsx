@@ -11,7 +11,7 @@ import { ScrollView, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
-import { colors, radii } from '../../theme';
+import { radii, useTheme } from '../../theme';
 
 import { BaizeGround } from './BaizeGround';
 import { FolioSheet } from './Surfaces';
@@ -71,6 +71,7 @@ export function SheetLedScreen({
   contentPadding,
   statusBarStyle = 'light',
 }: SheetLedScreenProps): ReactElement {
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   return (
     <BaizeGround>
@@ -170,6 +171,7 @@ export function TableScreen({
   keyboardShouldPersistTaps = 'never',
   contentContainerStyle,
 }: TableScreenProps): ReactElement {
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const hasBottomPanel = bottomPanel !== undefined && bottomPanel !== null;
   return (

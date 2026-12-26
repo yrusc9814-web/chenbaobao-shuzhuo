@@ -39,7 +39,10 @@ import { useLibrary, type SaveCheckinShareChoice } from '../src/library/use-libr
 import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
-import { resolveReaderMode } from '../src/reader/reader-state';
+import {
+  resolveEffectiveReaderPaperTheme,
+  resolveReaderMode,
+} from '../src/reader/reader-state';
 import {
   PracticeTab,
   type PracticeEvidenceTargetLike,
@@ -106,11 +109,12 @@ import type {
   VinylShelfBook,
 } from '../src/components';
 import {
-  colors,
   readerPaperThemes,
   resolveResponsiveTypography,
   SansText,
   SerifText,
+  useTheme,
+  type ThemeColors,
 } from '../src/theme';
 import type { ReaderPaperKey } from '../src/theme';
 
@@ -158,6 +162,7 @@ function LibraryTab({
   downloadingPackId,
   onRefreshCloudPacks,
   onDownloadCloudPack,
+  styles,
 }: {
   readonly books: readonly LibraryBookSummary[];
   readonly onOpenBook: (bookId: string) => void;
@@ -170,6 +175,7 @@ function LibraryTab({
   readonly downloadingPackId: string | null;
   readonly onRefreshCloudPacks: () => void;
   readonly onDownloadCloudPack: (packId: string) => void;
+  readonly styles: AppStyles;
 }): React.JSX.Element {
   const [focusedId, setFocusedId] = useState<string>(() => books[0]?.id ?? '');
   const focusedBook = books.find((b) => b.id === focusedId) ?? books[0];
@@ -378,7 +384,7 @@ function LibraryTab({
 
 
 /** 探针入口行：整行可点，右侧只放 eyebrow 文案，不放箭头。 */
-function ProbeLinks(): React.JSX.Element {
+function ProbeLinks({ styles }: { readonly styles: AppStyles }): React.JSX.Element {
   return (
     <View>
       {PROBE_ENTRIES.map((entry) => (
@@ -409,10 +415,12 @@ function ClubWelcome({
   onBack,
   onLeave,
   onOpenSettings,
+  styles,
 }: {
   readonly onBack: () => void;
   readonly onLeave: () => void;
   readonly onOpenSettings: () => void;
+  readonly styles: AppStyles;
 }): React.JSX.Element {
   const { width } = useWindowDimensions();
   const welcome = resolveResponsiveTypography(width).welcome;
@@ -488,6 +496,7 @@ function BookDetailOverlay({
   onRequestPack,
   onPreviewBookRemoval,
   onDeleteBook,
+  styles,
 }: {
   readonly book: BookDetailItem;
   readonly onClose: () => void;
@@ -498,6 +507,7 @@ function BookDetailOverlay({
   readonly onRequestPack?: (book: BookDetailItem) => void;
   readonly onPreviewBookRemoval: (bookId: string) => Promise<BookRemovalPreview | null>;
   readonly onDeleteBook: (preview: BookRemovalPreview, options: { unshareClubHighlights?: boolean }) => Promise<boolean>;
+  readonly styles: AppStyles;
 }): React.JSX.Element {
   const opacity = useSharedValue(0);
   const closingRef = useRef(false);
@@ -570,6 +580,8 @@ function BookDetailOverlay({
 }
 
 export default function ShowcaseScreen(): React.JSX.Element {
+  const { colors, isDark } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const [activeTab, setActiveTab] = useState<BaizeTabSlotKey>('today');
   const [detailBook, setDetailBook] = useState<BookDetailItem | null>(null);
@@ -779,8 +791,21 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const readerRef = useRef<BookReaderOverlayHandle>(null);
   /** 阅读器内部面板（目录 / 外观 / 段落操作 / 批注汇总）是否展开，供返回键优先级使用。 */
   const [readerPanelOpen, setReaderPanelOpen] = useState(false);
-  /** 当前阅读纸色（驱动根 StatusBar：white/warm 深色图标，night 浅色图标）。 */
-  const [readerPaperKey, setReaderPaperKey] = useState<ReaderPaperKey>('white');
+  /** 当前阅读会话的权威纸色（按 sessionKey 绑定，首帧未回传前同步派生，消除首帧闪烁与滞留）。 */
+  const [readerPaperOverride, setReaderPaperOverride] = useState<{
+    readonly sessionKey: number;
+    readonly key: ReaderPaperKey;
+  } | null>(null);
+  const effectiveReaderPaperKey: ReaderPaperKey =
+    reader.session === null
+      ? 'white'
+      : readerPaperOverride !== null && readerPaperOverride.sessionKey === reader.sessionKey
+        ? readerPaperOverride.key
+        : resolveEffectiveReaderPaperTheme({
+            savedPaperTheme: reader.session.preferences.paperTheme,
+            hasManualPaperOverride: reader.session.hasPersistedPaperTheme === true,
+            isAppDark: isDark,
+          });
   /** 阅读器打开模式：由打开请求唯一决定（evidence → 只读查阅）。 */
   const readerMode = reader.request === null ? 'reading' : resolveReaderMode(reader.request);
 
@@ -1026,10 +1051,19 @@ export default function ShowcaseScreen(): React.JSX.Element {
     });
   }, []);
 
-  /** 阅读器内部切换纸色：只联动根 StatusBar，不再弹胶囊（避免打断沉浸）。 */
-  const handleReaderPaperThemeChange = useCallback((key: ReaderPaperKey) => {
-    setReaderPaperKey(key);
-  }, []);
+  /** 阅读器内部纸色权威回调：按 sessionKey 锁定根 StatusBar，不再弹胶囊（避免打断沉浸）。 */
+  const handleReaderPaperThemeChange = useCallback(
+    (key: ReaderPaperKey) => {
+      setReaderPaperOverride((previous) =>
+        previous !== null &&
+        previous.sessionKey === reader.sessionKey &&
+        previous.key === key
+          ? previous
+          : { sessionKey: reader.sessionKey, key },
+      );
+    },
+    [reader.sessionKey],
+  );
 
   const handleBackToday = useCallback(() => {
     setActiveTab('today');
@@ -1431,8 +1465,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
             退出阅读器回到 Baize Folio 立即切回 light。 */}
         <StatusBar
           style={
-            reader.session !== null
-              ? readerPaperThemes[readerPaperKey].barStyle
+            reader.session !== null && !settingsOpen && !clubAdminOpen && sprintQuizId === null
+              ? readerPaperThemes[effectiveReaderPaperKey].barStyle
               : 'light'
           }
         />
@@ -1466,6 +1500,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 downloadingPackId={library.downloadingPackId}
                 onRefreshCloudPacks={handleRefreshCloudPacks}
                 onDownloadCloudPack={handleDownloadCloudPack}
+                styles={styles}
               />
             </TabPane>
           ) : null}
@@ -1504,7 +1539,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 onOpenFavorites={handleOpenFavoritesFromClub}
                 onOpenSprintQuiz={handleOpenSprintQuiz}
                 refreshToken={clubRefreshToken}
-                probeLinks={<ProbeLinks />}
+                probeLinks={<ProbeLinks styles={styles} />}
                 onClubDataChanged={handleClubStateChanged}
                 onClubOverviewChanged={handleSprintOverviewChanged}
               />
@@ -1514,6 +1549,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                     onBack={handleBackToday}
                     onLeave={handleCloseWelcome}
                     onOpenSettings={handleOpenSettingsFromWelcome}
+                    styles={styles}
                   />
                 </View>
               ) : null}
@@ -1541,6 +1577,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onRequestPack={handleRequestPack}
             onPreviewBookRemoval={handlePreviewBookRemoval}
             onDeleteBook={handleDeleteBook}
+            styles={styles}
           />
         )}
         {/* 收藏金句本覆盖层：挂载在阅读器之前，因此「跳原文查阅」打开的阅读器天然盖住它。
@@ -1568,7 +1605,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {reader.session === null || reader.request === null ? null : (
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.readerLayer]}>
             <BookReaderOverlay
-              key={`${reader.session.bookId}-${
+              key={`${reader.sessionKey}-${reader.session.bookId}-${
                 reader.request.kind === 'chapter'
                   ? `ch-${reader.request.chapterIndex}`
                   : reader.request.kind === 'evidence'
@@ -1657,7 +1694,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
+type AppStyles = ReturnType<typeof createStyles>;
+
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: colors.baize,
@@ -1838,3 +1878,4 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
 });
+}

@@ -44,7 +44,7 @@ import {
   showPillToast,
 } from '../components';
 import type { ArcCardDeckFanPickerHandle } from '../components';
-import { colors, radii, SansText, SerifText } from '../theme';
+import { radii, SansText, SerifText, useTheme, type ThemeColors } from '../theme';
 import type { PracticeController } from './use-practice';
 import { PracticeBookPickerDrawer } from './PracticeBookPickerDrawer';
 import type {
@@ -182,6 +182,8 @@ export function PracticeScreen({
   request,
   onOpenSettings,
 }: PracticeScreenProps): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const [mode, setMode] = useState<PracticeMode>('deck');
   const [flipped, setFlipped] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -1376,6 +1378,8 @@ function RoleplayPanel({
   readonly onRetrySave: () => void;
   readonly onReset: () => void;
 }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const completed = session !== null && (session.terminal !== null || session.saved !== null);
   const inputState = resolveRoleplayInputState({
     hasAiKey,
@@ -1705,6 +1709,8 @@ function RoleplayPanel({
 
 /** 主观题 AI 点评分行渲染：正文行；「亮点：」「待补足：」小字标行。 */
 function AiFeedbackLines({ feedback }: { readonly feedback: string }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const lines = feedback.split('\n');
   return (
     <View style={styles.aiFeedbackLines}>
@@ -1736,6 +1742,8 @@ function SubjectiveReferenceWell({
   readonly evidenceQuote: string;
   readonly onHideReferences?: () => void;
 }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const lines = rubricLines(rubric);
   return (
     <WashWell style={styles.subjectiveWell}>
@@ -1822,6 +1830,8 @@ function SubjectiveQuizCard({
   readonly onHideReferences: () => void;
   readonly onSelfRate: (mastered: boolean) => void;
 }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const verdict =
     answer === undefined
       ? null
@@ -2113,6 +2123,8 @@ function QuizCard({
   readonly onSelect: (optionIndex: number) => void;
   readonly busy: boolean;
 }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const answer =
     snapshot !== null && answerKey !== null ? snapshot.answers[answerKey] : undefined;
   const answered = answer !== undefined;
@@ -2242,6 +2254,8 @@ function ReviewPanel({
   readonly onSelectQuiz: () => void;
   readonly onSelectDeck: () => void;
 }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const items = reviewQueue?.items ?? [];
   if (reviewQueue === null || items.length === 0) {
     return (
@@ -2390,6 +2404,8 @@ function EvidenceCapsule({
   readonly onPress: () => void;
   readonly hint: string;
 }): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   return (
     <View style={styles.evidenceRow}>
       <Pressable
@@ -2408,7 +2424,7 @@ function EvidenceCapsule({
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) => StyleSheet.create({
   root: {
     flex: 1,
   },
@@ -3007,3 +3023,14 @@ const styles = StyleSheet.create({
     color: colors.ink3,
   },
 });
+
+const themedStylesCache = new WeakMap<ThemeColors, ReturnType<typeof createStyles>>();
+function getThemedStyles(colors: ThemeColors): ReturnType<typeof createStyles> {
+  const cached = themedStylesCache.get(colors);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const created = createStyles(colors);
+  themedStylesCache.set(colors, created);
+  return created;
+}

@@ -26,7 +26,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { colors, radii, SansText, SerifText } from '../../theme';
+import { radii, SansText, SerifText, useTheme } from '../../theme';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
 import {
   PILL_TOAST_HIDE_DURATION_MS,
@@ -75,6 +75,7 @@ export function DynamicPillToast({
   stayDurationMs,
   style,
 }: DynamicPillToastProps): ReactElement | null {
+  const { colors } = useTheme();
   const reduceMotion = useEffectiveReducedMotion();
   const insets = useSafeAreaInsets();
   const [visible, setVisible] = useState(false);
@@ -213,11 +214,11 @@ export function DynamicPillToast({
             paddingRight: 16,
             paddingVertical: 10,
             borderRadius: radii.full,
-            backgroundColor: colors.key,
+            backgroundColor: colors.toastBg,
             maxWidth: '92%',
           }}
         >
-          <IconGlyph size={18} strokeWidth={1.8} color={colors.sheet} />
+          <IconGlyph size={18} strokeWidth={1.8} color={colors.toastText} />
           <SansText
             numberOfLines={2}
             style={{
@@ -225,7 +226,7 @@ export function DynamicPillToast({
               fontSize: 13,
               lineHeight: 18,
               fontWeight: '500',
-              color: colors.sheet,
+              color: colors.toastText,
             }}
           >
             {payload.message}

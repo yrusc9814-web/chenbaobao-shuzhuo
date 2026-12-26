@@ -40,7 +40,8 @@ import type { SharedValue } from 'react-native-reanimated';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
 
-import { colors, SansText, SerifText } from '../../theme';
+import { SansText, SerifText, useTheme } from '../../theme';
+import type { ThemeColors } from '../../theme';
 import { Chip, Hairline, RoundKey, WashWell } from '../primitives';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
 
@@ -235,6 +236,7 @@ interface FanCardProps {
   readonly reduceMotion: boolean;
   readonly continuousIndex: SharedValue<number>;
   readonly flipProgress: SharedValue<number>;
+  readonly styles: ArcDeckStyles;
   readonly onPressCard: (index: number) => void;
   readonly onToggleFlip: () => void;
 }
@@ -249,6 +251,7 @@ function FanCard({
   reduceMotion,
   continuousIndex,
   flipProgress,
+  styles,
   onPressCard,
   onToggleFlip,
 }: FanCardProps): ReactElement {
@@ -372,7 +375,7 @@ function FanCard({
             <Animated.View style={[StyleSheet.absoluteFill, styles.faceClip, frontStyle]}>
               {/* 字面跟随 distance 淡隐：侧卡彻底不露字，滑向中心时平滑浮现 */}
               <Animated.View style={[styles.faceInner, faceContentFadeStyle]}>
-                <CardFront card={card} />
+                <CardFront card={card} styles={styles} />
               </Animated.View>
             </Animated.View>
           </View>
@@ -382,7 +385,7 @@ function FanCard({
           >
             <Animated.View style={[StyleSheet.absoluteFill, styles.faceClip, backStyle]}>
               <Animated.View style={[styles.faceInner, faceContentFadeStyle]}>
-                <CardBack backHeadline={backHeadline} backBody={backBody} />
+                <CardBack backHeadline={backHeadline} backBody={backBody} styles={styles} />
               </Animated.View>
             </Animated.View>
           </View>
@@ -398,7 +401,13 @@ function FanCard({
 }
 
 /** 卡面正面排版：literary 金句式 / methodology 正文式，共用 eyebrow 与出处。 */
-function CardFront({ card }: { readonly card: KnowledgeDeckCard }): ReactElement {
+function CardFront({
+  card,
+  styles,
+}: {
+  readonly card: KnowledgeDeckCard;
+  readonly styles: ArcDeckStyles;
+}): ReactElement {
   const tags = card.tags;
   const tagLine = tags === undefined ? null : tags.join(' · ');
   // 触发语：真实知识卡的 `front_trigger` 由宿主映射进 `body`。
@@ -455,9 +464,11 @@ function CardFront({ card }: { readonly card: KnowledgeDeckCard }): ReactElement
 function CardBack({
   backHeadline,
   backBody,
+  styles,
 }: {
   readonly backHeadline: string;
   readonly backBody: string;
+  readonly styles: ArcDeckStyles;
 }): ReactElement {
   return (
     <View style={styles.faceContent}>
@@ -501,6 +512,8 @@ export const ArcCardDeckFanPicker = forwardRef<
   }: ArcCardDeckFanPickerProps,
   ref,
 ): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const { width: windowWidth } = useWindowDimensions();
   const felt = surface === 'felt';
@@ -750,6 +763,7 @@ export const ArcCardDeckFanPicker = forwardRef<
                   reduceMotion={reduceMotion}
                   continuousIndex={continuousIndex}
                   flipProgress={flipProgress}
+                  styles={styles}
                   onPressCard={goToCard}
                   onToggleFlip={toggleFlip}
                 />
@@ -796,7 +810,10 @@ export const ArcCardDeckFanPicker = forwardRef<
   );
 });
 
-const styles = StyleSheet.create({
+type ArcDeckStyles = ReturnType<typeof createStyles>;
+
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   stage: {
     overflow: 'hidden',
     justifyContent: 'flex-start',
@@ -834,7 +851,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   stackShade: {
-    backgroundColor: colors.wash,
+    backgroundColor: colors.cardStackShade,
     borderRadius: CARD_RADIUS,
   },
   faceContent: {
@@ -904,4 +921,5 @@ const styles = StyleSheet.create({
     marginTop: 8,
     alignItems: 'center',
   },
-});
+  });
+}

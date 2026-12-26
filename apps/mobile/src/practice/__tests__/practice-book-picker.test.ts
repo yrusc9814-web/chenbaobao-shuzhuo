@@ -142,9 +142,11 @@ describe('VAN-324 PracticeBookPickerDrawer 居中纸面小抽屉', () => {
   });
 
   it('遮罩与纸面配色只取 theme，零阴影零模糊零渐变', () => {
-    expect(source).toContain('colors.baizeDeep');
-    expect(source).toContain('0.48');
+    expect(source).toContain('useTheme()');
+    expect(source).toContain('colors.scrim');
+    expect(source).toContain('opacity: progress.value,');
     expect(source).toContain('colors.sheet');
+    expect(source).toContain('colors.wash');
     expect(source).toContain('radii.card');
     expect(source).toContain('colors.hairline');
     expect(source).toContain('colors.done');

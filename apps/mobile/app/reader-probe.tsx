@@ -89,10 +89,7 @@ import {
   minimum,
   round1,
 } from '../src/probe/stats';
-import { SerifText } from '../src/theme';
-
-const FELT = '#0E3B2C';
-const RUST = '#C9500F';
+import { SerifText, useTheme, type ThemeColors } from '../src/theme';
 
 const ARTICLE_CJK_COUNT = countHanCharacters(PROBE_ARTICLE);
 
@@ -237,6 +234,8 @@ interface CrossfadeOverlayState {
 }
 
 export default function ReaderProbeScreen(): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const reduceMotion = useReducedMotion();
@@ -671,7 +670,7 @@ export default function ReaderProbeScreen(): React.JSX.Element {
                     accessibilityLabel={`护眼纸色 ${item.label}`}
                     style={[
                       styles.paperChip,
-                      { backgroundColor: selected ? '#3B36D9' : theme.hairline },
+                      { backgroundColor: selected ? colors.link : theme.hairline },
                     ]}
                   >
                     <View style={[styles.paperChipFill, { backgroundColor: item.paper }]}>
@@ -769,10 +768,10 @@ export default function ReaderProbeScreen(): React.JSX.Element {
             : `原始耗时 [${samples.map((value) => round1(value)).join(', ')}] ms`}
         </Text>
         <View style={styles.resultStatRow}>
-          <StatCell label="最小值" value={minValue === null ? '—' : `${round1(minValue)} ms`} />
-          <StatCell label="中位数" value={formatMedian(medianValue)} emphasize />
-          <StatCell label="最大值" value={maxValue === null ? '—' : `${round1(maxValue)} ms`} />
-          <StatCell label="样本" value={`${samples.length}/${STRESS_RUN_COUNT}`} />
+          <StatCell label="最小值" value={minValue === null ? '—' : `${round1(minValue)} ms`} styles={styles} />
+          <StatCell label="中位数" value={formatMedian(medianValue)} emphasize styles={styles} />
+          <StatCell label="最大值" value={maxValue === null ? '—' : `${round1(maxValue)} ms`} styles={styles} />
+          <StatCell label="样本" value={`${samples.length}/${STRESS_RUN_COUNT}`} styles={styles} />
         </View>
         <View
           style={[
@@ -807,7 +806,7 @@ export default function ReaderProbeScreen(): React.JSX.Element {
       </View>
         </>
       ) : (
-        <CurlProbePane fontMode={fontMode} onChangeFontMode={setFontMode} />
+        <CurlProbePane fontMode={fontMode} onChangeFontMode={setFontMode} styles={styles} />
       )}
     </View>
   );
@@ -816,19 +815,21 @@ export default function ReaderProbeScreen(): React.JSX.Element {
 interface CurlProbePaneProps {
   readonly fontMode: ReaderFontMode;
   readonly onChangeFontMode: (mode: ReaderFontMode) => void;
+  readonly styles: ProbeStyles;
 }
 
 interface CurlPageBodyProps {
   readonly page: CurlProbePage;
   readonly theme: PaperTheme;
   readonly fontMode: ReaderFontMode;
+  readonly styles: ProbeStyles;
 }
 
 /**
  * 仿真探针的单页正文：标题走 `<SerifText>`（不传字重 / 字体族），
  * 正文走 `<ReaderBodyText>`（内部锁定字体与字重），样式只给字号 / 行高 / 颜色。
  */
-function CurlPageBody({ page, theme, fontMode }: CurlPageBodyProps): React.JSX.Element {
+function CurlPageBody({ page, theme, fontMode, styles }: CurlPageBodyProps): React.JSX.Element {
   const family: ReaderFontFamily = fontMode === 'serif' ? 'song' : 'system';
   return (
     <View style={[styles.curlPage, { backgroundColor: theme.paper }]}>
@@ -854,7 +855,8 @@ function CurlPageBody({ page, theme, fontMode }: CurlPageBodyProps): React.JSX.E
  * 覆盖层卸载并等 2 帧后才动快照池（池自身还会再延迟 2 帧 dispose），
  * 异步抓图用 session / captureToken 双 token，卸载与切后台统一清池。
  */
-function CurlProbePane({ fontMode, onChangeFontMode }: CurlProbePaneProps): React.JSX.Element {
+function CurlProbePane({ fontMode, onChangeFontMode, styles }: CurlProbePaneProps): React.JSX.Element {
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const pixelRatio = PixelRatio.get();
 
@@ -1612,7 +1614,7 @@ function CurlProbePane({ fontMode, onChangeFontMode }: CurlProbePaneProps): Reac
                 pointerEvents="none"
                 style={[styles.curlBottom, { width: viewport.width, height: viewport.height }]}
               >
-                <CurlPageBody page={curlLayerReady ? bottomPage : currentPage} theme={theme} fontMode={fontMode} />
+                <CurlPageBody page={curlLayerReady ? bottomPage : currentPage} theme={theme} fontMode={fontMode} styles={styles} />
               </View>
             )}
 
@@ -1634,7 +1636,7 @@ function CurlProbePane({ fontMode, onChangeFontMode }: CurlProbePaneProps): Reac
                   },
                 ]}
               >
-                <CurlPageBody page={capturePage} theme={theme} fontMode={fontMode} />
+                <CurlPageBody page={capturePage} theme={theme} fontMode={fontMode} styles={styles} />
               </View>
             </View>
 
@@ -1644,7 +1646,7 @@ function CurlProbePane({ fontMode, onChangeFontMode }: CurlProbePaneProps): Reac
                 pointerEvents="none"
                 style={[styles.curlMask, { width: viewport.width, height: viewport.height }]}
               >
-                <CurlPageBody page={curlPageOf(maskIndex)} theme={theme} fontMode={fontMode} />
+                <CurlPageBody page={curlPageOf(maskIndex)} theme={theme} fontMode={fontMode} styles={styles} />
               </View>
             )}
 
@@ -1702,7 +1704,7 @@ function CurlProbePane({ fontMode, onChangeFontMode }: CurlProbePaneProps): Reac
                 accessibilityLabel={`仿真纸色 ${item.label}`}
                 style={[
                   styles.paperChip,
-                  { backgroundColor: selected ? '#3B36D9' : theme.hairline },
+                  { backgroundColor: selected ? colors.link : theme.hairline },
                   controlsDisabled ? styles.curlControlDisabled : null,
                 ]}
               >
@@ -1772,9 +1774,10 @@ interface StatCellProps {
   readonly label: string;
   readonly value: string;
   readonly emphasize?: boolean;
+  readonly styles: ProbeStyles;
 }
 
-function StatCell({ label, value, emphasize = false }: StatCellProps): React.JSX.Element {
+function StatCell({ label, value, emphasize = false, styles }: StatCellProps): React.JSX.Element {
   return (
     <View style={styles.statCell}>
       <Text style={styles.statLabel}>{label}</Text>
@@ -1783,10 +1786,13 @@ function StatCell({ label, value, emphasize = false }: StatCellProps): React.JSX
   );
 }
 
-const styles = StyleSheet.create({
+type ProbeStyles = ReturnType<typeof createStyles>;
+
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   screen: {
     flex: 1,
-    backgroundColor: FELT,
+    backgroundColor: colors.baize,
   },
   readerHost: {
     flex: 1,
@@ -1899,12 +1905,12 @@ const styles = StyleSheet.create({
   stressKey: {
     minHeight: 48,
     borderRadius: 999,
-    backgroundColor: '#1B1B1F',
+    backgroundColor: colors.key,
     alignItems: 'center',
     justifyContent: 'center',
   },
   stressKeyLabel: {
-    color: '#FFFFFF',
+    color: colors.keyText,
     fontSize: 15,
     fontWeight: '600',
   },
@@ -1920,7 +1926,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   resultPanel: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: colors.sheet,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
     paddingHorizontal: 16,
@@ -1935,17 +1941,17 @@ const styles = StyleSheet.create({
   resultTitle: {
     fontSize: 19.5,
     lineHeight: 25,
-    color: '#17171A',
+    color: colors.ink,
   },
   resultParam: {
     fontSize: 11.5,
-    color: '#9A9CA1',
+    color: colors.ink3,
     fontVariant: ['tabular-nums'],
   },
   resultSamples: {
     fontSize: 11.5,
     lineHeight: 17,
-    color: '#5E6064',
+    color: colors.ink2,
     fontVariant: ['tabular-nums'],
   },
   resultStatRow: {
@@ -1958,12 +1964,12 @@ const styles = StyleSheet.create({
   statLabel: {
     fontSize: 10.5,
     letterSpacing: 0.6,
-    color: '#9A9CA1',
+    color: colors.ink3,
   },
   statValue: {
     fontSize: 14,
     lineHeight: 20,
-    color: '#17171A',
+    color: colors.ink,
     fontVariant: ['tabular-nums'],
   },
   statValueStrong: {
@@ -1975,31 +1981,31 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   verdictPass: {
-    backgroundColor: '#EAF3EE',
+    backgroundColor: colors.correctOptionTint,
   },
   verdictFail: {
-    backgroundColor: '#F9EDE7',
+    backgroundColor: colors.wash,
   },
   verdictUnknown: {
-    backgroundColor: '#F4F2EC',
+    backgroundColor: colors.wash,
   },
   verdictText: {
     fontSize: 12.5,
     lineHeight: 18,
-    color: '#17171A',
+    color: colors.ink,
   },
   verdictTextFail: {
-    color: RUST,
+    color: colors.warning,
   },
   resultNote: {
     fontSize: 11.5,
     lineHeight: 16,
-    color: '#5E6064',
+    color: colors.ink2,
   },
   resultFailure: {
     fontSize: 11.5,
     lineHeight: 16,
-    color: RUST,
+    color: colors.warning,
   },
   modeBar: {
     alignItems: 'center',
@@ -2010,7 +2016,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 2,
     borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.09)',
+    backgroundColor: colors.baizeChip,
   },
   modeChipTouch: {
     minHeight: 48,
@@ -2026,7 +2032,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   modeChipFaceSelected: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: colors.feltChipSelectedBg,
   },
   modeChipFaceDisabled: {
     opacity: 0.5,
@@ -2034,10 +2040,10 @@ const styles = StyleSheet.create({
   modeChipLabel: {
     fontSize: 13,
     lineHeight: 17,
-    color: '#A9C4B7',
+    color: colors.onBaize2,
   },
   modeChipLabelSelected: {
-    color: '#17171A',
+    color: colors.feltChipSelectedText,
   },
   curlPane: {
     flex: 1,
@@ -2063,17 +2069,17 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.09)',
+    backgroundColor: colors.baizeChip,
   },
   curlRoundKeyGlyph: {
     fontSize: 26,
     lineHeight: 28,
-    color: '#FFFFFF',
+    color: colors.onBaize,
   },
   curlHeaderTitle: {
     fontSize: 17,
     lineHeight: 22,
-    color: '#FFFFFF',
+    color: colors.onBaize,
   },
   curlFontChip: {
     minHeight: 40,
@@ -2081,18 +2087,18 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.09)',
+    backgroundColor: colors.baizeChip,
   },
   curlFontChipSelected: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: colors.feltChipSelectedBg,
   },
   curlFontChipLabel: {
     fontSize: 13,
     lineHeight: 17,
-    color: '#A9C4B7',
+    color: colors.onBaize2,
   },
   curlFontChipLabelSelected: {
-    color: '#17171A',
+    color: colors.feltChipSelectedText,
   },
   curlControlDisabled: {
     opacity: 0.45,
@@ -2103,7 +2109,7 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     borderRadius: 6,
     overflow: 'hidden',
-    backgroundColor: '#0A2E22',
+    backgroundColor: colors.baizeDeep,
   },
   curlBottom: {
     position: 'absolute',
@@ -2143,12 +2149,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 999,
-    backgroundColor: 'rgba(27,27,31,0.82)',
+    backgroundColor: colors.toastBg,
   },
   curlBusyText: {
     fontSize: 11.5,
     lineHeight: 16,
-    color: '#FFFFFF',
+    color: colors.toastText,
   },
   curlPage: {
     flex: 1,
@@ -2177,7 +2183,7 @@ const styles = StyleSheet.create({
     lineHeight: 25,
   },
   curlPanel: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: colors.sheet,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
     paddingHorizontal: 16,
@@ -2192,7 +2198,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 48,
     borderRadius: 999,
-    backgroundColor: '#1B1B1F',
+    backgroundColor: colors.key,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2202,17 +2208,18 @@ const styles = StyleSheet.create({
   curlTurnKeyLabel: {
     fontSize: 14.5,
     lineHeight: 20,
-    color: '#FFFFFF',
+    color: colors.keyText,
   },
   curlReadout: {
     fontSize: 11.5,
     lineHeight: 16,
-    color: '#5E6064',
+    color: colors.ink2,
     fontVariant: ['tabular-nums'],
   },
   curlError: {
     fontSize: 11.5,
     lineHeight: 16,
-    color: RUST,
+    color: colors.warning,
   },
 });
+}

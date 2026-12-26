@@ -1,5 +1,5 @@
 /**
- * 设置页覆盖层（VAN-247 / T-M4-B4）：AI 伴读与简评 / 每日学习提醒 / 书院与同步。
+ * 设置页覆盖层（VAN-247 / T-M4-B4）：外观与深浅色 / AI 伴读与简评 / 每日学习提醒 / 书院与同步。
  *
  * 结构：`SheetLedScreen`（白纸 + 顶栏返回圆键）+ 单个 `ScrollView`；
  * 键盘弹起时按 `keyboardDidShow` 的 `endCoordinates.height` 抬高内容底部内边距
@@ -42,7 +42,8 @@ import {
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
 import { useEffectiveReducedMotion } from '../components/motion';
-import { colors, layout, radii, SansText, SerifText, spacing } from '../theme';
+import { layout, radii, SansText, SerifText, spacing, useTheme } from '../theme';
+import type { ThemeColors } from '../theme';
 import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
@@ -89,12 +90,14 @@ import {
   readDailyReminderConfig,
 } from './reminder-service';
 import {
+  APP_THEME_MODE_OPTIONS,
   REMINDER_TIME_PRESETS,
   JOIN_NAME_MAX_CODE_POINTS,
   buildAiProviderChips,
   buildSettingsSyncRows,
   clampNameToCodePointLimit,
   countNameCodePoints,
+  describeAppearanceSectionSummary,
   describeClubRoleLabel,
   describeClubSectionSummary,
   describeClubSyncStatusLine,
@@ -102,6 +105,7 @@ import {
   describeReminderSectionSummary,
   describeUnboundClubSyncLine,
   formatReminderTime,
+  formatSettingsSectionCount,
   isReminderPresetSelected,
   maskStoredApiKey,
   normalizeJoinCodeInput,
@@ -175,6 +179,8 @@ function SettingsField({
   /** 透传 TextInput.maxLength（昵称按 UTF-16 上限放宽，钳制在 onChangeText 内做）。 */
   readonly maxLength?: number;
 }): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const inputRef = useRef<TextInput | null>(null);
   const showPlaceholder = value.length === 0 && placeholder.length > 0;
   return (
@@ -278,6 +284,8 @@ export function SettingsOverlay({
   clubAdminVersion,
   initialSection = null,
 }: SettingsOverlayProps): ReactElement {
+  const { colors, themeMode, setThemeMode } = useTheme();
+  const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const port = useMemo(() => createExpoNotificationScheduler(), []);
 
@@ -1243,7 +1251,8 @@ export function SettingsOverlay({
     : [];
   const clubBusy = clubBusyKind !== 'none';
   const clubInputsDisabled = clubBusy || driver === null;
-  /** 手风琴三个区块的展开态（单展开互斥）。 */
+  /** 手风琴四个区块的展开态（单展开互斥）。 */
+  const appearanceExpanded = expandedSection === 'appearance';
   const aiExpanded = expandedSection === 'ai';
   const reminderExpanded = expandedSection === 'reminder';
   const clubExpanded = expandedSection === 'club';
@@ -1649,7 +1658,7 @@ export function SettingsOverlay({
           }
           trailing={
             <SansText variant="meta" style={styles.barMeta}>
-              共 3 项
+              {formatSettingsSectionCount()}
             </SansText>
           }
         />
@@ -1669,7 +1678,61 @@ export function SettingsOverlay({
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {/* 1. AI 伴读与简评 */}
+        {/* 1. 外观与深浅色 */}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: appearanceExpanded }}
+          onPress={() => {
+            toggleSection('appearance');
+          }}
+          style={styles.sectionHeader}
+          hitSlop={{ top: 8, bottom: 8 }}
+        >
+          <View style={styles.sectionHeadText}>
+            <SectionHead title="外观与深浅色" subtitle="日间纸面与深松夜墨外观。" />
+          </View>
+          <SansText
+            variant="meta"
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={styles.sectionSummaryTrailing}
+          >
+            {describeAppearanceSectionSummary(themeMode)}
+          </SansText>
+          <View style={styles.headerChevronSlot}>
+            {appearanceExpanded ? (
+              <ChevronDown size={16} color={colors.ink3} pointerEvents="none" />
+            ) : (
+              <ChevronRight size={16} color={colors.ink3} pointerEvents="none" />
+            )}
+          </View>
+        </Pressable>
+        {appearanceExpanded ? (
+          <AccordionReveal reducedMotion={reduceMotion}>
+            <View style={styles.sectionBody}>
+              <SansText variant="meta" style={styles.statusLine}>
+                在纸面日间阅读与深松夜墨界面间切换。
+              </SansText>
+              <View style={styles.chipRow}>
+                {APP_THEME_MODE_OPTIONS.map((option) => (
+                  <Chip
+                    key={option.value}
+                    surface="paper"
+                    label={option.label}
+                    selected={themeMode === option.value}
+                    onPress={() => {
+                      setThemeMode(option.value);
+                    }}
+                  />
+                ))}
+              </View>
+            </View>
+          </AccordionReveal>
+        ) : null}
+
+        <Hairline style={styles.sectionDivider} />
+
+        {/* 2. AI 伴读与简评 */}
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: aiExpanded }}
@@ -1813,7 +1876,7 @@ export function SettingsOverlay({
 
         <Hairline style={styles.sectionDivider} />
 
-        {/* 2. 每日学习提醒 */}
+        {/* 3. 每日学习提醒 */}
         <View style={styles.reminderRow}>
           <Pressable
             accessibilityRole="button"
@@ -1842,8 +1905,8 @@ export function SettingsOverlay({
                 void handleToggleReminder();
               }}
               disabled={reminderBusy || !reminderReady}
-              trackColor={{ false: colors.ink3, true: colors.baize }}
-              thumbColor={colors.sheet}
+              trackColor={{ false: colors.switchTrackOff, true: colors.switchTrackOn }}
+              thumbColor={colors.switchThumb}
               accessibilityLabel="每日学习提醒开关"
             />
           </View>
@@ -1934,7 +1997,7 @@ export function SettingsOverlay({
 
         <Hairline style={styles.sectionDivider} />
 
-        {/* 3. 书院与同步 */}
+        {/* 4. 书院与同步 */}
         <View collapsable={false} onLayout={handleClubSectionLayout}>
           <Pressable
             accessibilityRole="button"
@@ -2070,7 +2133,8 @@ export function SettingsOverlay({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   root: {
     flex: 1,
   },
@@ -2332,8 +2396,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
   },
   logoutDialogScrim: {
-    backgroundColor: colors.ink,
-    opacity: 0.28,
+    backgroundColor: colors.scrim,
   },
   logoutDialogCard: {
     width: '100%',
@@ -2369,4 +2432,16 @@ const styles = StyleSheet.create({
   logoutDialogPressed: {
     opacity: 0.75,
   },
-});
+  });
+}
+
+const themedStylesCache = new WeakMap<ThemeColors, ReturnType<typeof createStyles>>();
+function getThemedStyles(colors: ThemeColors): ReturnType<typeof createStyles> {
+  const cached = themedStylesCache.get(colors);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const created = createStyles(colors);
+  themedStylesCache.set(colors, created);
+  return created;
+}

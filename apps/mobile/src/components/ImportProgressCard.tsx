@@ -11,12 +11,14 @@
  *
  * 工艺红线：零 Skia / 模糊 / 渐变；颜色只取 `theme`；中文只用规范简体字。
  */
+import { useMemo } from 'react';
 import type { ReactElement } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { ArrowDownToLine, X } from 'lucide-react-native';
 
 import type { ImportJob } from '../library/types';
-import { colors, radii, SansText, SerifText } from '../theme';
+import { radii, SansText, SerifText, useTheme } from '../theme';
+import type { ThemeColors } from '../theme';
 import { ProgressLine, QuietCapsule, WashWell } from './primitives';
 
 /** ImportProgressCard 的 props。 */
@@ -58,6 +60,8 @@ export function ImportProgressCard({
   onCancel,
   surface = 'paper',
 }: ImportProgressCardProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const felt = surface === 'felt';
   const running = isRunning(job);
   const inkColor = felt ? colors.onBaize : colors.ink;
@@ -113,63 +117,65 @@ export function ImportProgressCard({
   );
 }
 
-const styles = StyleSheet.create({
-  card: {
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderRadius: radii.well,
-  },
-  feltCard: {
-    backgroundColor: colors.baizeChip,
-  },
-  headRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 10,
-  },
-  iconWrap: {
-    width: 24,
-    height: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  titleBlock: {
-    flex: 1,
-  },
-  fileName: {
-    fontSize: 14,
-    lineHeight: 18,
-  },
-  stageText: {
-    marginTop: 2,
-  },
-  percent: {
-    minWidth: 40,
-    textAlign: 'right',
-  },
-  progress: {
-    marginTop: 10,
-  },
-  actionRow: {
-    marginTop: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    columnGap: 12,
-  },
-  caption: {
-    flex: 1,
-  },
-  cancelSlot: {
-    position: 'relative',
-  },
-  cancelButton: {
-    // 视觉 32dp + `QuietCapsule` 内置 hitSlop 8 → 有效热区 48dp。
-    minHeight: 32,
-  },
-  cancelButtonPaper: {
-    backgroundColor: colors.sheet,
-    borderWidth: 1,
-    borderColor: colors.hairline,
-  },
-});
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
+    card: {
+      paddingHorizontal: 14,
+      paddingVertical: 12,
+      borderRadius: radii.well,
+    },
+    feltCard: {
+      backgroundColor: colors.baizeChip,
+    },
+    headRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      columnGap: 10,
+    },
+    iconWrap: {
+      width: 24,
+      height: 24,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    titleBlock: {
+      flex: 1,
+    },
+    fileName: {
+      fontSize: 14,
+      lineHeight: 18,
+    },
+    stageText: {
+      marginTop: 2,
+    },
+    percent: {
+      minWidth: 40,
+      textAlign: 'right',
+    },
+    progress: {
+      marginTop: 10,
+    },
+    actionRow: {
+      marginTop: 8,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      columnGap: 12,
+    },
+    caption: {
+      flex: 1,
+    },
+    cancelSlot: {
+      position: 'relative',
+    },
+    cancelButton: {
+      // 视觉 32dp + `QuietCapsule` 内置 hitSlop 8 → 有效热区 48dp。
+      minHeight: 32,
+    },
+    cancelButtonPaper: {
+      backgroundColor: colors.sheet,
+      borderWidth: 1,
+      borderColor: colors.hairline,
+    },
+  });
+}

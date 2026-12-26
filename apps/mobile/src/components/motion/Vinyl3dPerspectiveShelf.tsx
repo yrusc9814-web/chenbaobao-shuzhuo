@@ -37,7 +37,7 @@ import type { SharedValue } from 'react-native-reanimated';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import type { PosterHue, PosterMotif } from '@glint/core';
 
-import { colors, SansText, SerifText, spacing } from '../../theme';
+import { SansText, SerifText, spacing, useTheme } from '../../theme';
 import { PosterCover } from '../PosterCover';
 import { RoundKey } from '../primitives';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
@@ -385,6 +385,7 @@ export function Vinyl3dPerspectiveShelf({
   surface = 'paper',
   style,
 }: Vinyl3dPerspectiveShelfProps): ReactElement {
+  const { colors } = useTheme();
   const reduceMotion = useEffectiveReducedMotion();
   const felt = surface === 'felt';
   const bookCount = books.length;

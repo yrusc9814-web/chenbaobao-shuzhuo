@@ -33,7 +33,8 @@ import Animated, {
 } from 'react-native-reanimated';
 import type { SharedValue } from 'react-native-reanimated';
 
-import { colors, radii, SansText, SerifText } from '../../theme';
+import { radii, SansText, SerifText, useTheme } from '../../theme';
+import type { ThemeColors } from '../../theme';
 import { Chip } from '../primitives';
 import {
   buildCalendarMonthGrid,
@@ -102,6 +103,7 @@ interface CalendarRowProps {
   readonly isCurrent: boolean;
   readonly reduceMotion: boolean;
   readonly interactive: boolean;
+  readonly rowStyle: StyleProp<ViewStyle>;
   readonly children: ReactNode;
 }
 
@@ -114,6 +116,7 @@ function CalendarRow({
   isCurrent,
   reduceMotion,
   interactive,
+  rowStyle: baseRowStyle,
   children,
 }: CalendarRowProps): ReactElement {
   const rowStyle = useAnimatedStyle(() => {
@@ -134,7 +137,7 @@ function CalendarRow({
       pointerEvents={interactive ? 'auto' : 'none'}
       accessibilityElementsHidden={!interactive}
       importantForAccessibility={interactive ? 'auto' : 'no-hide-descendants'}
-      style={[styles.row, rowStyle]}
+      style={[baseRowStyle, rowStyle]}
     >
       {children}
     </Animated.View>
@@ -155,6 +158,8 @@ export function CalendarWeekMonthMorph({
   onDayPress,
   style,
 }: CalendarWeekMonthMorphProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const [mode, setMode] = useState<CalendarMorphMode>('week');
   // 是否真正展开过月历：首次进入只挂当前周的 7 个日期格，其余整行占位；
@@ -319,6 +324,7 @@ export function CalendarWeekMonthMorph({
                 isCurrent={isCurrent}
                 reduceMotion={reduceMotion}
                 interactive={interactive}
+                rowStyle={styles.row}
               >
                 {row.map((day, columnIndex) => {
                   if (day === null) {
@@ -378,7 +384,8 @@ export function CalendarWeekMonthMorph({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -457,9 +464,10 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   checkedNumber: {
-    color: colors.sheet,
+    color: colors.doneText,
   },
   uncheckedNumber: {
     color: colors.ink,
   },
-});
+  });
+}

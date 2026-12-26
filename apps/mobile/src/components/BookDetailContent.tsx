@@ -10,14 +10,14 @@
  * - 章节点击与底部双操作都保留清晰回调；缺省回调时给友好胶囊提示；
  * - 本文件只从 theme / primitives / PosterCover / motion 取件。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { ArrowLeft, Package, Quote } from 'lucide-react-native';
 import type { PosterHue, PosterMotif } from '@glint/core';
 
 import type { BookRemovalPreview } from '../library/types';
-import type { ReaderPaperKey } from '../theme';
-import { colors, radii, SansText, SerifText } from '../theme';
+import type { ReaderPaperKey, ThemeColors } from '../theme';
+import { radii, SansText, SerifText, useTheme } from '../theme';
 import {
   CheckRing,
   FactTrio,
@@ -175,6 +175,8 @@ export function BookDetailContent({
   onPreviewBookRemoval,
   onDeleteBook,
 }: BookDetailContentProps): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const stats = book.stats;
   const readChapterCount = stats?.readChapterCount ?? 0;
   const chapterCount = stats?.chapterCount ?? 0;
@@ -598,7 +600,8 @@ export function BookDetailContent({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   actions: {
     rowGap: 8,
   },
@@ -784,4 +787,5 @@ const styles = StyleSheet.create({
   tailGap: {
     height: 8,
   },
-});
+  });
+}

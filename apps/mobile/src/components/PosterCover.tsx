@@ -19,7 +19,8 @@ import {
 } from '@glint/core';
 import type { PosterCoverPrimitive, PosterHue, PosterMotif } from '@glint/core';
 
-import { colors, insetCoverShadow, layout, resolveCoverRadius, SerifText } from '../theme';
+import { insetCoverShadow, layout, resolveCoverRadius, SerifText, useTheme } from '../theme';
+import type { ThemeColors } from '../theme';
 
 /** 封面标题最多保留的 Unicode 码点数（超出截断并追加省略号）。 */
 const COVER_TITLE_MAX_CODE_POINTS = 18;
@@ -144,6 +145,8 @@ export const PosterCover = memo(function PosterCover({
   style,
   accessibilityLabel,
 }: PosterCoverProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const height = width * layout.coverAspectRatio;
   const radius = resolveRadius(width);
 
@@ -244,6 +247,8 @@ export const InsetCover = memo(function InsetCover({
   style,
   ...coverProps
 }: InsetCoverProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const radius = resolveRadius(coverProps.width) + layout.insetRimWidth;
   return (
     <View
@@ -259,28 +264,30 @@ export const InsetCover = memo(function InsetCover({
   );
 });
 
-const styles = StyleSheet.create({
-  cover: {
-    overflow: 'hidden',
-  },
-  edge: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    borderWidth: 0.5,
-    borderColor: colors.coverEdge,
-  },
-  coverTitle: {
-    position: 'absolute',
-    textAlign: 'center',
-    includeFontPadding: false,
-  },
-  insetFrame: {
-    alignSelf: 'flex-start',
-    backgroundColor: colors.sheet,
-    padding: layout.insetRimWidth,
-    ...insetCoverShadow,
-  },
-});
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
+    cover: {
+      overflow: 'hidden',
+    },
+    edge: {
+      position: 'absolute',
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      borderWidth: 0.5,
+      borderColor: colors.coverEdge,
+    },
+    coverTitle: {
+      position: 'absolute',
+      textAlign: 'center',
+      includeFontPadding: false,
+    },
+    insetFrame: {
+      alignSelf: 'flex-start',
+      backgroundColor: colors.sheet,
+      padding: layout.insetRimWidth,
+      ...insetCoverShadow,
+    },
+  });
+}

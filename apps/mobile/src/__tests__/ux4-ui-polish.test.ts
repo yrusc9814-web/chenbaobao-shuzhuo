@@ -6,6 +6,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
+/* eslint-disable glint/no-serif-font-import -- 单测需要校验语义色板 Token 对齐，不加载 RN 组件 */
+import { lightColors } from '../theme/tokens';
+/* eslint-enable glint/no-serif-font-import */
+
 function readSource(relativePath: string): string {
   const url = new URL(relativePath, import.meta.url);
   const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
@@ -48,8 +52,8 @@ describe('U-1 今日页：打卡独立区块 + 小号暖米次键', () => {
 
 describe('U-2 设置页：瘦身与呼吸感升级（VAN-326 手风琴版）', () => {
   const source = readSource('../settings/SettingsOverlay.tsx');
-  const aiSection = sliceBetween(source, '{/* 1. AI 伴读与简评 */}', '{/* 2. 每日学习提醒 */}');
-  const reminderSection = sliceBetween(source, '{/* 2. 每日学习提醒 */}', '{/* 3. 书院与同步 */}');
+  const aiSection = sliceBetween(source, '{/* 2. AI 伴读与简评 */}', '{/* 3. 每日学习提醒 */}');
+  const reminderSection = sliceBetween(source, '{/* 3. 每日学习提醒 */}', '{/* 4. 书院与同步 */}');
 
   it('三行默认收起：单展开状态由 resolveInitialExpandedSection 初始化，默认全收起', () => {
     expect(source).toContain(
@@ -127,8 +131,8 @@ describe('U-2 设置页：瘦身与呼吸感升级（VAN-326 手风琴版）', (
     expect(switchBlock).toContain('onValueChange={() => {');
     expect(switchBlock).toContain('void handleToggleReminder();');
     expect(switchBlock).toContain('disabled={reminderBusy || !reminderReady}');
-    expect(switchBlock).toContain('trackColor={{ false: colors.ink3, true: colors.baize }}');
-    expect(switchBlock).toContain('thumbColor={colors.sheet}');
+    expect(switchBlock).toContain('trackColor={{ false: colors.switchTrackOff, true: colors.switchTrackOn }}');
+    expect(switchBlock).toContain('thumbColor={colors.switchThumb}');
     expect(switchBlock).toContain('accessibilityLabel="每日学习提醒开关"');
     expect(source).toContain(
       "reminderSwitchWrap: {\n    minWidth: 48,\n    minHeight: 48,\n    alignItems: 'flex-end',\n    justifyContent: 'center',\n  },",
@@ -145,7 +149,7 @@ describe('U-2 设置页：瘦身与呼吸感升级（VAN-326 手风琴版）', (
     // 点击行头或箭头切换展开，二者各自是独立 Pressable。
     const rowHead = sliceBetween(
       reminderSection,
-      '{/* 2. 每日学习提醒 */}',
+      '{/* 3. 每日学习提醒 */}',
       '<View style={styles.reminderSwitchWrap}>',
     );
     expect((rowHead.match(/<Pressable/g) ?? []).length).toBe(1);
@@ -158,7 +162,7 @@ describe('U-2 设置页：瘦身与呼吸感升级（VAN-326 手风琴版）', (
     expect(source).toContain(
       "headerChevronSlot: {\n    width: 48,\n    height: 48,\n    alignItems: 'center',\n    justifyContent: 'center',\n  },",
     );
-    expect((source.match(/style=\{styles\.headerChevronSlot\}/g) ?? []).length).toBe(2);
+    expect((source.match(/style=\{styles\.headerChevronSlot\}/g) ?? []).length).toBe(3);
     expect(source).toContain("chevronKey: {\n    minWidth: 48,\n    minHeight: 48,");
     const chevronKey = sliceBetween(
       reminderSection,
@@ -205,11 +209,11 @@ describe('U-2 设置页：瘦身与呼吸感升级（VAN-326 手风琴版）', (
     expect(source).toContain(
       "sectionSummaryTrailing: {\n    flexShrink: 1,\n    maxWidth: '46%',\n    color: colors.ink3,\n  },",
     );
-    expect((source.match(/style=\{styles\.sectionSummaryTrailing\}/g) ?? []).length).toBe(2);
+    expect((source.match(/style=\{styles\.sectionSummaryTrailing\}/g) ?? []).length).toBe(3);
     expect(aiSection).toContain('numberOfLines={1}');
     expect(aiSection).toContain('ellipsizeMode="tail"');
     expect(aiSection).toContain('style={styles.sectionSummaryTrailing}');
-    const clubSection = sliceBetween(source, '{/* 3. 书院与同步 */}', '</ScrollView>');
+    const clubSection = sliceBetween(source, '{/* 4. 书院与同步 */}', '</ScrollView>');
     expect(clubSection).toContain('numberOfLines={1}');
     expect(clubSection).toContain('ellipsizeMode="tail"');
     expect(clubSection).toContain('style={styles.sectionSummaryTrailing}');
@@ -274,7 +278,7 @@ describe('U-5 练习：解析纵条与暖米证据键', () => {
     const capsule = sliceBetween(
       source,
       '/** 「查看原书依据」紧凑胶囊',
-      'const styles = StyleSheet.create({',
+      'const createStyles = (colors: ThemeColors) => StyleSheet.create({',
     );
     expect(capsule).toContain('color={colors.ink}');
     expect(capsule).not.toContain('colors.onBaize');
@@ -374,10 +378,14 @@ describe('P1 设置页 Switch：关闭态轨道改用 ink3 提升辨识度', () 
   const source = readSource('../settings/SettingsOverlay.tsx');
 
   it('关闭态轨道从 hairline 提升到 ink3，拇指仍为 sheet', () => {
-    expect(source).toContain('trackColor={{ false: colors.ink3, true: colors.baize }}');
+    expect(source).toContain('trackColor={{ false: colors.switchTrackOff, true: colors.switchTrackOn }}');
     expect(source).not.toContain('trackColor={{ false: colors.hairline, true: colors.baize }}');
     const switchBlock = sliceBetween(source, '<Switch', '/>');
-    expect(switchBlock).toContain('thumbColor={colors.sheet}');
+    expect(switchBlock).toContain('thumbColor={colors.switchThumb}');
+    expect(lightColors.switchTrackOff).toBe(lightColors.ink3);
+    expect(lightColors.switchTrackOff).not.toBe(lightColors.hairline);
+    expect(lightColors.switchTrackOn).toBe(lightColors.baize);
+    expect(lightColors.switchThumb).toBe(lightColors.sheet);
   });
 });
 

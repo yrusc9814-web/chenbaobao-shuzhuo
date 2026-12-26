@@ -1,5 +1,5 @@
 /**
- * VAN-326 设置页手风琴：三行默认收起、单展开。
+ * VAN-326 设置页手风琴：四行默认收起、单展开与动态外观迁移。
  *
  * 纯函数直接导入断言；组件接线只读源码，不加载 React / RN。
  */
@@ -7,9 +7,14 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  APP_THEME_MODE_OPTIONS,
+  SETTINGS_ACCORDION_SECTIONS,
+  SETTINGS_SECTION_COUNT,
   describeAiSectionSummary,
+  describeAppearanceSectionSummary,
   describeClubSectionSummary,
   describeReminderSectionSummary,
+  formatSettingsSectionCount,
   resolveInitialExpandedSection,
 } from '../view-model';
 
@@ -18,6 +23,38 @@ function readSource(relativePath: string): string {
   const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
   return readFileSync(filePath, 'utf8');
 }
+
+describe('SETTINGS_ACCORDION_SECTIONS / formatSettingsSectionCount', () => {
+  it('四项手风琴顺序稳定且计数动态输出「共 4 项」', () => {
+    expect(SETTINGS_ACCORDION_SECTIONS).toEqual(['appearance', 'ai', 'reminder', 'club']);
+    expect(SETTINGS_ACCORDION_SECTIONS).toHaveLength(4);
+    expect(SETTINGS_SECTION_COUNT).toBe(4);
+    expect(formatSettingsSectionCount()).toBe('共 4 项');
+    expect(formatSettingsSectionCount(3)).toBe('共 3 项');
+    expect(formatSettingsSectionCount(-1)).toBe('共 0 项');
+    expect(formatSettingsSectionCount(Number.NaN)).toBe('共 0 项');
+  });
+});
+
+describe('APP_THEME_MODE_OPTIONS / describeAppearanceSectionSummary', () => {
+  it('三档选项顺序为浅色 / 深色 / 跟随系统', () => {
+    expect(APP_THEME_MODE_OPTIONS).toEqual([
+      { value: 'light', label: '浅色' },
+      { value: 'dark', label: '深色' },
+      { value: 'system', label: '跟随系统' },
+    ]);
+  });
+
+  it('合法模式返回对应中文标签，非法脏值安全回退为「浅色」', () => {
+    expect(describeAppearanceSectionSummary('light')).toBe('浅色');
+    expect(describeAppearanceSectionSummary('dark')).toBe('深色');
+    expect(describeAppearanceSectionSummary('system')).toBe('跟随系统');
+    expect(describeAppearanceSectionSummary('')).toBe('浅色');
+    expect(describeAppearanceSectionSummary('sepia')).toBe('浅色');
+    expect(describeAppearanceSectionSummary(null as unknown as string)).toBe('浅色');
+    expect(describeAppearanceSectionSummary(undefined as unknown as string)).toBe('浅色');
+  });
+});
 
 describe('describeAiSectionSummary', () => {
   it('已配置时带厂商中文名（OpenAI 兼容 / Google Gemini / Anthropic）', () => {
@@ -157,6 +194,7 @@ describe('resolveInitialExpandedSection', () => {
     expect(resolveInitialExpandedSection('club')).toBe('club');
     expect(resolveInitialExpandedSection(null)).toBeNull();
     expect(resolveInitialExpandedSection(undefined)).toBeNull();
+    expect(resolveInitialExpandedSection('appearance' as never)).toBeNull();
     expect(resolveInitialExpandedSection('ai' as never)).toBeNull();
     expect(resolveInitialExpandedSection('reminder' as never)).toBeNull();
     expect(resolveInitialExpandedSection('' as never)).toBeNull();
@@ -167,7 +205,7 @@ describe('resolveInitialExpandedSection', () => {
 describe('SettingsOverlay 手风琴接线（源码断言）', () => {
   const source = readSource('../SettingsOverlay.tsx');
 
-  it('默认三行收起：expandedSection 由 resolveInitialExpandedSection 初始化，单展开互斥', () => {
+  it('默认四行收起：expandedSection 由 resolveInitialExpandedSection 初始化，单展开互斥', () => {
     expect(source).toContain(
       'const [expandedSection, setExpandedSection] = useState<SettingsAccordionSection | null>(() =>\n    resolveInitialExpandedSection(initialSection),\n  );',
     );
@@ -180,19 +218,48 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
     expect(source).toContain('if (initial !== null) {\n      setExpandedSection(initial);\n    }');
   });
 
+  it('顶栏计数走 formatSettingsSectionCount，不再硬编码「共 3 项」', () => {
+    expect(source).toContain('{formatSettingsSectionCount()}');
+    expect(source).not.toContain('共 3 项');
+  });
+
+  it('全量动态主题迁移：useTheme + createStyles(colors) + Switch 语义色', () => {
+    expect(source).toContain('const { colors, themeMode, setThemeMode } = useTheme();');
+    expect(source).toContain('const styles = useMemo(() => getThemedStyles(colors), [colors]);');
+    expect(source).toContain('function createStyles(colors: ThemeColors)');
+    expect(source).toContain('const themedStylesCache = new WeakMap<ThemeColors, ReturnType<typeof createStyles>>();');
+    expect(source).not.toContain('const styles = StyleSheet.create(');
+    expect(source).toContain('trackColor={{ false: colors.switchTrackOff, true: colors.switchTrackOn }}');
+    expect(source).toContain('thumbColor={colors.switchThumb}');
+  });
+
+  it('外观与深浅色区块接线：三档纸面 Chip 点选即切', () => {
+    const appearanceSection = source.slice(
+      source.indexOf('{/* 1. 外观与深浅色 */}'),
+      source.indexOf('{/* 2. AI 伴读与简评 */}'),
+    );
+    expect(appearanceSection).toContain('title="外观与深浅色"');
+    expect(appearanceSection).toContain('describeAppearanceSectionSummary(themeMode)');
+    expect(appearanceSection).toContain('在纸面日间阅读与深松夜墨界面间切换。');
+    expect(appearanceSection).toContain('APP_THEME_MODE_OPTIONS.map');
+    expect(appearanceSection).toContain('surface="paper"');
+    expect(appearanceSection).toContain('selected={themeMode === option.value}');
+    expect(appearanceSection).toContain('setThemeMode(option.value);');
+  });
+
   it('Chevron 图标与减弱动态真正接入展开过渡', () => {
     expect(source).toContain("import { ArrowLeft, ChevronDown, ChevronRight } from 'lucide-react-native';");
     expect(source).toContain("import { useEffectiveReducedMotion } from '../components/motion';");
     expect(source).toContain('const reduceMotion = useEffectiveReducedMotion();');
     expect(source).toContain('reducedMotion={reduceMotion}');
-    expect(source.match(/<ChevronDown size=\{16\} color=\{colors\.ink3\}/g)?.length ?? 0).toBe(3);
-    expect(source.match(/<ChevronRight size=\{16\} color=\{colors\.ink3\}/g)?.length ?? 0).toBe(3);
+    expect(source.match(/<ChevronDown size=\{16\} color=\{colors\.ink3\}/g)?.length ?? 0).toBe(4);
+    expect(source.match(/<ChevronRight size=\{16\} color=\{colors\.ink3\}/g)?.length ?? 0).toBe(4);
   });
 
   it('Switch 不嵌套在 Pressable 内（兄弟结构）', () => {
     const reminderSection = source.slice(
-      source.indexOf('{/* 2. 每日学习提醒 */}'),
-      source.indexOf('{/* 3. 书院与同步 */}'),
+      source.indexOf('{/* 3. 每日学习提醒 */}'),
+      source.indexOf('{/* 4. 书院与同步 */}'),
     );
     const wrapIdx = reminderSection.indexOf('<View style={styles.reminderSwitchWrap}>');
     expect(wrapIdx).toBeGreaterThan(-1);
@@ -202,6 +269,7 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
   });
 
   it('行头可点、带 expanded 无障碍状态与 48dp 热区', () => {
+    expect((source.match(/accessibilityState=\{\{ expanded: appearanceExpanded \}\}/g) ?? []).length).toBe(1);
     expect((source.match(/accessibilityState=\{\{ expanded: aiExpanded \}\}/g) ?? []).length).toBe(1);
     expect((source.match(/accessibilityState=\{\{ expanded: reminderExpanded \}\}/g) ?? []).length).toBe(2);
     expect((source.match(/accessibilityState=\{\{ expanded: clubExpanded \}\}/g) ?? []).length).toBe(1);
@@ -231,16 +299,16 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
     expect(source).not.toContain('expo-linear-gradient');
   });
 
-  it('AC1 提醒行左侧 Pressable 可收缩，Switch 与箭头为兄弟，三行箭头槽右对齐', () => {
+  it('AC1 提醒行左侧 Pressable 可收缩，Switch 与箭头为兄弟，四行箭头槽右对齐', () => {
     expect(source).toContain('style={[styles.sectionHeader, styles.reminderHeaderPress]}');
     expect(source).toContain('reminderHeaderPress: {\n    flex: 1,\n    minWidth: 0,\n  },');
     expect(source).toContain(
       "reminderRow: {\n    flexDirection: 'row',\n    alignItems: 'center',\n    columnGap: 8,\n    marginTop: 4,\n  },",
     );
-    // 第 1 / 3 行用 48dp 居中槽；第 2 行 chevronKey 同样 48dp 居中，三行箭头右缘一致。
+    // 第 1 / 2 / 4 行用 48dp 居中槽；第 3 行 chevronKey 同样 48dp 居中，四行箭头右缘一致。
     expect(
       (source.match(/style=\{styles\.headerChevronSlot\}/g) ?? []).length,
-    ).toBe(2);
+    ).toBe(3);
     expect(source).toContain(
       "headerChevronSlot: {\n    width: 48,\n    height: 48,\n    alignItems: 'center',\n    justifyContent: 'center',\n  },",
     );
@@ -252,8 +320,8 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
 
   it('AC2 通知权限被拒引导块移出提醒折叠体，收起态拨 Switch 也能立即看到', () => {
     const reminderSection = source.slice(
-      source.indexOf('{/* 2. 每日学习提醒 */}'),
-      source.indexOf('{/* 3. 书院与同步 */}'),
+      source.indexOf('{/* 3. 每日学习提醒 */}'),
+      source.indexOf('{/* 4. 书院与同步 */}'),
     );
     const foldStart = reminderSection.indexOf('{reminderExpanded ? (');
     const foldEnd = reminderSection.indexOf(') : null}', foldStart);
@@ -270,24 +338,28 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
     expect(permissionBlock).toContain('style={[styles.permissionKey, styles.wellCapsule]}');
   });
 
-  it('AC3 第 1 / 3 行标题区可收缩，右侧摘要单行省略并限宽防挤压', () => {
+  it('AC3 第 1 / 2 / 4 行标题区可收缩，右侧摘要单行省略并限宽防挤压', () => {
     expect(source).toContain('sectionHeadText: {\n    flex: 1,\n    minWidth: 0,\n  },');
     expect(source).toContain(
       "sectionSummaryTrailing: {\n    flexShrink: 1,\n    maxWidth: '46%',\n    color: colors.ink3,\n  },",
     );
-    const aiSection = source.slice(
-      source.indexOf('{/* 1. AI 伴读与简评 */}'),
-      source.indexOf('{/* 2. 每日学习提醒 */}'),
+    const appearanceSection = source.slice(
+      source.indexOf('{/* 1. 外观与深浅色 */}'),
+      source.indexOf('{/* 2. AI 伴读与简评 */}'),
     );
-    const clubSection = source.slice(source.indexOf('{/* 3. 书院与同步 */}'));
-    for (const section of [aiSection, clubSection]) {
+    const aiSection = source.slice(
+      source.indexOf('{/* 2. AI 伴读与简评 */}'),
+      source.indexOf('{/* 3. 每日学习提醒 */}'),
+    );
+    const clubSection = source.slice(source.indexOf('{/* 4. 书院与同步 */}'));
+    for (const section of [appearanceSection, aiSection, clubSection]) {
       expect(section).toContain('numberOfLines={1}');
       expect(section).toContain('ellipsizeMode="tail"');
       expect(section).toContain('style={styles.sectionSummaryTrailing}');
     }
     expect(
       (source.match(/style=\{styles\.sectionSummaryTrailing\}/g) ?? []).length,
-    ).toBe(2);
+    ).toBe(3);
     // 提醒行左侧副摘要仍沿用无 maxWidth 的 sectionSummary。
     expect(source).toContain('style={styles.sectionSummary}');
   });

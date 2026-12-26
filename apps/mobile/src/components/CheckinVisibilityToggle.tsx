@@ -17,7 +17,7 @@ import {
   shouldShowCheckinShareToggle,
   toggleCheckinOnlyMe,
 } from '../library/checkin-visibility';
-import { colors, SansText } from '../theme';
+import { SansText, useTheme } from '../theme';
 
 /** 打卡可见性开关状态（`useCheckinOnlyMe` 的返回值）。 */
 export interface CheckinOnlyMeState {
@@ -70,6 +70,7 @@ export function CheckinVisibilityToggle({
   onToggle,
   disabled = false,
 }: CheckinVisibilityToggleProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <Pressable
       onPress={disabled ? undefined : onToggle}
@@ -105,7 +106,7 @@ export function CheckinVisibilityToggle({
           padding: 2,
           justifyContent: 'center',
           alignItems: onlyMe ? 'flex-end' : 'flex-start',
-          backgroundColor: onlyMe ? colors.ink : colors.hairline,
+          backgroundColor: onlyMe ? colors.switchTrackOn : colors.switchTrackOff,
         }}
       >
         <View
@@ -113,7 +114,7 @@ export function CheckinVisibilityToggle({
             width: 20,
             height: 20,
             borderRadius: 10,
-            backgroundColor: colors.sheet,
+            backgroundColor: colors.switchThumb,
           }}
         />
       </View>

@@ -22,7 +22,9 @@ import {
 } from '@glint/core';
 
 import {
+  APP_META_KEYS,
   getReaderPreferences,
+  readAppMeta,
   setReaderPreferences,
   type ReaderFontFamily,
   type ReaderPreferences,
@@ -78,6 +80,7 @@ export interface ReaderSession {
   readonly chapters: readonly ReaderChapterContent[];
   readonly progress: ReaderProgressState;
   readonly preferences: ReaderPreferences;
+  readonly hasPersistedPaperTheme?: boolean;
 }
 
 /** `saveReaderProgress` 入参。 */
@@ -420,6 +423,9 @@ export async function loadReaderSession(
     [bookId],
   );
   const preferences = await getReaderPreferences(driver);
+  const rawPaperTheme = await readAppMeta(driver, APP_META_KEYS.readerPaperTheme);
+  const hasPersistedPaperTheme =
+    rawPaperTheme === 'white' || rawPaperTheme === 'warm' || rawPaperTheme === 'night';
   return {
     bookId: book.id,
     title: book.title,
@@ -429,6 +435,7 @@ export async function loadReaderSession(
     chapters,
     progress: toProgressState(progressRow),
     preferences,
+    hasPersistedPaperTheme,
   };
 }
 

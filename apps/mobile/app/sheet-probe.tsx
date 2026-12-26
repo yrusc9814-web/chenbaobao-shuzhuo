@@ -29,25 +29,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { countHanCharacters, PROBE_ARTICLE } from '../src/probe/article';
-import { SerifText } from '../src/theme';
-
-const colors = {
-  baize: '#0E3B2C',
-  onBaize: '#FFFFFF',
-  onBaize2: '#A9C4B7',
-  onBaize3: '#6E9483',
-  baizeHairline: 'rgba(255,255,255,0.13)',
-  baizeChip: 'rgba(255,255,255,0.09)',
-  sheet: '#FFFFFF',
-  wash: '#F4F2EC',
-  hairline: '#E9E7E1',
-  ink: '#17171A',
-  ink2: '#5E6064',
-  ink3: '#9A9CA1',
-  key: '#1B1B1F',
-  rust: '#C9500F',
-  leaf: '#1F7A4D',
-} as const;
+import { SerifText, useTheme, type ThemeColors } from '../src/theme';
 
 const SNAP_POINTS = ['25%', '55%', '88%'] as const;
 /** 档位描述只用于事件日志与读数，避免与吸附点混写。 */
@@ -62,6 +44,8 @@ const CHAPTERS = PROBE_ARTICLE.sections.map((section, index) => ({
 }));
 
 export default function SheetProbeScreen(): React.JSX.Element {
+  const { colors, isDark } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const sheetRef = useRef<BottomSheet>(null);
   const [sheetIndex, setSheetIndex] = useState<number>(-1);
@@ -104,9 +88,15 @@ export default function SheetProbeScreen(): React.JSX.Element {
 
   const renderBackdrop = useCallback(
     (props: BottomSheetBackdropProps) => (
-      <BottomSheetBackdrop {...props} appearsOnIndex={0} disappearsOnIndex={-1} opacity={0.45} pressBehavior="close" />
+      <BottomSheetBackdrop
+        {...props}
+        appearsOnIndex={0}
+        disappearsOnIndex={-1}
+        opacity={isDark ? 0.68 : 0.42}
+        pressBehavior="close"
+      />
     ),
-    [],
+    [isDark],
   );
 
   return (
@@ -254,7 +244,8 @@ export default function SheetProbeScreen(): React.JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: colors.baize,
@@ -352,7 +343,7 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   keyLabel: {
-    color: colors.sheet,
+    color: colors.keyText,
     fontSize: 16,
     fontWeight: '600',
   },
@@ -442,3 +433,4 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
 });
+}

@@ -34,7 +34,7 @@ import {
   WashWell,
   showPillToast,
 } from '../components';
-import { colors, layout, radii, SansText, SerifText } from '../theme';
+import { layout, radii, SansText, SerifText, useTheme, type ThemeColors } from '../theme';
 import { localDateOf } from '../db/checkin-store';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { listBookFavoriteHighlights, setHighlightFavorite } from '../db/highlight-store';
@@ -90,11 +90,13 @@ function FavoriteQuoteCard({
   deleting,
   onOpen,
   onRemove,
+  styles,
 }: {
   readonly item: FavoriteHighlightRecord;
   readonly deleting: boolean;
   readonly onOpen: (item: FavoriteHighlightRecord) => void;
   readonly onRemove: (item: FavoriteHighlightRecord) => void;
+  readonly styles: ReturnType<typeof createStyles>;
 }): ReactElement {
   const notes = splitFavoriteNotes(item.notes);
   const openable = canOpenFavoriteSource(item);
@@ -176,6 +178,8 @@ export function FavoriteQuotesOverlay({
   onOpenSource,
   onFavoritesChanged,
 }: FavoriteQuotesOverlayProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [items, setItems] = useState<readonly FavoriteHighlightRecord[]>([]);
   const [status, setStatus] = useState<LoadStatus>('loading');
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
@@ -307,7 +311,7 @@ export function FavoriteQuotesOverlay({
         <SheetBar
           title="我的金句"
           mark={<RoundKey icon={ArrowLeft} accessibilityLabel="关闭我的金句" onPress={onClose} />}
-          trailing={<SansText variant="meta">{favoriteCountLabel(total)}</SansText>}
+          trailing={<SansText variant="meta" style={styles.barMeta}>{favoriteCountLabel(total)}</SansText>}
         />
       }
     >
@@ -383,6 +387,7 @@ export function FavoriteQuotesOverlay({
                 deleting={deletingIds.has(item.id)}
                 onOpen={handleOpen}
                 onRemove={handleRemove}
+                styles={styles}
               />
             ))}
           </>
@@ -392,7 +397,11 @@ export function FavoriteQuotesOverlay({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
+  barMeta: {
+    color: colors.ink3,
+  },
   scroll: {
     flex: 1,
   },
@@ -486,3 +495,4 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
 });
+}

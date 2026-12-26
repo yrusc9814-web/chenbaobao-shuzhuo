@@ -47,25 +47,73 @@ All dimensions in the nine baseline sections below are iOS points (1pt = 1dp on 
 
 ## Project Overrides (Glint V1 · Android)
 
-> **Normative.** The four rules below and the brand/Android red lines that follow are binding for Glint V1 on Android. Where they conflict with the nine Baize Folio sections above, these overrides win. The nine sections are retained verbatim from the Baize Folio source; every `pt` in them maps 1:1 to Android `dp`, and every `px` in the front matter maps 1:1 to `dp`.
+> **Normative.** The overrides below (including global light/dark/system theme and Baize Nocturne dark tokens) and the brand/Android red lines that follow are binding for Glint V1 on Android. Where they conflict with the nine Baize Folio sections above, these overrides win. The nine sections are retained verbatim from the Baize Folio source as the **light-mode baseline**; every `pt` in them maps 1:1 to Android `dp`, and every `px` in the front matter maps 1:1 to `dp`.
 
 ### PO-1 · Android 中文字体覆盖策略与编译期禁粗体硬锁
 
-- **内嵌衬线字体**：UI 的衬线角色（屏幕标题、书名、人名、台呢上的大数字）内嵌 **思源宋体 Regular**（Source Han Serif SC Regular）动态子集，字库 = `GB2312 ~6700 常用汉字 ∪ 内置 3 本示范书全文字符`，体积约 **2.5–3.2 MB**。极少数生僻字回退系统字体；CI 必须跑**缺字检查**（扫描全部 UI 文案与 3 本内置示范书正文，发现子集外字符即失败）。
+- **内嵌衬线字体**：UI 的衬线角色（屏幕标题、书名、人名、台呢上的大数字）内嵌 **思源宋体 Regular**（Source Han Serif SC Regular）动态子集，字库 = `GB2312 ~6700 常用汉字 ∪ 内置示范书全文字符`，体积约 **2.5–3.2 MB**。极少数生僻字回退系统字体；CI 必须跑**缺字检查**（扫描全部 UI 文案与内置示范书正文，发现子集外字符即失败）。
 - **编译期禁粗体硬锁**：业务层统一使用 `<SerifText>`。其 props 类型为 `Omit<TextStyle, 'fontWeight'>`，从 TypeScript 类型层面封死 `fontWeight`，任何粗体衬线在编译期即报错。描述性文字统一使用 `<SansText>`。
 - **禁止绕过封装**：ESLint 规则禁止业务代码直接书写衬线 `fontFamily`（不得绕过 `<SerifText>` / `<SansText>` 封装），也禁止通过 `style` 断言、模块补丁等方式恢复 `fontWeight`。
 - **系统无衬线**：阅读器长正文与 UI 无衬线描述统一使用 **Android 系统默认无衬线字体**（不写死 `sans-serif-medium`、`Noto Sans CJK` 等具体字体名），保证 100% 零缺字并跟随系统字体设置。
 - 原规范中「Medium 500 only below 15pt」等 iOS 字重细则在 Android 侧由 `<SerifText>` 的单一 Regular 字重取代；层级只靠字号与颜色表达。
 
-### PO-2 · 轻阅读器独立护眼三色模式
+### PO-2 · 全局深浅色模式与轻阅读器护眼三色协同
 
-- **仅轻阅读器正文页**支持切换三档护眼纸色：
-  - 纯白 `#FFFFFF`（默认，与 `sheet` 一致）
+- **全局深浅色模式（`light` / `dark` / `system`）**：设置页「外观与深浅色」支持在 **浅色**、**深色**、**跟随系统** 三档间无闪烁瞬切，偏好写入本地 `app_meta`（`app_theme_mode`），默认 `light`（纸面日间 Baize Folio），零改变既有浅色视觉；深色采用 **Baize Nocturne（深松台呢 + 夜墨纸面）** 语义色板，禁用纯黑与死白，海报色（11 键 `poster`）与浅色完全一致、不改书封色相。
+- **轻阅读器局部三档护眼纸色**：仅轻阅读器正文页支持切换三档护眼纸色：
+  - 纯白 `#FFFFFF`（默认，与浅色 `sheet` 一致）
   - 暖米 `#F5F0E4`
   - 夜读墨绿 `#10201A`，配浅米正文 `#EAE4D7`
-- 该模式是阅读器**局部**状态，不进全局主题；离开阅读器立即回归 `Baize Folio`（台呢 `#0E3B2C` + 白纸），其他页面不得出现护眼纸色。
-- 夜读模式下正文、标题、辅助信息对比度均须 `≥ 4.5:1`；链接仍用 indigo `#3B36D9` 的可读替代（`#A9C4B7`）而非新增颜色。
+- **协同规则**：当全局切到深色（`dark` 或 `system` 解析为深色）且阅读器未手动锁定纸色时，阅读器优先采用 `night` 夜读墨绿纸面；用户在阅读器内仍可独立临时切换 `white / warm / night` 三档纸色，与全局外观互不冲突。离开阅读器后，其余页面始终回归当前全局主题（浅色 `Baize Folio` 或深色 `Baize Nocturne`），不会把暖米等阅读器纸色泄漏到全局。
+- 夜读模式下正文、标题、辅助信息对比度均须 `≥ 4.5:1`；`ink2` / 链接使用 `#A9C4B7`（可读替代），`evidenceInk` 使用 `#F6C177`（`white` / `warm` 为 `#A8430B`）。
 - 海报色、书封、圆角与排印规则在阅读器内继续有效，只替换「纸底色」这一项。
+
+### PO-2b · Baize Nocturne（深松台呢 + 夜墨纸面）语义 Token 对照表
+
+> 以下色值与 `apps/mobile/src/theme/tokens.ts` 中的 `lightColors` / `darkColors` 唯一真源严格对齐；业务代码必须经由 `useTheme()` 读取语义键，禁止硬编码十六进制色值或回退到模块顶层静态 `colors`。
+
+| 语义键 | 浅色 Baize Folio (`lightColors`) | 深色 Baize Nocturne (`darkColors`) | 用途 |
+|--------|----------------------------------|------------------------------------|------|
+| `baize` | `#0E3B2C` | `#08241B` | 台呢主色（屏幕背景、状态栏与手势条下） |
+| `baizeDeep` | `#0A2E22` | `#051912` | 更深台呢（大色盘、台呢深色 Tab Bar） |
+| `baizeLift` | `#15493A` | `#0F3327` | 提亮台呢（背景大色盘） |
+| `onBaize` | `#FFFFFF` | `#EAE4D7` | 台呢主文字 |
+| `onBaize2` | `#A9C4B7` | `#9AB5A8` | 台呢次级文字 |
+| `onBaize3` | `#6E9483` | `#729485` | 台呢三级文字 |
+| `baizeHairline` | `rgba(255,255,255,0.13)` | `rgba(234,228,215,0.12)` | 台呢分隔线 |
+| `baizeChip` | `rgba(255,255,255,0.09)` | `rgba(234,228,215,0.09)` | 台呢 chip / 圆形键填充 |
+| `baizeChipText` | `#D3E2DA` | `#C8D9D0` | 台呢 chip 文字 |
+| `baizePlusRing` | `rgba(255,255,255,0.28)` | `rgba(234,228,215,0.24)` | 台呢 Tab Bar 中间加号环 |
+| `sheet` | `#FFFFFF` | `#10201A` | 主纸面（sheet / 自由卡片 / Tab Bar） |
+| `wash` | `#F4F2EC` | `#162A22` | 纸内水洼（日期块、输入框、静默胶囊） |
+| `hairline` | `#E9E7E1` | `rgba(234,228,215,0.13)` | 纸面 1dp 分隔线与加号环 |
+| `ink` | `#17171A` | `#EAE4D7` | 主墨（衬线标题、人名、数字、图标） |
+| `ink2` | `#5E6064` | `#A3B8AE` | 次级墨（署名、正文、说明） |
+| `ink3` | `#9A9CA1` | `#7A9689` | 三级墨（时间、计数、eyebrow、未选中 Tab） |
+| `coverEdge` | `rgba(0,0,0,0.10)` | `rgba(234,228,215,0.14)` | 书封外沿 0.5dp 细边 |
+| `link` | `#3B36D9` | `#8FA8FF` | 文字链接与未读点 |
+| `key` | `#1B1B1F` | `#EAE4D7` | 纸面主实心胶囊键底色 |
+| `keyText` | `#FFFFFF` | `#10201A` | 纸面主实心胶囊键文字 |
+| `feltKeyBg` | `#FFFFFF` | `#EAE4D7` | 台呢主实心胶囊键底色 |
+| `feltKeyText` | `#17171A` | `#10201A` | 台呢主实心胶囊键文字 |
+| `chipSelectedBg` | `#FFFFFF` | `#10201A` | 纸面 Chip 选中态底色 |
+| `chipSelectedText` | `#17171A` | `#EAE4D7` | 纸面 Chip 选中态文字 |
+| `feltChipSelectedBg` | `#FFFFFF` | `#EAE4D7` | 台呢 Chip 选中态底色 |
+| `feltChipSelectedText` | `#17171A` | `#10201A` | 台呢 Chip 选中态文字 |
+| `splashPaper` | `#F7F4EC` | `#08241B` | 启动宣纸底 |
+| `done` | `#0E3B2C` | `#3AA37B` | 已完成 / 进度填充 |
+| `doneText` | `#FFFFFF` | `#08241B` | 已完成勾环 / 填充上文字 |
+| `correctOptionTint` | `#EAF3EE` | `#16382B` | 刷题选对极淡底 |
+| `warning` | `#C9500F` | `#E06D2E` | 选错 / 逾期锈橙（仅文字与描边） |
+| `cardStackShade` | `#F4F2EC` | `#091410` | 叠卡后层遮色 |
+| `scrim` | `rgba(0,0,0,0.42)` | `rgba(3,10,7,0.68)` | 弹窗遮罩 |
+| `switchTrackOff` | `#9A9CA1` | `#243E33` | Switch 关闭轨道 |
+| `switchTrackOn` | `#0E3B2C` | `#3AA37B` | Switch 开启轨道 |
+| `switchThumb` | `#FFFFFF` | `#EAE4D7` | Switch 滑块 |
+| `toastBg` | `#1B1B1F` | `#183127` | 胶囊提示条底色 |
+| `toastText` | `#FFFFFF` | `#EAE4D7` | 胶囊提示条文字 |
+
+海报色（`poster` 11 键：`orange / rust / yellow / cobalt / cream / pink / rose / plum / leaf / mint / night`）浅色与深色共用同一套色值，不做反色或降饱和处理。
 
 ### PO-3 · 刷题正误语义反馈
 

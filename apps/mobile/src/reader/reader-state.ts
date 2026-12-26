@@ -18,6 +18,7 @@ import {
   READER_FONT_SIZE_MAX,
   READER_FONT_SIZE_MIN,
   clampReaderFontSize,
+  type ReaderPaperTheme,
 } from '../db/app-meta';
 import type { ReaderOpenMode, ReaderProgressState } from '../db/reader-store';
 
@@ -408,4 +409,68 @@ export function resolveReaderProgressAnchors(
   }
 
   return { resumeAnchor, furthestAnchor: furthest };
+}
+
+/* ------------------------------------------------------------------ */
+/* 阅读器纸色与全局深浅色联动（纯函数）                                  */
+/* ------------------------------------------------------------------ */
+
+/** 校验纸色值是否落在白 / 暖 / 夜三档之内。 */
+function isValidPaperThemeValue(value: unknown): value is ReaderPaperTheme {
+  return value === 'white' || value === 'warm' || value === 'night';
+}
+
+/**
+ * 计算打开阅读器时实际生效的护眼纸色。
+ *
+ * - 未手动锁死纸色且全局处于深色时，优先采用夜读 `'night'`；
+ * - 已有手动纸色选择时，尊重用户保存的 `savedPaperTheme`
+ *   （允许在全局深色下临时切回 `'white' / 'warm'`，也允许在全局浅色下选 `'night'`）；
+ * - 非法脏值安全回退 `'white'`。
+ */
+export function resolveEffectiveReaderPaperTheme(input: {
+  readonly savedPaperTheme: ReaderPaperTheme;
+  readonly hasManualPaperOverride: boolean;
+  readonly isAppDark: boolean;
+}): ReaderPaperTheme {
+  const safeSaved: ReaderPaperTheme = isValidPaperThemeValue(input.savedPaperTheme)
+    ? input.savedPaperTheme
+    : 'white';
+  if (!input.hasManualPaperOverride && input.isAppDark) {
+    return 'night';
+  }
+  return safeSaved;
+}
+
+/**
+ * 计算全局深浅色切换时阅读器当前纸色的联动结果。
+ *
+ * - 全局从浅色切为深色且未手动锁死纸色时，平滑切到 `'night'`；
+ * - 全局从深色切回浅色且未手动锁死纸色、且当前 `'night'` 为自动切换而来时，
+ *   回退到 `fallbackPaperTheme`（缺省或非法时回落 `'white'`）；
+ * - 其余情况一律保持当前 `currentPaperTheme`，避免打扰用户在 `Aa` 面板里的临时选择。
+ */
+export function resolvePaperThemeOnAppDarkChange(input: {
+  readonly currentPaperTheme: ReaderPaperTheme;
+  readonly fallbackPaperTheme?: ReaderPaperTheme;
+  readonly hasManualPaperOverride: boolean;
+  readonly autoAppliedNight?: boolean;
+  readonly prevIsDark: boolean;
+  readonly nextIsDark: boolean;
+}): ReaderPaperTheme {
+  const safeCurrent: ReaderPaperTheme = isValidPaperThemeValue(input.currentPaperTheme)
+    ? input.currentPaperTheme
+    : 'white';
+  if (!input.prevIsDark && input.nextIsDark && !input.hasManualPaperOverride) {
+    return 'night';
+  }
+  if (
+    input.prevIsDark &&
+    !input.nextIsDark &&
+    !input.hasManualPaperOverride &&
+    input.autoAppliedNight === true
+  ) {
+    return isValidPaperThemeValue(input.fallbackPaperTheme) ? input.fallbackPaperTheme : 'white';
+  }
+  return safeCurrent;
 }

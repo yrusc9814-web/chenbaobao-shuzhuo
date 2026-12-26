@@ -49,7 +49,8 @@ import {
 } from '@shopify/react-native-skia';
 import type { SkPath, Transforms3d } from '@shopify/react-native-skia';
 
-import { colors, SansText, SerifText } from '../../theme';
+import { colors, SansText, SerifText, useTheme } from '../../theme';
+import type { ThemeColors } from '../../theme';
 import { Hairline } from '../primitives';
 import {
   REDUCED_MOTION_DURATION_MS,
@@ -102,8 +103,8 @@ const BADGE_MIN_TOUCH_TARGET = 48;
  * 从主题 cream 派生三档透明度的 RGBA 数组色（Color 联合类型允许 number[]），
  * 全程不手写十六进制色值。
  */
-function buildSweepGradientColors(): number[][] {
-  const cream = Array.from(Skia.Color(colors.poster.cream));
+function buildSweepGradientColors(creamColor: string): number[][] {
+  const cream = Array.from(Skia.Color(creamColor));
   const [r = 0, g = 0, b = 0] = cream;
   return [
     [r, g, b, 0],
@@ -286,11 +287,12 @@ export interface MilestoneTextColors {
  */
 export function resolveMilestoneTextColors(
   input: MilestoneTextColorsInput,
+  palette: ThemeColors = colors,
 ): MilestoneTextColors {
   const felt = input.surface === 'felt';
   return {
-    titleColor: input.titleColor ?? (felt ? colors.onBaize : colors.ink),
-    subtitleColor: input.subtitleColor ?? (felt ? colors.onBaize2 : colors.ink2),
+    titleColor: input.titleColor ?? (felt ? palette.onBaize : palette.ink),
+    subtitleColor: input.subtitleColor ?? (felt ? palette.onBaize2 : palette.ink2),
   };
 }
 
@@ -307,6 +309,7 @@ export function ObsidianMilestoneBadge3D({
   active = true,
   style,
 }: ObsidianMilestoneBadge3DProps): ReactElement {
+  const { colors: themeColors } = useTheme();
   const reduceMotion = useEffectiveReducedMotion();
 
   // 视差倾斜（-1..1）与高光扫掠进度（0..1）。
@@ -346,8 +349,11 @@ export function ObsidianMilestoneBadge3D({
   }, [active, sweep, tiltX, tiltY]);
 
   const { geo, sweepColors } = useMemo(
-    () => ({ geo: buildBadgeGeometry(size), sweepColors: buildSweepGradientColors() }),
-    [size],
+    () => ({
+      geo: buildBadgeGeometry(size),
+      sweepColors: buildSweepGradientColors(themeColors.poster.cream),
+    }),
+    [size, themeColors.poster.cream],
   );
 
   // 3D 视差：整体 transform 是一个 SharedValue（Recorder 只追踪顶层 prop）。
@@ -428,7 +434,10 @@ export function ObsidianMilestoneBadge3D({
     [panGesture, tapGesture],
   );
 
-  const textColors = resolveMilestoneTextColors({ surface, titleColor, subtitleColor });
+  const textColors = resolveMilestoneTextColors(
+    { surface, titleColor, subtitleColor },
+    themeColors,
+  );
 
   return (
     <View
@@ -449,14 +458,14 @@ export function ObsidianMilestoneBadge3D({
               <Path
                 path={geo.octagonOuter}
                 style="fill"
-                color={colors.poster.night}
+                color={themeColors.poster.night}
                 start={0}
                 end={1}
               />
               <Path
                 path={geo.octagonMid}
                 style="fill"
-                color={colors.baizeDeep}
+                color={themeColors.baizeDeep}
                 start={0}
                 end={1}
               />
@@ -465,7 +474,7 @@ export function ObsidianMilestoneBadge3D({
                   key={`facet-${index}`}
                   path={path}
                   style="fill"
-                  color={index % 2 === 0 ? colors.baize : colors.baizeLift}
+                  color={index % 2 === 0 ? themeColors.baize : themeColors.baizeLift}
                   start={0}
                   end={1}
                 />
@@ -473,7 +482,7 @@ export function ObsidianMilestoneBadge3D({
               <Path
                 path={geo.octagonInner}
                 style="fill"
-                color={colors.baizeLift}
+                color={themeColors.baizeLift}
                 start={0}
                 end={1}
               />
@@ -485,7 +494,7 @@ export function ObsidianMilestoneBadge3D({
                 r={size * 0.235}
                 style="stroke"
                 strokeWidth={1.2}
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
               />
               <Circle
                 cx={geo.cx}
@@ -493,14 +502,14 @@ export function ObsidianMilestoneBadge3D({
                 r={size * 0.2}
                 style="stroke"
                 strokeWidth={1}
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
               />
 
               {/* Layer 3: eight-ray star + cream core */}
               <Path
                 path={geo.star}
                 style="fill"
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
@@ -509,7 +518,7 @@ export function ObsidianMilestoneBadge3D({
                 cy={geo.cy - size * 0.03}
                 r={size * 0.014}
                 style="fill"
-                color={colors.poster.cream}
+                color={themeColors.poster.cream}
               />
 
               {/* Layer 4: laurel - V stems, gilt leaves, cream berries */}
@@ -517,7 +526,7 @@ export function ObsidianMilestoneBadge3D({
                 path={geo.stemLeft}
                 style="stroke"
                 strokeWidth={1.5}
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
@@ -525,35 +534,35 @@ export function ObsidianMilestoneBadge3D({
                 path={geo.stemRight}
                 style="stroke"
                 strokeWidth={1.5}
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
               <Path
                 path={geo.leafLeftA}
                 style="fill"
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
               <Path
                 path={geo.leafLeftB}
                 style="fill"
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
               <Path
                 path={geo.leafRightA}
                 style="fill"
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
               <Path
                 path={geo.leafRightB}
                 style="fill"
-                color={colors.poster.yellow}
+                color={themeColors.poster.yellow}
                 start={0}
                 end={1}
               />
@@ -562,14 +571,14 @@ export function ObsidianMilestoneBadge3D({
                 cy={geo.cy + size * 0.095}
                 r={size * 0.012}
                 style="fill"
-                color={colors.poster.cream}
+                color={themeColors.poster.cream}
               />
               <Circle
                 cx={geo.cx + size * 0.135}
                 cy={geo.cy + size * 0.095}
                 r={size * 0.012}
                 style="fill"
-                color={colors.poster.cream}
+                color={themeColors.poster.cream}
               />
 
               {/* Layer 5: sheen sweep clipped to the octagon */}

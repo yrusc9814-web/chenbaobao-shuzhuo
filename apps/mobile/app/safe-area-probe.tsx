@@ -10,29 +10,13 @@
  * 配色沿用 Baize Folio：台呢底、白纸、hairline；校验色块用告警锈橙与数据绿，
  * 只作为数据可视化，不做控件填充。
  */
+import { useMemo } from 'react';
 import { Link } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { SerifText } from '../src/theme';
-
-const colors = {
-  baize: '#0E3B2C',
-  onBaize: '#FFFFFF',
-  onBaize2: '#A9C4B7',
-  onBaize3: '#6E9483',
-  baizeHairline: 'rgba(255,255,255,0.13)',
-  sheet: '#FFFFFF',
-  wash: '#F4F2EC',
-  hairline: '#E9E7E1',
-  ink: '#17171A',
-  ink2: '#5E6064',
-  ink3: '#9A9CA1',
-  rust: '#C9500F',
-  leaf: '#1F7A4D',
-  cobalt: '#2457E6',
-} as const;
+import { SerifText, useTheme, type ThemeColors } from '../src/theme';
 
 interface InsetRow {
   readonly key: string;
@@ -41,6 +25,8 @@ interface InsetRow {
 }
 
 export default function SafeAreaProbeScreen(): React.JSX.Element {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const { width, height, scale, fontScale } = useWindowDimensions();
 
@@ -56,7 +42,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
       <StatusBar style="light" />
 
       {/* 顶部未受保护区：从屏幕物理顶端到 inset.top，用锈橙标出，真机上一眼可辨。 */}
-      <View style={[styles.blockedBand, { height: insets.top, backgroundColor: colors.rust }]}>
+      <View style={[styles.blockedBand, { height: insets.top, backgroundColor: colors.poster.rust }]}>
         <Text style={styles.blockedLabel} numberOfLines={1}>
           {`状态栏占用 ${insets.top}dp`}
         </Text>
@@ -129,17 +115,17 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
         <View style={styles.diagramBlock}>
           <SerifText style={styles.diagramTitle}>防遮挡可视化</SerifText>
           <View style={styles.diagramFrame}>
-            <View style={[styles.diagramBar, { height: Math.max(insets.top, 6), backgroundColor: colors.rust }]}>
+            <View style={[styles.diagramBar, { height: Math.max(insets.top, 6), backgroundColor: colors.poster.rust }]}>
               <Text style={styles.diagramBarText}>顶部</Text>
             </View>
             <View style={styles.diagramBody}>
-              <View style={[styles.diagramSide, { width: Math.max(insets.left, 4), backgroundColor: colors.cobalt }]} />
+              <View style={[styles.diagramSide, { width: Math.max(insets.left, 4), backgroundColor: colors.poster.cobalt }]} />
               <View style={styles.diagramCenter}>
                 <Text style={styles.diagramCenterText}>安全内容区</Text>
               </View>
-              <View style={[styles.diagramSide, { width: Math.max(insets.right, 4), backgroundColor: colors.cobalt }]} />
+              <View style={[styles.diagramSide, { width: Math.max(insets.right, 4), backgroundColor: colors.poster.cobalt }]} />
             </View>
-            <View style={[styles.diagramBar, { height: Math.max(insets.bottom, 6), backgroundColor: colors.leaf }]}>
+            <View style={[styles.diagramBar, { height: Math.max(insets.bottom, 6), backgroundColor: colors.poster.leaf }]}>
               <Text style={styles.diagramBarText}>底部</Text>
             </View>
           </View>
@@ -150,7 +136,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
       </ScrollView>
 
       {/* 底部未受保护区：紧贴物理底边，用叶绿标出。 */}
-      <View style={[styles.blockedBand, styles.bottomBand, { height: insets.bottom, backgroundColor: colors.leaf }]}>
+      <View style={[styles.blockedBand, styles.bottomBand, { height: insets.bottom, backgroundColor: colors.poster.leaf }]}>
         <Text style={styles.blockedLabel} numberOfLines={1}>
           {insets.bottom === 0 ? '导航栏 inset 为 0' : `导航栏占用 ${insets.bottom}dp`}
         </Text>
@@ -159,7 +145,8 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   screen: {
     flex: 1,
   },
@@ -278,10 +265,10 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   okValue: {
-    color: colors.leaf,
+    color: colors.poster.leaf,
   },
   zeroValue: {
-    color: colors.rust,
+    color: colors.warning,
   },
   hairline: {
     height: 1,
@@ -348,3 +335,4 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
 });
+}

@@ -51,7 +51,7 @@ import {
   WashWell,
   showPillToast,
 } from '../components';
-import { colors, SerifText, SansText } from '../theme';
+import { SerifText, SansText, useTheme, type ThemeColors } from '../theme';
 import { degreesToPosterHue } from './avatar-hue';
 import {
   buildSprintCardView,
@@ -110,10 +110,12 @@ function ClubLeaderboardRow({
   entry,
   isSelf,
   onPoke,
+  styles,
 }: {
   readonly entry: ClubLeaderboardEntry;
   readonly isSelf: boolean;
   readonly onPoke: (entry: ClubLeaderboardEntry) => void;
+  readonly styles: ReturnType<typeof createStyles>;
 }): ReactElement {
   const reading = entry.latestReading;
   const readingLabel =
@@ -166,9 +168,11 @@ function ClubLeaderboardRow({
 function ClubFeedRow({
   item,
   onToggleLike,
+  styles,
 }: {
   readonly item: ClubFeedItem;
   readonly onToggleLike: (item: ClubFeedItem, nextLiked: boolean) => void;
+  readonly styles: ReturnType<typeof createStyles>;
 }): ReactElement {
   return (
     <View style={styles.feedRow}>
@@ -211,6 +215,7 @@ function DevProbeSection({
   bootValue,
   sqliteValue,
   probeLinks,
+  styles,
 }: {
   readonly clubUnread: boolean;
   readonly onToggleUnread: () => void;
@@ -224,6 +229,7 @@ function DevProbeSection({
   readonly bootValue: string;
   readonly sqliteValue: string;
   readonly probeLinks?: ReactNode;
+  readonly styles: ReturnType<typeof createStyles>;
 }): ReactElement {
   const [open, setOpen] = useState(false);
   return (
@@ -335,6 +341,8 @@ export function ClubTabView({
   onClubDataChanged,
   onClubOverviewChanged,
 }: ClubTabViewProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const {
     bound,
     selfMemberId,
@@ -443,6 +451,7 @@ export function ClubTabView({
               bottomInset={bottomInset}
               bootValue={bootValue}
               sqliteValue={sqliteValue}
+              styles={styles}
               {...(probeLinks !== undefined ? { probeLinks } : {})}
             />
           ) : null}
@@ -685,6 +694,7 @@ export function ClubTabView({
                     onPoke={(target) => {
                       void handlePoke(target);
                     }}
+                    styles={styles}
                   />
                 </View>
               ))}
@@ -744,6 +754,7 @@ export function ClubTabView({
                         onToggleLike={(target, nextLiked) => {
                           void handleToggleLike(target, nextLiked);
                         }}
+                        styles={styles}
                       />
                     </View>
                   ))}
@@ -767,6 +778,7 @@ export function ClubTabView({
             bottomInset={bottomInset}
             bootValue={bootValue}
             sqliteValue={sqliteValue}
+            styles={styles}
             {...(probeLinks !== undefined ? { probeLinks } : {})}
           />
         ) : null}
@@ -775,7 +787,8 @@ export function ClubTabView({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   scrollBody: {
     paddingBottom: 24,
   },
@@ -1022,3 +1035,4 @@ const styles = StyleSheet.create({
     opacity: 0.7,
   },
 });
+}

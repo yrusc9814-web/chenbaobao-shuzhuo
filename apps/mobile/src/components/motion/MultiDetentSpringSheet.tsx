@@ -48,7 +48,8 @@ import BottomSheet, {
 } from '@gorhom/bottom-sheet';
 import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
 
-import { colors, layout, radii, SansText, SerifText } from '../../theme';
+import { layout, radii, SansText, SerifText, useTheme } from '../../theme';
+import type { ThemeColors } from '../../theme';
 import { Chip, GlyphTile, KeyCapsule, QuietCapsule, RoundKey, StateRow } from '../primitives';
 import { CheckinVisibilityToggle, useCheckinOnlyMe } from '../CheckinVisibilityToggle';
 import { showPillToast } from './DynamicPillToast';
@@ -226,7 +227,8 @@ const ADVANCED_IMPORT_ITEMS: readonly ImportItemDefinition[] = [
 ];
 
 /** 抽屉纸张与指示条样式（零阴影零描边）。 */
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   sheetBackground: {
     backgroundColor: colors.sheet,
     borderTopLeftRadius: radii.sheet,
@@ -289,7 +291,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'flex-end',
   },
-});
+  });
+}
 
 /**
  * 多档位弹簧抽屉：挂在页面根部，经 ref 调用 open / close。
@@ -315,6 +318,8 @@ export const MultiDetentSpringSheet = forwardRef<
   },
   ref,
 ): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const insets = useSafeAreaInsets();
   const sheetRef = useRef<BottomSheetRef>(null);
@@ -760,11 +765,12 @@ export const MultiDetentSpringSheet = forwardRef<
         {...props}
         appearsOnIndex={0}
         disappearsOnIndex={-1}
-        opacity={0.45}
+        opacity={1}
+        style={[props.style, { backgroundColor: colors.scrim }]}
         pressBehavior="close"
       />
     ),
-    [],
+    [colors.scrim],
   );
 
   const isCheckin = mode === 'checkin';

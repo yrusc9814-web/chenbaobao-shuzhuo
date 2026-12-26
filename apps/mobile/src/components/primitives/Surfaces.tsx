@@ -14,9 +14,9 @@ import type { LucideIcon } from 'lucide-react-native';
 import {
   SansText,
   SerifText,
-  colors,
   radii,
   resolveResponsiveTypography,
+  useTheme,
 } from '../../theme';
 
 /** FolioSheet 的 props：padding 决定左右内边距模式，style 放最后便于覆盖 flex。 */
@@ -38,6 +38,7 @@ export function FolioSheet({
   flushBottom = false,
   style,
 }: FolioSheetProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={[
@@ -66,6 +67,7 @@ export interface FreeCardProps {
 
 /** 悬浮白卡片：大圆角、左右 16 外边距、零阴影零描边。 */
 export function FreeCard({ children, style }: FreeCardProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={[
@@ -92,6 +94,7 @@ export interface WashWellProps {
 
 /** 暖米色凹面（well）：仅底色与圆角，无描边。 */
 export function WashWell({ children, style }: WashWellProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View style={[{ backgroundColor: colors.wash, borderRadius: radii.well }, style]}>
       {children}
@@ -108,6 +111,7 @@ export interface DateTileProps {
 
 /** 日期瓷砖：46×50 暖米圆角块，上周几、下日期。 */
 export function DateTile({ weekday, day, style }: DateTileProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={[
@@ -142,6 +146,7 @@ export interface GlyphTileProps {
 
 /** 图标瓷砖：默认 44×44 暖米圆角块，图标居中，纯装饰（默认对无障碍隐藏）。 */
 export function GlyphTile({ icon, accessibilityLabel, size = 44, style }: GlyphTileProps): ReactElement {
+  const { colors } = useTheme();
   const IconGlyph = icon;
   const hasLabel = accessibilityLabel !== undefined && accessibilityLabel !== '';
   return (
@@ -174,6 +179,7 @@ export interface HairlineProps {
 
 /** 一条发丝分隔线：唯一允许的纸面分隔方式。 */
 export function Hairline({ surface = 'paper', style }: HairlineProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={[
@@ -197,6 +203,7 @@ export interface SectionHeadProps {
 
 /** 纸面章节标题：左衬线大标题，右计数或自定义动作，可选副标题。 */
 export function SectionHead({ title, action, count, subtitle }: SectionHeadProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View>
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
@@ -235,6 +242,7 @@ export interface FeltTitleBlockProps {
 
 /** 台呢侧边标题块：响应式大标题白字 + 可选副标题 + 右侧插槽（流式，守 24dp 页边距）。 */
 export function FeltTitleBlock({ title, subtitle, trailing }: FeltTitleBlockProps): ReactElement {
+  const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const screenTitle = resolveResponsiveTypography(width).screenTitle;
   return (
@@ -272,6 +280,7 @@ export interface FeltBarProps {
 
 /** 台呢顶栏：左右插槽夹一个居中标签。 */
 export function FeltBar({ left, label, right }: FeltBarProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={{
@@ -305,6 +314,7 @@ export interface SheetBarProps {
 
 /** 纸面顶栏：mark + 17dp 标题 + trailing，底部 hairline 横跨整个 sheet 宽。 */
 export function SheetBar({ title, mark, trailing, style }: SheetBarProps): ReactElement {
+  const { colors } = useTheme();
   return (
     <View style={[{ paddingBottom: 0 }, style]}>
       <View

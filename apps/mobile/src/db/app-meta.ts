@@ -28,6 +28,7 @@ export function isValidUuid(value: unknown): value is string {
 
 /** `app_meta` 的已知键。 */
 export const APP_META_KEYS = {
+  appThemeMode: 'app_theme_mode',
   clientInstallId: 'client_install_id',
   demoBooksSeedVersion: 'demo_books_seed_version',
   dismissedDemoPackIds: 'dismissed_demo_pack_ids',
@@ -69,6 +70,39 @@ export const APP_META_KEYS = {
   // 保存成功后清除；读取失败 / 坏 JSON 一律当作没有草稿，绝不阻塞表单。
   pastedArticleDraft: 'pasted_article_draft',
 } as const;
+
+/** 应用全局外观模式：浅色 / 深色 / 跟随系统。 */
+export type AppThemeMode = 'light' | 'dark' | 'system';
+
+/** 合法外观模式清单（顺序与 UI 选项一致）。 */
+export const APP_THEME_MODES: readonly AppThemeMode[] = ['light', 'dark', 'system'];
+
+/** 默认外观模式（默认浅色纸面，零破坏既有视觉）。 */
+export const DEFAULT_APP_THEME_MODE: AppThemeMode = 'light';
+
+/** 外观模式合法性校验：只认 `'light' | 'dark' | 'system'`。 */
+export function isAppThemeMode(value: unknown): value is AppThemeMode {
+  return value === 'light' || value === 'dark' || value === 'system';
+}
+
+/** 读取应用外观模式；不存在或非法脏值一律安全回退到默认档位。 */
+export async function getAppThemeMode(driver: SqliteDriver): Promise<AppThemeMode> {
+  const raw = await readAppMeta(driver, APP_META_KEYS.appThemeMode);
+  return isAppThemeMode(raw) ? raw : DEFAULT_APP_THEME_MODE;
+}
+
+/** 写入应用外观模式；运行时非法值同样安全回退到默认档位后再落库并返回最终值。 */
+export async function setAppThemeMode(
+  driver: SqliteDriver,
+  mode: AppThemeMode,
+  nowMs: number = Date.now(),
+): Promise<AppThemeMode> {
+  const nextMode = isAppThemeMode(mode) ? mode : DEFAULT_APP_THEME_MODE;
+  await driver.withTransaction(async (tx) => {
+    await writeAppMeta(tx, APP_META_KEYS.appThemeMode, nextMode, nowMs);
+  });
+  return nextMode;
+}
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */
 export type ReaderPaperTheme = 'white' | 'warm' | 'night';
@@ -346,8 +380,12 @@ export async function setReaderPreferences(
           ? current.turnMode
           : DEFAULT_READER_TURN_MODE;
     const next: ReaderPreferences = { paperTheme, fontSize, fontFamily, turnMode };
-    await writeAppMeta(tx, APP_META_KEYS.readerPaperTheme, next.paperTheme, nowMs);
-    await writeAppMeta(tx, APP_META_KEYS.readerFontSize, String(next.fontSize), nowMs);
+    if (patch.paperTheme !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.readerPaperTheme, next.paperTheme, nowMs);
+    }
+    if (patch.fontSize !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.readerFontSize, String(next.fontSize), nowMs);
+    }
     if (patch.fontFamily !== undefined) {
       await writeAppMeta(tx, APP_META_KEYS.readerFontFamily, next.fontFamily, nowMs);
     }

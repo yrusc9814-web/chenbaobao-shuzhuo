@@ -192,6 +192,25 @@ describe('阅读器偏好', () => {
       await driver.close();
     }
   });
+
+  it('未显式传入 paperTheme 时不落库 reader_paper_theme', async () => {
+    const songBuiltin: ReaderFontFamily = 'song';
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await setReaderPreferences(driver, { turnMode: 'slide' });
+      expect(await readAppMeta(driver, APP_META_KEYS.readerFontSize)).toBeNull();
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      await setReaderPreferences(driver, { fontSize: 18 });
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      await setReaderPreferences(driver, { fontFamily: songBuiltin });
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      await setReaderPreferences(driver, { paperTheme: 'warm' });
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBe('warm');
+    } finally {
+      await driver.close();
+    }
+  });
 });
 
 describe('翻页模式三档（VAN-320 阶段 3B）', () => {

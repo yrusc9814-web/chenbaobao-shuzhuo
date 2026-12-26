@@ -40,7 +40,7 @@ import {
   RoundKey,
   WashWell,
 } from '../components';
-import { colors, layout, radii, SansText, SerifText } from '../theme';
+import { layout, radii, SansText, SerifText, useTheme, type ThemeColors } from '../theme';
 import { expoSecureSecretStore } from '../ai';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import type { SqliteDriver } from '../db/driver';
@@ -129,6 +129,8 @@ export function SprintQuizOverlayInner({
 }: SprintQuizOverlayProps & {
   readonly forwardedRef?: Ref<SprintQuizOverlayHandle>;
 }): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const [phase, setPhase] = useState<QuizPhase>('loading');
   const [errorText, setErrorText] = useState<string>('');
@@ -594,7 +596,7 @@ export function SprintQuizOverlayInner({
                       ]}
                     >
                       <View style={[styles.optionDot, selected ? styles.optionDotSelected : null]}>
-                        {selected ? <Check size={14} strokeWidth={2.4} color={colors.sheet} /> : null}
+                        {selected ? <Check size={14} strokeWidth={2.4} color={colors.doneText} /> : null}
                       </View>
                       <SansText style={styles.optionLabel}>{option.label}</SansText>
                     </Pressable>
@@ -710,6 +712,7 @@ export function SprintQuizOverlayInner({
           accessibilityViewIsModal
           style={styles.confirmMask}
         >
+          <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.confirmBackdrop]} />
           <View
             collapsable={false}
             accessibilityRole="alert"
@@ -756,7 +759,8 @@ export const SprintQuizOverlay = forwardRef<SprintQuizOverlayHandle, SprintQuizO
 );
 SprintQuizOverlay.displayName = 'SprintQuizOverlay';
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: colors.baize,
@@ -841,11 +845,13 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     zIndex: 10,
-    backgroundColor: colors.baizeDeep,
-    opacity: 0.92,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 24,
+  },
+  confirmBackdrop: {
+    backgroundColor: colors.baizeDeep,
+    opacity: 0.92,
   },
   confirmCard: {
     width: '100%',
@@ -1014,3 +1020,4 @@ const styles = StyleSheet.create({
     opacity: 0.75,
   },
 });
+}

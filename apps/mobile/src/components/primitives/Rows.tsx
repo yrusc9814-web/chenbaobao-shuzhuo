@@ -8,8 +8,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { Pressable, View } from 'react-native';
 import type { PressableStateCallbackType, StyleProp, ViewStyle } from 'react-native';
 
-import { colors } from '../../theme';
-import { SansText, SerifText } from '../../theme';
+import { SansText, SerifText, useTheme } from '../../theme';
 
 import { Hairline } from './Surfaces';
 
@@ -39,6 +38,7 @@ export function StateRow({
   style,
   leadingWidth = 46,
 }: StateRowProps): ReactElement {
+  const { colors } = useTheme();
   const rowStyle: ViewStyle = {
     minHeight: 52,
     flexDirection: 'row',

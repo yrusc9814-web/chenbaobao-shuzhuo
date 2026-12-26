@@ -17,7 +17,7 @@ import { Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View } from 're
 import type { ViewStyle } from 'react-native';
 import { Sparkles } from 'lucide-react-native';
 
-import { colors, radii, SansText, SerifText } from '../theme';
+import { darkColors, lightColors, radii, SansText, SerifText } from '../theme';
 import type { ReaderPaperTheme } from '../theme';
 import type { ChapterHighlightRecord, HighlightNoteRecord } from '../db/highlight-store';
 import { SHARE_COPY, shareDisabledHint } from './share-state';
@@ -178,7 +178,9 @@ export function ParagraphActionsPanel({
   const sharePressable = canPressShare(shareAvailability, busy, keyboardOpen);
   const shareHint = shareDisabledHint(shareAvailability.reason);
   const wellBackground =
-    theme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
+    theme.key === 'night' ? 'rgba(234,228,215,0.08)' : lightColors.wash;
+  const warningColor =
+    theme.key === 'night' ? darkColors.warning : lightColors.warning;
 
   const handleSave = useCallback(() => {
     if (busy) {
@@ -327,7 +329,7 @@ export function ParagraphActionsPanel({
                 pressed ? styles.pressed : null,
               ]}
             >
-              <SansText style={[styles.deleteLabel, { color: colors.warning }]}>
+              <SansText style={[styles.deleteLabel, { color: warningColor }]}>
                 删除划线
               </SansText>
             </Pressable>
@@ -415,6 +417,8 @@ export function ChapterNotesPanel({
 }: ChapterNotesPanelProps): ReactElement {
   const keyboardHeight = 0;
   const totalCount = records.length + peerRecords.length;
+  const warningColor =
+    theme.key === 'night' ? darkColors.warning : lightColors.warning;
   return (
     <ReaderSheet
       theme={theme}
@@ -479,7 +483,7 @@ export function ChapterNotesPanel({
                         pressed ? styles.pressed : null,
                       ]}
                     >
-                      <SansText style={[styles.deleteLabel, { color: colors.warning }]}>
+                      <SansText style={[styles.deleteLabel, { color: warningColor }]}>
                         删除
                       </SansText>
                     </Pressable>

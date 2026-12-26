@@ -7,9 +7,9 @@
  * 3. 用 expo-font 加载构建期裁剪的思源宋体 Regular 子集
  *    （assets/fonts/GlintSerifSC-Regular.ttf，约 3 MB），并保证 SplashScreen
  *    必定收起（字体失败 / 超时都走兜底，绝不卡死在启动页）；
- * 4. 台呢底色 #0E3B2C 铺满全屏，状态栏图标用浅色；
+ * 4. 台呢底色取当前主题 `colors.baize` 铺满全屏，状态栏图标用浅色；
  * 5. 首帧后 fire-and-forget 初始化本地 SQLite（WAL 建表 + install id +
- *    3 本示范书包预置）：绝不 await、绝不阻塞 SplashScreen 收起，
+ *    内置示范书包预置（《关键对话》））：绝不 await、绝不阻塞 SplashScreen 收起，
  *    失败只记录诊断快照，不白屏（VAN-239）。
  */
 import 'react-native-gesture-handler';
@@ -31,6 +31,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import GlintSerifSC from '../assets/fonts/GlintSerifSC-Regular.ttf';
 import { initMobileLocalDatabase } from '../src/db/init';
 import { SERIF_FONT_FAMILY } from '../src/probe/reader-font';
+import { ThemeProvider, useTheme } from '../src/theme';
 
 /** 字体加载兜底：即使字体模块异常，也会在此时长后强制收起启动页。 */
 const SPLASH_FAILSAFE_MS = 4000;
@@ -41,6 +42,15 @@ void SplashScreen.preventAutoHideAsync().catch(() => {
 });
 
 export default function RootLayout(): React.JSX.Element {
+  return (
+    <ThemeProvider>
+      <RootLayoutContent />
+    </ThemeProvider>
+  );
+}
+
+function RootLayoutContent(): React.JSX.Element {
+  const { colors } = useTheme();
   const [fontsLoaded, fontError] = useFonts({
     [SERIF_FONT_FAMILY]: GlintSerifSC,
   });
@@ -89,20 +99,22 @@ export default function RootLayout(): React.JSX.Element {
     void initMobileLocalDatabase();
   }, []);
 
+  const rootStyle = [styles.root, { backgroundColor: colors.baize }];
+
   if (!shouldHide) {
     // 启动页仍在屏幕上；返回同底色空容器，避免闪出未上字体的标题。
-    return <View style={styles.root} />;
+    return <View style={rootStyle} />;
   }
 
   return (
-    <GestureHandlerRootView style={styles.root}>
+    <GestureHandlerRootView style={rootStyle}>
       <SafeAreaProvider>
         <BottomSheetModalProvider>
           <StatusBar style="light" />
           <Stack
             screenOptions={{
               headerShown: false,
-              contentStyle: styles.root,
+              contentStyle: { flex: 1, backgroundColor: colors.baize },
               animation: 'fade',
             }}
           >
@@ -120,6 +132,5 @@ export default function RootLayout(): React.JSX.Element {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: '#0E3B2C',
   },
 });

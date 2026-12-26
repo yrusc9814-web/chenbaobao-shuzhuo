@@ -8,8 +8,7 @@ import type { ReactElement } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 
-import { colors, resolveResponsiveTypography } from '../../theme';
-import { SansText, SerifText } from '../../theme';
+import { resolveResponsiveTypography, SansText, SerifText, useTheme } from '../../theme';
 
 /** FigureTrio 单项：数值 + 可选单位 + 标签。 */
 export interface FigureTrioItem {
@@ -25,6 +24,7 @@ export interface FigureTrioProps {
 
 /** 台呢侧三列数字区：响应式衬线大数字 + 单位 + 单行标签，列间 1dp 竖线。 */
 export function FigureTrio({ items }: FigureTrioProps): ReactElement {
+  const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const feltFigure = resolveResponsiveTypography(width).feltFigure;
   const unitFontSize = Math.round(feltFigure.fontSize * 0.48);
@@ -103,6 +103,7 @@ export interface FactTrioProps {
 
 /** 纸面三列事实区：衬线数字 + 下方小标签，无竖线无底块。 */
 export function FactTrio({ items }: FactTrioProps): ReactElement {
+  const { colors } = useTheme();
   const shown = items.slice(0, 3);
   return (
     <View style={{ flexDirection: 'row' }}>
@@ -132,6 +133,7 @@ export interface ProgressLineProps {
 
 /** 细进度条：3dp 高胶囊轨道 + done 色填充，progress 钳制到 0..1（NaN 视作 0）。 */
 export function ProgressLine({ progress, caption, style }: ProgressLineProps): ReactElement {
+  const { colors } = useTheme();
   const safe =
     typeof progress === 'number' && Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
   const pct = Math.round(safe * 1000) / 10;

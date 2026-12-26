@@ -39,7 +39,8 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
-import { colors, radii, SansText, SerifText } from '../../theme';
+import { radii, SansText, SerifText, useTheme } from '../../theme';
+import type { ThemeColors } from '../../theme';
 import { Hairline, KeyCapsule, RoundKey } from '../primitives';
 import { PosterCover } from '../PosterCover';
 import {
@@ -144,6 +145,8 @@ export function SharedElementCardExpand({
   expandedFooter,
   onExpand,
 }: SharedElementCardExpandProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   // insets / 窗口尺寸在 Modal 外取，避免 Modal 内拿不到 SafeAreaProvider。
   const insets = useSafeAreaInsets();
@@ -562,7 +565,8 @@ export function SharedElementCardExpand({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   card: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -657,4 +661,5 @@ const styles = StyleSheet.create({
   expandedKey: {
     marginTop: 24,
   },
-});
+  });
+}

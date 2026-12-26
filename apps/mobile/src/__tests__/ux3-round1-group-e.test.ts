@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 /* eslint-disable glint/no-serif-font-import -- 单测需要直接读取原始色值做 WCAG 对比度计算，不加载 RN 组件 */
-import { colors, readerPaperThemes } from '../theme/tokens';
+import { colors, darkColors, readerPaperThemes } from '../theme/tokens';
 /* eslint-enable glint/no-serif-font-import */
 
 import { buildAdminInviteShareMessage } from '../club/admin-view-model';
@@ -228,12 +228,19 @@ describe('UX-20 + UX-21 文字对比度 ≥ 4.5:1', () => {
       contrastRatio(readerPaperThemes.warm.evidenceInk, colors.wash),
     ).toBeGreaterThanOrEqual(MIN_CONTRAST);
 
+    expect(
+      contrastRatio(darkColors.warning, nightPaper),
+    ).toBeGreaterThanOrEqual(MIN_CONTRAST);
+
     const readerSource = readSource('../reader/BookReaderOverlay.tsx');
     expect(readerSource).toContain(
       'styles.evidenceLabel, { color: paperTheme.evidenceInk }',
     );
     expect(readerSource).toContain(
-      'backgroundColor: isEvidenceTarget ? colors.warning : markerColor',
+      "paperTheme.key === 'night' ? darkColors.warning : lightColors.warning",
+    );
+    expect(readerSource).toContain(
+      'backgroundColor: isEvidenceTarget ? warningColor : markerColor',
     );
   });
 });

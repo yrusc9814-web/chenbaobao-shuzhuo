@@ -7,7 +7,7 @@
  * - 文字宽度锁死在书封列宽内，长书名两行截断、说明单行截断，不撑破书架网格；
  * - 纸面零阴影零描边，只有书封自带的 0.5dp 外沿。
  */
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import type { ReactElement } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
@@ -15,7 +15,8 @@ import type { PosterHue, PosterMotif } from '@glint/core';
 
 import { PosterCover } from './PosterCover';
 import { ProgressLine } from './primitives';
-import { colors, SansText, SerifText } from '../theme';
+import { SansText, SerifText, useTheme } from '../theme';
+import type { ThemeColors } from '../theme';
 
 /** 书封与书名之间的间距（dp）。 */
 const COVER_TO_TITLE_GAP = 10;
@@ -56,6 +57,8 @@ export const ShelfItem = memo(function ShelfItem({
   onPress,
   style,
 }: ShelfItemProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const hasCaption = typeof caption === 'string' && caption.trim().length > 0;
 
   const content = (
@@ -102,28 +105,30 @@ export const ShelfItem = memo(function ShelfItem({
   );
 });
 
-const styles = StyleSheet.create({
-  item: {
-    alignSelf: 'flex-start',
-    flexDirection: 'column',
-    alignItems: 'stretch',
-  },
-  coverSlot: {
-    alignSelf: 'flex-start',
-  },
-  pressed: {
-    opacity: 0.85,
-  },
-  title: {
-    marginTop: COVER_TO_TITLE_GAP,
-    color: colors.ink,
-  },
-  progress: {
-    marginTop: TITLE_TO_PROGRESS_GAP,
-    alignSelf: 'stretch',
-  },
-  caption: {
-    marginTop: PROGRESS_TO_CAPTION_GAP,
-    color: colors.ink2,
-  },
-});
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
+    item: {
+      alignSelf: 'flex-start',
+      flexDirection: 'column',
+      alignItems: 'stretch',
+    },
+    coverSlot: {
+      alignSelf: 'flex-start',
+    },
+    pressed: {
+      opacity: 0.85,
+    },
+    title: {
+      marginTop: COVER_TO_TITLE_GAP,
+      color: colors.ink,
+    },
+    progress: {
+      marginTop: TITLE_TO_PROGRESS_GAP,
+      alignSelf: 'stretch',
+    },
+    caption: {
+      marginTop: PROGRESS_TO_CAPTION_GAP,
+      color: colors.ink2,
+    },
+  });
+}

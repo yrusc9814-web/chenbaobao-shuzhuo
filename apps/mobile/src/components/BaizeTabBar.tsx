@@ -14,7 +14,7 @@ import { BookCheck, BookOpen, Plus, Sun, Users } from 'lucide-react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { colors, layout, radii, SansText } from '../theme';
+import { layout, radii, SansText, useTheme } from '../theme';
 
 /** 底栏槽位键：新建是动作，不是可停留的页签。 */
 export type BaizeTabKey = 'today' | 'library' | 'create' | 'practice' | 'club';
@@ -86,16 +86,17 @@ export function BaizeTabBar({
   variant = 'light',
   bottomInsetOverride,
 }: BaizeTabBarProps): ReactElement {
+  const { colors, isDark: isThemeDark } = useTheme();
   const insets = useSafeAreaInsets();
   const bottomInset = bottomInsetOverride ?? insets.bottom;
-  const isDark = variant === 'dark';
+  const useFeltBar = variant === 'dark' || isThemeDark;
 
-  const activeColor = isDark ? colors.onBaize : colors.ink;
-  const idleColor = isDark ? colors.onBaize3 : colors.ink3;
-  const barColor = isDark ? colors.baizeDeep : colors.sheet;
-  const hairlineColor = isDark ? colors.baizeHairline : colors.hairline;
-  const ringColor = isDark ? colors.baizePlusRing : colors.hairline;
-  const dotRingColor = isDark ? colors.baizeDeep : colors.sheet;
+  const activeColor = useFeltBar ? colors.onBaize : colors.ink;
+  const idleColor = useFeltBar ? colors.onBaize3 : colors.ink3;
+  const barColor = useFeltBar ? colors.baizeDeep : colors.sheet;
+  const hairlineColor = useFeltBar ? colors.baizeHairline : colors.hairline;
+  const ringColor = useFeltBar ? colors.baizePlusRing : colors.hairline;
+  const dotRingColor = useFeltBar ? colors.baizeDeep : colors.sheet;
 
   const handlePressCreate = useCallback(() => {
     onPressCreate();
@@ -141,7 +142,7 @@ export function BaizeTabBar({
               >
                 <Plus
                   size={CREATE_ICON_SIZE}
-                  color={isDark ? colors.onBaize : colors.ink}
+                  color={useFeltBar ? colors.onBaize : colors.ink}
                   strokeWidth={ICON_STROKE_IDLE}
                 />
               </View>

@@ -27,7 +27,8 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
-import { colors, resolveShelfLayout, SansText, SerifText } from '../../theme';
+import { resolveShelfLayout, SansText, SerifText, useTheme } from '../../theme';
+import type { ThemeColors } from '../../theme';
 import { Chip, Hairline, ProgressLine } from '../primitives';
 import { PosterCover } from '../PosterCover';
 import { ShelfItem } from '../ShelfItem';
@@ -108,6 +109,8 @@ export function GridToListLayoutMorph({
   onModeChange,
   style,
 }: GridToListLayoutMorphProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const { width } = useWindowDimensions();
   const [mode, setMode] = useState<ShelfMorphMode>(initialMode);
@@ -183,11 +186,13 @@ export function GridToListLayoutMorph({
           <ChipButton
             label="海报架"
             selected={isGrid}
+            pressedStyle={styles.pressed}
             onPress={() => switchMode('grid')}
           />
           <ChipButton
             label="详单"
             selected={!isGrid}
+            pressedStyle={styles.pressed}
             onPress={() => switchMode('list')}
           />
         </View>
@@ -293,11 +298,12 @@ export function GridToListLayoutMorph({
 interface ChipButtonProps {
   readonly label: string;
   readonly selected: boolean;
+  readonly pressedStyle: StyleProp<ViewStyle>;
   readonly onPress: () => void;
 }
 
 /** 单个模式切换键。 */
-function ChipButton({ label, selected, onPress }: ChipButtonProps): ReactElement {
+function ChipButton({ label, selected, pressedStyle, onPress }: ChipButtonProps): ReactElement {
   return (
     <Pressable
       onPress={onPress}
@@ -305,14 +311,15 @@ function ChipButton({ label, selected, onPress }: ChipButtonProps): ReactElement
       accessibilityLabel={selected ? label : `切换为${label}`}
       accessibilityState={{ selected }}
       hitSlop={HIT_SLOP_8}
-      style={({ pressed }) => (pressed ? styles.pressed : null)}
+      style={({ pressed }) => (pressed ? pressedStyle : null)}
     >
       <Chip label={label} selected={selected} />
     </Pressable>
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -362,4 +369,5 @@ const styles = StyleSheet.create({
   listProgress: {
     marginTop: 6,
   },
-});
+  });
+}

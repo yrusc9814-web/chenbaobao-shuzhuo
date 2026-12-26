@@ -38,7 +38,7 @@ import {
   WashWell,
   showPillToast,
 } from '../components';
-import { colors, layout, radii, SansText, SerifText } from '../theme';
+import { layout, radii, SansText, SerifText, useTheme, type ThemeColors } from '../theme';
 import { expoSecureSecretStore } from '../ai';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import type { SqliteDriver } from '../db/driver';
@@ -119,11 +119,13 @@ function NoteField({
   onChangeText,
   placeholder,
   editable,
+  styles,
 }: {
   readonly value: string;
   readonly onChangeText: (text: string) => void;
   readonly placeholder: string;
   readonly editable: boolean;
+  readonly styles: ReturnType<typeof createStyles>;
 }): ReactElement {
   const showPlaceholder = value.length === 0 && placeholder.length > 0;
   return (
@@ -166,6 +168,8 @@ export function ClubAdminOverlay({
   onOwnershipTransferred,
   onClubDataChanged,
 }: ClubAdminOverlayProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
 
   const [driver, setDriver] = useState<SqliteDriver | null>(null);
@@ -837,6 +841,7 @@ export function ClubAdminOverlay({
             onChangeText={setNoteDraft}
             placeholder="给表妹"
             editable={!creatingInvite}
+            styles={styles}
           />
           <KeyCapsule
             label={creatingInvite ? '正在生成…' : '生成 24 小时邀请码'}
@@ -1000,7 +1005,8 @@ export function ClubAdminOverlay({
   );
 }
 
-const styles = StyleSheet.create({
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   barMark: {
     marginRight: 10,
     marginLeft: -4,
@@ -1208,3 +1214,4 @@ const styles = StyleSheet.create({
     color: colors.ink3,
   },
 });
+}

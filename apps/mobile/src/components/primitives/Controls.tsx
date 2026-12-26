@@ -13,8 +13,7 @@ import { Check } from 'lucide-react-native';
 import { computeContrastRatio } from '@glint/core';
 import type { PosterHue } from '@glint/core';
 
-import { colors, layout, radii } from '../../theme';
-import { SansText, SerifText } from '../../theme';
+import { layout, lightColors, radii, SansText, SerifText, useTheme } from '../../theme';
 
 const HIT_SLOP_8 = { top: 8, bottom: 8, left: 8, right: 8 } as const;
 const HIT_SLOP_12 = { top: 12, bottom: 12, left: 12, right: 12 } as const;
@@ -48,6 +47,7 @@ export function KeyCapsule({
   style,
   accessibilityLabel,
 }: KeyCapsuleProps): ReactElement {
+  const { colors } = useTheme();
   const big = size === 'big';
   const felt = surface === 'felt';
   return (
@@ -60,7 +60,7 @@ export function KeyCapsule({
       style={(state) => [
         {
           borderRadius: radii.full,
-          backgroundColor: felt ? colors.sheet : colors.key,
+          backgroundColor: felt ? colors.feltKeyBg : colors.key,
           opacity: disabled ? 0.5 : 1,
           alignItems: 'center',
           justifyContent: 'center',
@@ -85,7 +85,7 @@ export function KeyCapsule({
           fontSize: big ? 15 : 13,
           lineHeight: big ? 19 : 17,
           fontWeight: '600',
-          color: felt ? colors.ink : colors.sheet,
+          color: felt ? colors.feltKeyText : colors.keyText,
         }}
       >
         {label}
@@ -115,6 +115,7 @@ export function QuietCapsule({
   style,
   accessibilityLabel,
 }: QuietCapsuleProps): ReactElement {
+  const { colors } = useTheme();
   const big = size === 'big';
   const felt = surface === 'felt';
   return (
@@ -178,6 +179,7 @@ export function TextLink({
   style,
   accessibilityLabel,
 }: TextLinkProps): ReactElement {
+  const { colors } = useTheme();
   const felt = surface === 'felt';
   return (
     <Pressable
@@ -223,6 +225,7 @@ export function RoundKey({
   size = 40,
   compactLayout = false,
 }: RoundKeyProps): ReactElement {
+  const { colors } = useTheme();
   const IconGlyph = icon;
   const felt = surface === 'felt';
   const slop = Math.max(0, Math.ceil((layout.minTouchTarget - size) / 2));
@@ -253,7 +256,7 @@ export function RoundKey({
           justifyContent: 'center',
         }}
       >
-        <IconGlyph size={glyphSize} strokeWidth={1.8} color={felt ? colors.sheet : colors.ink} />
+        <IconGlyph size={glyphSize} strokeWidth={1.8} color={felt ? colors.onBaize : colors.ink} />
       </View>
     </Pressable>
   );
@@ -282,20 +285,21 @@ export function Chip({
   showDropdownIndicator = false,
   singleLine = false,
 }: ChipProps): ReactElement {
+  const { colors } = useTheme();
   const felt = surface === 'felt';
   const backgroundColor = felt
     ? selected
-      ? colors.sheet
+      ? colors.feltChipSelectedBg
       : colors.baizeChip
     : selected
-      ? colors.sheet
+      ? colors.chipSelectedBg
       : colors.wash;
   const textColor = felt
     ? selected
-      ? colors.ink
+      ? colors.feltChipSelectedText
       : colors.baizeChipText
     : selected
-      ? colors.ink
+      ? colors.chipSelectedText
       : colors.ink2;
   const content = (
     <View
@@ -401,6 +405,7 @@ export function CheckRing({
   accessibilityLabel,
   disabled = false,
 }: CheckRingProps): ReactElement {
+  const { colors } = useTheme();
   const ringStyle: ViewStyle = checked
     ? { backgroundColor: colors.done, borderWidth: 0 }
     : { backgroundColor: 'transparent', borderWidth: 1.5, borderColor: colors.ink3 };
@@ -421,7 +426,7 @@ export function CheckRing({
           ringStyle,
         ]}
       >
-        {checked ? <Check size={13} strokeWidth={2} color={colors.sheet} /> : null}
+        {checked ? <Check size={13} strokeWidth={2} color={colors.doneText} /> : null}
       </View>
     );
   }
@@ -444,7 +449,7 @@ export function CheckRing({
         pressedStyle(0.85)(state),
       ]}
     >
-      {checked ? <Check size={13} strokeWidth={2} color={colors.sheet} /> : null}
+      {checked ? <Check size={13} strokeWidth={2} color={colors.doneText} /> : null}
     </Pressable>
   );
 }
@@ -459,10 +464,13 @@ export interface PortraitProps {
 
 /** 圆形人物头像：poster hue 底 + 单字衬线首字，字色按 WCAG 对比度取白或墨色。 */
 export function Portrait({ name, hue, size = 44, style }: PortraitProps): ReactElement {
+  const { colors } = useTheme();
   const background = colors.poster[hue];
-  const contrastWhite = computeContrastRatio(background, colors.sheet);
-  const contrastInk = computeContrastRatio(background, colors.ink);
-  const glyphColor = contrastInk > contrastWhite ? colors.ink : colors.sheet;
+  const posterLightInk = lightColors.onBaize;
+  const posterDarkInk = lightColors.ink;
+  const contrastLight = computeContrastRatio(background, posterLightInk);
+  const contrastDark = computeContrastRatio(background, posterDarkInk);
+  const glyphColor = contrastDark > contrastLight ? posterDarkInk : posterLightInk;
   const firstGlyph = Array.from(name.trim())[0] ?? '书';
   return (
     <View

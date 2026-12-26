@@ -9,6 +9,7 @@ import {
   DEFAULT_AI_BASE_URLS,
   DEFAULT_AI_MODELS,
 } from '@glint/core';
+import type { AppThemeMode } from '../db/app-meta';
 
 /** 提醒时间预设。 */
 export interface ReminderPreset {
@@ -154,11 +155,52 @@ export function permissionGuidanceCopy(): string {
 }
 
 // ---------------------------------------------------------------------------
-// 设置页手风琴（VAN-326）：三行默认收起、单展开
+// 设置页手风琴（VAN-326）：四行默认收起、单展开
 // ---------------------------------------------------------------------------
 
-/** 设置页手风琴区块：AI 伴读与简评 / 每日学习提醒 / 书院与同步。 */
-export type SettingsAccordionSection = 'ai' | 'reminder' | 'club';
+/** 设置页手风琴区块：外观与深浅色 / AI 伴读与简评 / 每日学习提醒 / 书院与同步。 */
+export type SettingsAccordionSection = 'appearance' | 'ai' | 'reminder' | 'club';
+
+/** 设置页手风琴区块顺序清单（顶栏计数唯一真源）。 */
+export const SETTINGS_ACCORDION_SECTIONS: readonly SettingsAccordionSection[] = Object.freeze([
+  'appearance',
+  'ai',
+  'reminder',
+  'club',
+]);
+
+/** 设置页手风琴区块总数。 */
+export const SETTINGS_SECTION_COUNT = SETTINGS_ACCORDION_SECTIONS.length;
+
+/** 设置页顶栏动态计数文案，默认读取 `SETTINGS_ACCORDION_SECTIONS.length`。 */
+export function formatSettingsSectionCount(
+  count: number = SETTINGS_ACCORDION_SECTIONS.length,
+): string {
+  return `共 ${toNonNegativeInt(count)} 项`;
+}
+
+/** 外观模式三档选项（顺序与界面展示一致）。 */
+export const APP_THEME_MODE_OPTIONS: readonly {
+  readonly value: AppThemeMode;
+  readonly label: string;
+}[] = Object.freeze([
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '跟随系统' },
+]);
+
+/** 外观行右侧状态摘要；非法脏值安全回退为「浅色」。 */
+export function describeAppearanceSectionSummary(mode: AppThemeMode | string): string {
+  switch (mode) {
+    case 'dark':
+      return '深色';
+    case 'system':
+      return '跟随系统';
+    case 'light':
+    default:
+      return '浅色';
+  }
+}
 
 /** AI 行右侧状态摘要：已配置带厂商名，未配置给温和占位。 */
 export function describeAiSectionSummary(input: {
@@ -203,7 +245,7 @@ export function describeClubSectionSummary(input: {
  * 打开设置页时初始展开的手风琴区块。
  *
  * 只有 `initialSection === 'club'` 才展开书院区；其余打开方式（null / undefined /
- * 其它值）返回 null，三行全部收起，保持设置页首屏安静。
+ * 其它值）返回 null，四行全部收起，保持设置页首屏安静。
  */
 export function resolveInitialExpandedSection(
   initialSection: SettingsInitialSection | null | undefined,

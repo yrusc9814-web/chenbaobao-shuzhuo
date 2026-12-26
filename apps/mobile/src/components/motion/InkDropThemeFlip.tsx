@@ -39,13 +39,13 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import {
-  colors,
   radii,
   readerPaperThemes,
   SansText,
   SerifText,
+  useTheme,
 } from '../../theme';
-import type { ReaderPaperKey, ReaderPaperTheme } from '../../theme';
+import type { ReaderPaperKey, ReaderPaperTheme, ThemeColors } from '../../theme';
 import {
   REDUCED_MOTION_DURATION_MS,
   useEffectiveReducedMotion,
@@ -122,16 +122,18 @@ function clampFontSize(value: number | undefined): number {
 interface ThemePillProps {
   readonly option: { readonly key: ReaderPaperKey; readonly label: string };
   readonly selected: boolean;
+  readonly colors: ThemeColors;
+  readonly styles: InkDropStyles;
   readonly onSelect: (key: ReaderPaperKey) => void;
 }
 
 /**
  * 单枚纸色切换胶囊：48 高热区内放 34 高胶囊。
  *
- * 这一排位于阅读卡之外的宿主白纸上，所以描边与文字必须固定用宿主纸面色，
- * 不能跟随当前阅读纸色（否则夜读时浅米字在纯白宿主上几乎看不见）。
+ * 这一排位于阅读卡之外的宿主纸面上，所以描边与文字使用宿主纸面色，
+ * 不能跟随当前阅读纸色（否则夜读时浅米字在白纸宿主上几乎看不见）。
  */
-function ThemePill({ option, selected, onSelect }: ThemePillProps): ReactElement {
+function ThemePill({ option, selected, colors, styles, onSelect }: ThemePillProps): ReactElement {
   const handlePress = useCallback(() => {
     onSelect(option.key);
   }, [onSelect, option.key]);
@@ -168,14 +170,16 @@ interface FontStepButtonProps {
   readonly label: string;
   readonly accessibilityLabel: string;
   readonly disabled: boolean;
+  readonly styles: InkDropStyles;
   readonly onPress: () => void;
 }
 
-/** 字号步进键：外层 48×48 热区，内层 34 高水洼胶囊（同样固定宿主纸面色）。 */
+/** 字号步进键：外层 48×48 热区，内层 34 高水洼胶囊（同样使用宿主纸面色）。 */
 function FontStepButton({
   label,
   accessibilityLabel,
   disabled,
+  styles,
   onPress,
 }: FontStepButtonProps): ReactElement {
   return (
@@ -211,6 +215,7 @@ function PaperReaderBody({
   excerpt,
   source,
   fontSize,
+  styles,
 }: {
   readonly theme: ReaderPaperTheme;
   readonly eyebrow: string;
@@ -218,6 +223,7 @@ function PaperReaderBody({
   readonly excerpt: string;
   readonly source: string;
   readonly fontSize: number;
+  readonly styles: InkDropStyles;
 }): ReactElement {
   const chapterFontSize = Math.round(fontSize * READER_CHAPTER_TITLE_RATIO);
   return (
@@ -273,6 +279,8 @@ export function InkDropThemeFlip({
   onThemeChange,
   style,
 }: InkDropThemeFlipProps): ReactElement {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
   const [themeKey, setThemeKey] = useState<ReaderPaperKey>(initialThemeKey);
   // 旧主题快照：非 null 表示离场层在屏（渲染用旧主题的同一份排版）。
@@ -399,12 +407,14 @@ export function InkDropThemeFlip({
             key={option.key}
             option={option}
             selected={option.key === themeKey}
+            colors={colors}
+            styles={styles}
             onSelect={switchTheme}
           />
         ))}
       </View>
     ),
-    [switchTheme, themeKey],
+    [colors, styles, switchTheme, themeKey],
   );
 
   const fontSizeRow = useMemo(
@@ -418,6 +428,7 @@ export function InkDropThemeFlip({
             label="A-"
             accessibilityLabel="调小字号"
             disabled={!canDecrease}
+            styles={styles}
             onPress={decreaseFontSize}
           />
           <View style={styles.fontValue}>
@@ -430,6 +441,7 @@ export function InkDropThemeFlip({
             label="A+"
             accessibilityLabel="调大字号"
             disabled={!canIncrease}
+            styles={styles}
             onPress={increaseFontSize}
           />
           <Pressable
@@ -462,6 +474,7 @@ export function InkDropThemeFlip({
       increaseFontSize,
       isDefaultFontSize,
       resetFontSize,
+      styles,
     ],
   );
 
@@ -477,6 +490,7 @@ export function InkDropThemeFlip({
           excerpt={excerpt}
           source={source}
           fontSize={fontSize}
+          styles={styles}
         />
         {/* 离场层：旧主题快照叠满卡片淡出，保证切换全程无白帧 */}
         {departingTheme === null ? null : (
@@ -491,6 +505,7 @@ export function InkDropThemeFlip({
               excerpt={excerpt}
               source={source}
               fontSize={fontSize}
+              styles={styles}
             />
           </Animated.View>
         )}
@@ -504,7 +519,10 @@ export function InkDropThemeFlip({
   );
 }
 
-const styles = StyleSheet.create({
+type InkDropStyles = ReturnType<typeof createStyles>;
+
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
   pillRow: {
     flexDirection: 'row',
     columnGap: 10,
@@ -630,4 +648,5 @@ const styles = StyleSheet.create({
     marginTop: 12,
     marginBottom: 8,
   },
-});
+  });
+}

@@ -25,6 +25,7 @@ import type { ReaderOpenRequest } from './reader-state';
 export interface ReaderController {
   readonly session: ReaderSession | null;
   readonly request: ReaderOpenRequest | null;
+  readonly sessionKey: number;
   readonly opening: boolean;
   readonly open: (bookId: string, request: ReaderOpenRequest) => Promise<void>;
   readonly close: () => void;
@@ -41,6 +42,7 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
   const mountedRef = useRef(true);
   const [session, setSession] = useState<ReaderSession | null>(null);
   const [request, setRequest] = useState<ReaderOpenRequest | null>(null);
+  const [sessionKey, setSessionKey] = useState(0);
   const [opening, setOpening] = useState(false);
   const onClosedRef = useRef(options.onClosed);
   const sessionRef = useRef<ReaderSession | null>(null);
@@ -113,6 +115,7 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
       sessionRef.current = loaded;
       setSession(loaded);
       setRequest(nextRequest);
+      setSessionKey(seq);
     } catch {
       if (mountedRef.current && seq === openSeqRef.current) {
         showPillToast({ message: '这本书暂时打不开，回到书房再试一次', kind: 'poke' });
@@ -124,5 +127,5 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
     }
   }, []);
 
-  return { session, request, opening, open, close };
+  return { session, request, sessionKey, opening, open, close };
 }
