@@ -652,6 +652,124 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
     }
   });
 
+  it('v2 老库已将《关键对话》升至 pack_version=2：冷启升 v3 不降级崩溃，且幂等跳过', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const basePack = DEMO_BOOK_PACKS[0] as Record<string, unknown>;
+      const upgradedPack = { ...basePack, packVersion: 2 };
+      const inserted = await upsertBookPack(driver, upgradedPack, {
+        sourceType: 'demo_pack',
+        nowMs: 1000,
+      });
+      expect(inserted.action).toBe('inserted');
+      expect(inserted.packVersion).toBe(2);
+
+      // 同时预置一本旧示范书，确认清理流程仍正常执行。
+      const retiredId = RETIRED_DEMO_BOOK_PACK_IDS[0];
+      await upsertBookPack(driver, buildPackFixture(retiredId), {
+        sourceType: 'demo_pack',
+        nowMs: 1000,
+      });
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v2', 1000);
+
+      const snapshot = await bootstrapLocalDatabase(driver);
+      expect(snapshot.seedRan).toBe(true);
+      expect(snapshot.seededBookCount).toBe(0);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
+
+      const guanJianRow = await driver.getFirst<{ source_type: string; pack_version: number }>(
+        'SELECT source_type, pack_version FROM books WHERE pack_id = ?',
+        [GUAN_JIAN_DUI_HUA_ID],
+      );
+      expect(guanJianRow).toEqual({ source_type: 'demo_pack', pack_version: 2 });
+      expect(await countRowsWhere(driver, 'books', 'id = ?', [retiredId])).toBe(0);
+
+      // 二次调用完全幂等。
+      const second = await bootstrapLocalDatabase(driver);
+      expect(second.seedRan).toBe(false);
+      expect(second.seededBookCount).toBe(0);
+      const guanJianAfter = await driver.getFirst<{ pack_version: number }>(
+        'SELECT pack_version FROM books WHERE pack_id = ?',
+        [GUAN_JIAN_DUI_HUA_ID],
+      );
+      expect(guanJianAfter?.pack_version).toBe(2);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('v3 升级收窄 sync_deferred_book_states 清理范围：仅清理实际移除的 demo_pack', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const [sameIdUserPack, orphanRetiredPack, realRetiredDemoPack] = RETIRED_DEMO_BOOK_PACK_IDS;
+
+      // 1. 与退休 ID 同名的非 demo_pack 用户导入书包 + deferred 行：必须保留。
+      const userSameId = await upsertBookPack(driver, buildPackFixture(sameIdUserPack), {
+        sourceType: 'book_pack',
+        nowMs: 1000,
+      });
+      expect(userSameId.action).toBe('inserted');
+      await driver.run(
+        `INSERT INTO sync_deferred_book_states
+           (server_seq, client_event_id, pack_key, event_type, local_date, historical,
+            payload_json, scoring_date, received_at_ms)
+         VALUES (301, 'deferred-user-same-id', ?, 'reading_progress_resume', '2026-12-14', 0, '{}', '2026-12-14', 1000)`,
+        [sameIdUserPack],
+      );
+
+      // 2. 本地无 demo_pack 书籍行但有 deferred 行的退休 ID：必须保留。
+      await driver.run(
+        `INSERT INTO sync_deferred_book_states
+           (server_seq, client_event_id, pack_key, event_type, local_date, historical,
+            payload_json, scoring_date, received_at_ms)
+         VALUES (302, 'deferred-orphan-retired', ?, 'reading_progress_resume', '2026-12-14', 0, '{}', '2026-12-14', 1000)`,
+        [orphanRetiredPack],
+      );
+
+      // 3. 真正下线的 demo_pack 书包 + deferred 行：必须彻底清理。
+      await upsertBookPack(driver, buildPackFixture(realRetiredDemoPack), {
+        sourceType: 'demo_pack',
+        nowMs: 1000,
+      });
+      await driver.run(
+        `INSERT INTO sync_deferred_book_states
+           (server_seq, client_event_id, pack_key, event_type, local_date, historical,
+            payload_json, scoring_date, received_at_ms)
+         VALUES (303, 'deferred-real-demo', ?, 'reading_progress_resume', '2026-12-14', 0, '{}', '2026-12-14', 1000)`,
+        [realRetiredDemoPack],
+      );
+
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v2', 1000);
+
+      const snapshot = await bootstrapLocalDatabase(driver);
+      expect(snapshot.seedRan).toBe(true);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
+
+      // 同 ID 用户导入书及其 deferred 行原样保留。
+      expect(
+        await countRowsWhere(driver, 'books', "pack_id = ? AND source_type = 'book_pack'", [sameIdUserPack]),
+      ).toBe(1);
+      expect(
+        await countRowsWhere(driver, 'sync_deferred_book_states', 'pack_key = ?', [sameIdUserPack]),
+      ).toBe(1);
+
+      // 无本地 demo_pack 书籍行的 deferred 行原样保留。
+      expect(
+        await countRowsWhere(driver, 'sync_deferred_book_states', 'pack_key = ?', [orphanRetiredPack]),
+      ).toBe(1);
+
+      // 实际被清理的 demo_pack 书包及其 deferred 行已彻底清除。
+      expect(await countRowsWhere(driver, 'books', 'pack_id = ?', [realRetiredDemoPack])).toBe(0);
+      expect(
+        await countRowsWhere(driver, 'sync_deferred_book_states', 'pack_key = ?', [realRetiredDemoPack]),
+      ).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('清掉 demo_books_seed_version 重跑：零重复行、零报错', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {

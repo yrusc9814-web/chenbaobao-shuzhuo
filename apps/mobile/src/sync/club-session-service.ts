@@ -44,6 +44,7 @@ import {
   type TransferCodeResponse,
 } from './club-api-client';
 import {
+  clearAllClubPeerHighlightsCache,
   readClubOverviewCache,
   readClubPeerHighlightsCache,
   saveClubOverviewCache,
@@ -147,11 +148,8 @@ async function withAuthedClient<T>(
   }
   const result = await run(client, token, serverUrl);
   if (!result.ok && result.kind === 'unauthorized') {
-    try {
-      await clearClubSessionToken(secretStore);
-    } catch {
-      // 清 Token 失败也绝不抛、绝不动 SQLite 学习数据。
-    }
+    await tryClearClubSessionToken(secretStore);
+    await tryClearAllClubPeerHighlightsCache(driver);
   }
   return result;
 }
@@ -165,6 +163,17 @@ async function tryClearClubSessionToken(secretStore: SecretKeyValueStore): Promi
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * 尝试清空书院亲友共享划线缓存（异常吞掉、绝不动 SQLite 个人学习账本表）。
+ */
+async function tryClearAllClubPeerHighlightsCache(driver: SqliteDriver): Promise<void> {
+  try {
+    await clearAllClubPeerHighlightsCache(driver);
+  } catch {
+    // 清理缓存失败也绝不抛、绝不动 SQLite 个人学习账本表。
   }
 }
 
@@ -495,6 +504,7 @@ export async function logoutCurrentDevice(
   }
   // 清 Token 失败也绝不抛；但返回的 localTokenCleared 必须如实反映清理结果。
   const localTokenCleared = await tryClearClubSessionToken(secretStore);
+  await tryClearAllClubPeerHighlightsCache(driver);
   return { ok: true, localTokenCleared, serverConfirmed };
 }
 
@@ -526,10 +536,12 @@ export async function logoutAllMyDevices(
   }
   if (result.ok) {
     const localTokenCleared = await tryClearClubSessionToken(secretStore);
+    await tryClearAllClubPeerHighlightsCache(driver);
     return { ok: true, localTokenCleared, serverConfirmed: true };
   }
   if (result.kind === 'unauthorized') {
     const localTokenCleared = await tryClearClubSessionToken(secretStore);
+    await tryClearAllClubPeerHighlightsCache(driver);
     return { ...result, localTokenCleared };
   }
   // network / timeout / http 等失败：不清 token（远端未确认吊销）。
@@ -930,7 +942,7 @@ export async function toggleClubCheckinLike(
   return outcome;
 }
 
-/** 读取某书包的同书院亲友共享划线（在线写穿缓存，断网回退缓存）。 */
+/** 读取某书包的同书院亲友共享划线（在线写穿缓存；仅成员有效时的断网 / 超时 / 5xx 回退缓存）。 */
 export async function fetchBookPeerHighlights(
   driver: SqliteDriver,
   secretStore: SecretKeyValueStore,
@@ -939,10 +951,25 @@ export async function fetchBookPeerHighlights(
 ): Promise<
   ClubApiResult<{ ok: true; packId: string; highlights: readonly ClubPeerHighlight[]; source: 'online' | 'cache' }>
 > {
-  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
-    client.bookPeerHighlights(token, packId),
-  );
-  if (outcome !== null && outcome.ok) {
+  let usedToken: string | null = null;
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) => {
+    usedToken = token;
+    return client.bookPeerHighlights(token, packId);
+  });
+  if (outcome === null) {
+    await tryClearAllClubPeerHighlightsCache(driver);
+    return notBoundError();
+  }
+  if (outcome.ok) {
+    let latestToken: string | null;
+    try {
+      latestToken = await readClubSessionToken(secretStore);
+    } catch {
+      latestToken = null;
+    }
+    if (latestToken === null || latestToken !== usedToken) {
+      return notBoundError();
+    }
     const highlights = outcome.data.highlights;
     try {
       await saveClubPeerHighlightsCache(
@@ -972,7 +999,18 @@ export async function fetchBookPeerHighlights(
       data: { ok: true, packId: outcome.data.packId, highlights, source: 'online' },
     };
   }
-  if (outcome !== null && outcome.kind !== 'network' && outcome.kind !== 'timeout' && outcome.kind !== 'http') {
+  if (
+    outcome.kind === 'unauthorized' ||
+    (outcome.kind === 'http' && (outcome.status === 401 || outcome.status === 403))
+  ) {
+    await tryClearAllClubPeerHighlightsCache(driver);
+    return outcome;
+  }
+  const canFallbackToCache =
+    outcome.kind === 'network' ||
+    outcome.kind === 'timeout' ||
+    (outcome.kind === 'http' && outcome.status !== null && outcome.status >= 500);
+  if (!canFallbackToCache) {
     return outcome;
   }
   try {
@@ -1001,10 +1039,7 @@ export async function fetchBookPeerHighlights(
       },
     };
   } catch {
-    if (outcome !== null) {
-      return outcome;
-    }
-    return notBoundError();
+    return outcome;
   }
 }
 

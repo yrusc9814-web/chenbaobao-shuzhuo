@@ -15,9 +15,11 @@ import {
   ensureClientInstallId,
   ensureSyncCursorInitialized,
   getReaderCustomFonts,
+  getReaderPaperThemeMode,
   getReaderPreferences,
   isPagedTurnMode,
   isReaderFontFamily,
+  isReaderPaperThemeMode,
   isReaderTurnMode,
   parseCustomFontRegistry,
   readAppMeta,
@@ -28,15 +30,18 @@ import {
   READER_TURN_MODES,
   removeReaderCustomFont,
   resetReaderFontFamilyIfSelected,
+  setReaderPaperThemeMode,
   setReaderPreferences,
   type ReaderCustomFontFormat,
   type ReaderFontFamily,
+  type ReaderPaperThemeMode,
   type ReaderTurnMode,
 } from '../app-meta';
 import { buildPackFixture } from './fixtures';
 import { runLocalMigrations } from '../migrations';
 import { upsertBookPack } from '../book-pack-store';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
+import { resolveEffectiveReaderPaperTheme } from '../../reader/reader-state';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -193,7 +198,7 @@ describe('阅读器偏好', () => {
     }
   });
 
-  it('未显式传入 paperTheme 时不落库 reader_paper_theme', async () => {
+  it('未显式传入 paperTheme 时不落库 reader_paper_theme 与 reader_paper_theme_mode；传入 white 落库 manual', async () => {
     const songBuiltin: ReaderFontFamily = 'song';
     const driver = await openNodeSqliteTestDriver();
     try {
@@ -201,12 +206,87 @@ describe('阅读器偏好', () => {
       await setReaderPreferences(driver, { turnMode: 'slide' });
       expect(await readAppMeta(driver, APP_META_KEYS.readerFontSize)).toBeNull();
       expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBeNull();
       await setReaderPreferences(driver, { fontSize: 18 });
       expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBeNull();
       await setReaderPreferences(driver, { fontFamily: songBuiltin });
       expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBeNull();
+      await setReaderPreferences(driver, { paperTheme: 'white' });
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBe('white');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBe('manual');
+      expect(await getReaderPaperThemeMode(driver)).toBe('manual');
       await setReaderPreferences(driver, { paperTheme: 'warm' });
       expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBe('warm');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBe('manual');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('setReaderPaperThemeMode / getReaderPaperThemeMode 正确读写并拦截非法值', async () => {
+    expect(isReaderPaperThemeMode('follow_app')).toBe(true);
+    expect(isReaderPaperThemeMode('manual')).toBe(true);
+    expect(isReaderPaperThemeMode('auto')).toBe(false);
+    expect(isReaderPaperThemeMode(null)).toBe(false);
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      expect(await getReaderPaperThemeMode(driver)).toBeNull();
+      expect(await setReaderPaperThemeMode(driver, 'manual', 100)).toBe('manual');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBe('manual');
+      expect(await getReaderPaperThemeMode(driver)).toBe('manual');
+      expect(await setReaderPaperThemeMode(driver, 'follow_app', 200)).toBe('follow_app');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBe('follow_app');
+      expect(await getReaderPaperThemeMode(driver)).toBe('follow_app');
+      expect(
+        await setReaderPaperThemeMode(driver, 'invalid' as unknown as ReaderPaperThemeMode, 300),
+      ).toBe('follow_app');
+      expect(await getReaderPaperThemeMode(driver)).toBe('follow_app');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('follow_app 会重置旧的 night / warm 纸色；再次显式写 white 恢复 manual', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+
+      await setReaderPreferences(driver, { paperTheme: 'night' }, 100);
+      expect(await getReaderPaperThemeMode(driver)).toBe('manual');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBe('night');
+
+      await setReaderPaperThemeMode(driver, 'follow_app', 200);
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode)).toBe('follow_app');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      const afterNight = await getReaderPreferences(driver);
+      expect(afterNight.paperTheme).toBe('white');
+      expect(
+        resolveEffectiveReaderPaperTheme({
+          savedPaperTheme: afterNight.paperTheme,
+          hasManualPaperOverride: false,
+          isAppDark: false,
+        }),
+      ).toBe('white');
+      expect(
+        resolveEffectiveReaderPaperTheme({
+          savedPaperTheme: afterNight.paperTheme,
+          hasManualPaperOverride: false,
+          isAppDark: true,
+        }),
+      ).toBe('night');
+
+      await setReaderPreferences(driver, { paperTheme: 'warm' }, 300);
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBe('warm');
+      await setReaderPaperThemeMode(driver, 'follow_app', 400);
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBeNull();
+      expect((await getReaderPreferences(driver)).paperTheme).toBe('white');
+
+      await setReaderPreferences(driver, { paperTheme: 'white' }, 500);
+      expect(await getReaderPaperThemeMode(driver)).toBe('manual');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerPaperTheme)).toBe('white');
     } finally {
       await driver.close();
     }

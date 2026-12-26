@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -258,5 +259,341 @@ describe('组件源码只读断言（公式同步与红线）', () => {
 
   it('不再叠加速度惯性远抛', () => {
     expect(source).not.toContain('velocityX * 0.08');
+  });
+});
+
+/** 从源码中按括号匹配提取指定手势回调的函数文本（例如 `.onEnd((event, success) => { ... })`）。 */
+function extractGestureCallback(source: string, hookName: string): { params: string; body: string } {
+  const marker = `.${hookName}(`;
+  const start = source.indexOf(marker);
+  if (start === -1) {
+    throw new Error(`未找到手势回调 ${marker}`);
+  }
+  const paramsStart = source.indexOf('(', start + marker.length);
+  const paramsEnd = source.indexOf(')', paramsStart + 1);
+  const bodyOpen = source.indexOf('{', paramsEnd + 1);
+  let depth = 0;
+  let bodyClose = -1;
+  for (let i = bodyOpen; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        bodyClose = i;
+        break;
+      }
+    }
+  }
+  if (bodyClose === -1) {
+    throw new Error(`手势回调 ${marker} 大括号未闭合`);
+  }
+  return {
+    params: source.slice(paramsStart + 1, paramsEnd).trim(),
+    body: source.slice(bodyOpen + 1, bodyClose),
+  };
+}
+
+interface MockGestureHarness {
+  readonly continuousIndex: { value: number };
+  readonly committedIndex: { value: number };
+  readonly panStartIndex: { value: number };
+  readonly activeDetentSlot: { value: number };
+  readonly panSettled: { value: boolean };
+  readonly haptics: number[];
+  readonly settled: number[];
+  readonly animations: Array<{ kind: 'spring' | 'timing'; target: number; duration?: number }>;
+  readonly onBegin: () => void;
+  readonly onStart: () => void;
+  readonly onUpdate: (event: { translationX: number }) => void;
+  readonly onEnd: (event: { translationX: number; velocityX: number }, success: boolean) => void;
+  readonly onFinalize: (event: unknown, success: boolean) => void;
+}
+
+function createGestureHarness(
+  source: string,
+  options: { initial: number; committed?: number; maxIndex: number; reduceMotion?: boolean },
+): MockGestureHarness {
+  const continuousIndex = { value: options.initial };
+  const committedIndex = { value: options.committed ?? options.initial };
+  const panStartIndex = { value: options.initial };
+  const activeDetentSlot = { value: options.initial };
+  const panSettled = { value: true };
+  const haptics: number[] = [];
+  const settled: number[] = [];
+  const animations: Array<{ kind: 'spring' | 'timing'; target: number; duration?: number }> = [];
+
+  const withSpring = (target: number) => {
+    animations.push({ kind: 'spring', target });
+    return target;
+  };
+  const withTiming = (target: number, config: { duration: number }) => {
+    animations.push({ kind: 'timing', target, duration: config.duration });
+    return target;
+  };
+  const Easing = {
+    quad: (t: number) => t * t,
+    out: (fn: (t: number) => number) => fn,
+  };
+  const triggerDetentHaptic = () => {
+    haptics.push(activeDetentSlot.value);
+  };
+  const settleOnIndex = (target: number) => {
+    settled.push(target);
+  };
+  const runOnJS = <T extends (...args: never[]) => unknown>(fn: T): T => fn;
+
+  const compile = (hookName: string) => {
+    const cb = extractGestureCallback(source, hookName);
+    const transpiled = ts.transpileModule(
+      `(${cb.params}) => { ${cb.body} }`,
+      {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+        },
+      },
+    ).outputText;
+    const factory = new Function(
+      'continuousIndex',
+      'committedIndex',
+      'panStartIndex',
+      'activeDetentSlot',
+      'panSettled',
+      'maxIndex',
+      'CARD_STEP',
+      'reduceMotion',
+      'REDUCED_MOTION_DURATION_MS',
+      'SPRING_CONFIG',
+      'Easing',
+      'withTiming',
+      'withSpring',
+      'runOnJS',
+      'triggerDetentHaptic',
+      'settleOnIndex',
+      `return (${transpiled.replace(/;\s*$/, '')});`,
+    );
+    return factory(
+      continuousIndex,
+      committedIndex,
+      panStartIndex,
+      activeDetentSlot,
+      panSettled,
+      options.maxIndex,
+      CARD_STEP,
+      options.reduceMotion ?? false,
+      150,
+      { stiffness: 280, damping: 30, mass: 0.9, overshootClamping: true },
+      Easing,
+      withTiming,
+      withSpring,
+      runOnJS,
+      triggerDetentHaptic,
+      settleOnIndex,
+    );
+  };
+
+  return {
+    continuousIndex,
+    committedIndex,
+    panStartIndex,
+    activeDetentSlot,
+    panSettled,
+    haptics,
+    settled,
+    animations,
+    onBegin: compile('onBegin'),
+    onStart: compile('onStart'),
+    onUpdate: compile('onUpdate'),
+    onEnd: compile('onEnd'),
+    onFinalize: compile('onFinalize'),
+  };
+}
+
+describe('手势取消保护接线与边界断言（P2-02）', () => {
+  const sourcePath = resolve(__dirname, '../ArcCardDeckFanPicker.tsx');
+  const source = readFileSync(sourcePath, 'utf8');
+
+  it('声明 panSettled 与 committedIndex 并纳入 panGesture 的 useMemo 依赖数组', () => {
+    expect(source).toContain('const panSettled = useSharedValue(true);');
+    expect(source).toContain('const committedIndex = useSharedValue(initial);');
+    const memoStart = source.indexOf('const panGesture = useMemo(');
+    expect(memoStart).toBeGreaterThan(-1);
+    const onFinalizeIdx = source.indexOf('.onFinalize(', memoStart);
+    expect(onFinalizeIdx).toBeGreaterThan(memoStart);
+    const depsMatch = source.slice(onFinalizeIdx).match(/\],\s*\);/);
+    expect(depsMatch).not.toBeNull();
+    const depsSlice = source.slice(onFinalizeIdx, onFinalizeIdx + (depsMatch?.index ?? 0));
+    expect(depsSlice).toContain('panSettled');
+    expect(depsSlice).toContain('committedIndex');
+  });
+
+  it('onEnd 校验 success 后再进入切卡结算，onFinalize 按 committedIndex 回弹且不震动', () => {
+    const onStartCb = extractGestureCallback(source, 'onStart');
+    expect(onStartCb.body).toContain('panSettled.value = false;');
+
+    const onEndCb = extractGestureCallback(source, 'onEnd');
+    expect(onEndCb.params).toContain('success');
+    const guardIdx = onEndCb.body.indexOf('if (!success)');
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(onEndCb.body.indexOf('panSettled.value = true;')).toBeGreaterThan(guardIdx);
+    expect(onEndCb.body.indexOf('committedIndex.value = target;')).toBeGreaterThan(guardIdx);
+    expect(onEndCb.body.indexOf('triggerDetentHaptic')).toBeGreaterThan(guardIdx);
+    expect(onEndCb.body.indexOf('settleOnIndex')).toBeGreaterThan(guardIdx);
+
+    const onFinalizeCb = extractGestureCallback(source, 'onFinalize');
+    expect(onFinalizeCb.params).toContain('success');
+    expect(onFinalizeCb.body).toContain('!success && !panSettled.value');
+    expect(onFinalizeCb.body).toContain('panSettled.value = true;');
+    expect(onFinalizeCb.body).toContain('Math.max(');
+    expect(onFinalizeCb.body).toContain('Math.min(maxIndex, Math.round(committedIndex.value))');
+    expect(onFinalizeCb.body).toContain('activeDetentSlot.value = restoreSlot;');
+    expect(onFinalizeCb.body).not.toContain('panStartIndex');
+    expect(onFinalizeCb.body).not.toContain('triggerDetentHaptic');
+    expect(onFinalizeCb.body).not.toContain('settleOnIndex');
+    expect(onFinalizeCb.body).not.toContain('Haptics');
+  });
+
+  it('激活后取消（含 onEnd(false)）：回弹至起点槽位，不触发 settleOnIndex 与落位震动', () => {
+    const h = createGestureHarness(source, { initial: 1, maxIndex: 4 });
+    h.onBegin();
+    h.onStart();
+    expect(h.panSettled.value).toBe(false);
+
+    // 拖拽越过 1 -> 2 刻度边界，触发一次拖拽中的刻度震动。
+    h.onUpdate({ translationX: -0.7 * CARD_STEP });
+    expect(h.activeDetentSlot.value).toBe(2);
+    expect(h.haptics).toHaveLength(1);
+
+    // 系统中断：onEnd(event, false) 必须直接返回，不切卡、不震动。
+    h.onEnd({ translationX: -0.7 * CARD_STEP, velocityX: -1200 }, false);
+    expect(h.panSettled.value).toBe(false);
+    expect(h.settled).toEqual([]);
+    expect(h.animations).toEqual([]);
+    expect(h.haptics).toHaveLength(1);
+
+    // onFinalize(_event, false) 同步恢复槽位并弹簧回弹，不震动、不回调 settleOnIndex。
+    h.onFinalize({}, false);
+    expect(h.panSettled.value).toBe(true);
+    expect(h.activeDetentSlot.value).toBe(1);
+    expect(h.continuousIndex.value).toBe(1);
+    expect(h.animations).toEqual([{ kind: 'spring', target: 1 }]);
+    expect(h.settled).toEqual([]);
+    expect(h.haptics).toHaveLength(1);
+
+    // 重复调用 onFinalize 保持幂等。
+    h.onFinalize({}, false);
+    expect(h.animations).toHaveLength(1);
+  });
+
+  it('跳过 onEnd 直接 onFinalize(false) 时同样安全回弹', () => {
+    const h = createGestureHarness(source, { initial: 2, maxIndex: 4 });
+    h.onBegin();
+    h.onStart();
+    h.onUpdate({ translationX: 0.8 * CARD_STEP });
+    h.onFinalize({}, false);
+
+    expect(h.panSettled.value).toBe(true);
+    expect(h.activeDetentSlot.value).toBe(2);
+    expect(h.continuousIndex.value).toBe(2);
+    expect(h.animations).toEqual([{ kind: 'spring', target: 2 }]);
+    expect(h.settled).toEqual([]);
+  });
+
+  it('未激活手势（仅 onBegin -> onFinalize(false)）不干扰进行中的动画', () => {
+    const h = createGestureHarness(source, { initial: 1.35, maxIndex: 4 });
+    h.onBegin();
+    h.onFinalize({}, false);
+
+    expect(h.panSettled.value).toBe(true);
+    expect(h.continuousIndex.value).toBe(1.35);
+    expect(h.animations).toEqual([]);
+    expect(h.settled).toEqual([]);
+    expect(h.haptics).toEqual([]);
+  });
+
+  it('reduceMotion 为 true 时取消回弹走 withTiming', () => {
+    const h = createGestureHarness(source, { initial: 2, maxIndex: 4, reduceMotion: true });
+    h.onBegin();
+    h.onStart();
+    h.onUpdate({ translationX: -0.6 * CARD_STEP });
+    h.onEnd({ translationX: -0.6 * CARD_STEP, velocityX: -400 }, false);
+    h.onFinalize({}, false);
+
+    expect(h.animations).toEqual([{ kind: 'timing', target: 2, duration: 150 }]);
+    expect(h.activeDetentSlot.value).toBe(2);
+    expect(h.settled).toEqual([]);
+  });
+
+  it('上一次切卡动画未完成（continuousIndex = 0.3，committedIndex = 1）时二次横拖取消回弹至 1', () => {
+    const h = createGestureHarness(source, { initial: 0.3, committed: 1, maxIndex: 4 });
+    h.onBegin();
+    expect(h.panStartIndex.value).toBeCloseTo(0.3, 12);
+    h.onStart();
+    expect(h.panSettled.value).toBe(false);
+
+    // 二次拖拽小幅移动后被系统取消：虽起拖瞬间连续值在 0.3，仍必须回弹至已提交槽位 1。
+    h.onUpdate({ translationX: -0.1 * CARD_STEP });
+    const hapticsBeforeCancel = h.haptics.length;
+    h.onEnd({ translationX: -0.1 * CARD_STEP, velocityX: -300 }, false);
+    h.onFinalize({}, false);
+
+    expect(h.panSettled.value).toBe(true);
+    expect(h.committedIndex.value).toBe(1);
+    expect(h.continuousIndex.value).toBe(1);
+    expect(h.activeDetentSlot.value).toBe(1);
+    expect(h.animations).toEqual([{ kind: 'spring', target: 1 }]);
+    expect(h.settled).toEqual([]);
+    expect(h.haptics).toHaveLength(hapticsBeforeCancel);
+  });
+
+  it('取消回弹时对异常/半程 committedIndex 正确取整并钳制到 [0, maxIndex]', () => {
+    const cases: Array<{ committed: number; maxIndex: number; expected: number }> = [
+      { committed: 1.4, maxIndex: 4, expected: 1 },
+      { committed: 1.6, maxIndex: 4, expected: 2 },
+      { committed: -0.25, maxIndex: 4, expected: 0 },
+      { committed: 4.25, maxIndex: 4, expected: 4 },
+      { committed: 0.8, maxIndex: 0, expected: 0 },
+      { committed: -0.2, maxIndex: 0, expected: 0 },
+    ];
+    for (const c of cases) {
+      const h = createGestureHarness(source, {
+        initial: c.committed,
+        committed: c.committed,
+        maxIndex: c.maxIndex,
+      });
+      h.onBegin();
+      h.onStart();
+      h.onFinalize({}, false);
+      expect(h.activeDetentSlot.value).toBe(c.expected);
+      expect(h.continuousIndex.value).toBe(c.expected);
+      expect(Object.is(h.activeDetentSlot.value, -0)).toBe(false);
+    }
+  });
+
+  it('正常完成手势（onEnd(true) -> onFinalize(true)）同步 committedIndex 且不被回弹覆盖', () => {
+    const h = createGestureHarness(source, { initial: 1, maxIndex: 4 });
+    h.onBegin();
+    h.onStart();
+    h.onEnd({ translationX: -0.3 * CARD_STEP, velocityX: -500 }, true);
+    h.onFinalize({}, true);
+
+    expect(h.panSettled.value).toBe(true);
+    expect(h.committedIndex.value).toBe(2);
+    expect(h.settled).toEqual([2]);
+    expect(h.animations).toEqual([{ kind: 'spring', target: 2 }]);
+    expect(h.continuousIndex.value).toBe(2);
+    expect(h.activeDetentSlot.value).toBe(2);
+    expect(h.haptics).toEqual([2]);
+
+    // 紧接着动画未落位（模拟连续值停在 1.3）再次拖拽取消，应回弹到新提交的 2。
+    h.continuousIndex.value = 1.3;
+    h.onBegin();
+    h.onStart();
+    h.onFinalize({}, false);
+    expect(h.continuousIndex.value).toBe(2);
+    expect(h.activeDetentSlot.value).toBe(2);
+    expect(h.settled).toEqual([2]);
   });
 });

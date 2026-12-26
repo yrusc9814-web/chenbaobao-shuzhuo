@@ -23,6 +23,7 @@ import {
 
 import {
   APP_META_KEYS,
+  DEFAULT_READER_PREFERENCES,
   getReaderPreferences,
   readAppMeta,
   setReaderPreferences,
@@ -422,10 +423,19 @@ export async function loadReaderSession(
     `SELECT ${PROGRESS_COLUMNS} FROM reading_progress WHERE book_id = ?`,
     [bookId],
   );
-  const preferences = await getReaderPreferences(driver);
+  const rawPreferences = await getReaderPreferences(driver);
   const rawPaperTheme = await readAppMeta(driver, APP_META_KEYS.readerPaperTheme);
+  const rawPaperThemeMode = await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode);
+  const preferences: ReaderPreferences =
+    rawPaperThemeMode === 'follow_app'
+      ? { ...rawPreferences, paperTheme: DEFAULT_READER_PREFERENCES.paperTheme }
+      : rawPreferences;
   const hasPersistedPaperTheme =
-    rawPaperTheme === 'white' || rawPaperTheme === 'warm' || rawPaperTheme === 'night';
+    rawPaperThemeMode === 'follow_app'
+      ? false
+      : rawPaperThemeMode === 'manual'
+        ? rawPaperTheme === 'white' || rawPaperTheme === 'warm' || rawPaperTheme === 'night'
+        : rawPaperTheme === 'warm' || rawPaperTheme === 'night';
   return {
     bookId: book.id,
     title: book.title,

@@ -75,7 +75,6 @@ import {
 } from '../ai';
 import { bucketPeerChapterHighlights, describePeerHighlightNote } from '../club/peer-highlights';
 import { readClubMemberProfile } from '../sync/club-config-store';
-import { readClubPeerHighlightsCache } from '../sync/club-cache';
 import { fetchBookPeerHighlights } from '../sync/club-session-service';
 import type { ClubPeerHighlight } from '../sync/club-api-client';
 import { AiCompanionSheet } from './AiCompanionSheet';
@@ -926,25 +925,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           setPeerHighlights(result.data.highlights);
           return;
         }
-        const cached = await readClubPeerHighlightsCache(driver, session.packId);
-        if (mountedRef.current && token === peerReloadTokenRef.current) {
-          setPeerHighlights(
-            cached.map((row) => ({
-              highlightId: row.highlightId,
-              memberId: row.memberId,
-              displayName: row.displayName,
-              avatarHue: row.avatarHue,
-              packId: row.packId,
-              packVersion: row.packVersion,
-              chapterIndex: row.chapterIndex,
-              paragraphIndex: row.paragraphIndex,
-              chapterContentHash: row.chapterContentHash,
-              quote: row.quote,
-              userNote: row.userNote,
-              updatedAtMs: row.updatedAtMs,
-            })),
-          );
-        }
+        setPeerHighlights([]);
       } catch {
         // 亲友划线读取失败静默降级，不影响本地阅读与个人批注。
       }

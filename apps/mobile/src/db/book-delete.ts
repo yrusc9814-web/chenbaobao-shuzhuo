@@ -3,7 +3,10 @@ import type { SqliteDriver } from './driver';
 import { setHighlightShareInTransaction } from './highlight-store';
 import { isLocalContentSourceType, type LibraryBookSourceType } from './library-store';
 import { executeAtomicSyncWrite } from './outbox';
-import { normalizePendingOutboxEventsForBook } from './pending-book-events';
+import {
+  normalizePendingOutboxEventsForBook,
+  purgePendingPrivateOutboxEventsForBook,
+} from './pending-book-events';
 import { clearDrillSessionForBook, clearPracticeStateForBookInTransaction } from './practice-store';
 
 export interface BookRemovalPreview {
@@ -79,6 +82,7 @@ export async function deleteBookFromLibrary(
     }
 
     if (isPermanentRemoval(book)) {
+      await purgePendingPrivateOutboxEventsForBook(tx, bookId);
       await tx.run('DELETE FROM books WHERE id = ?', [bookId]);
     } else {
       if (input.unshareClubHighlights === true) {

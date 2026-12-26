@@ -462,7 +462,8 @@ async function applyProjection(
             + 'ON CONFLICT (member_id, highlight_id) DO UPDATE SET book_id = excluded.book_id, pack_id = excluded.pack_id, pack_version = excluded.pack_version, '
             + 'chapter_index = excluded.chapter_index, paragraph_index = excluded.paragraph_index, chapter_content_hash = excluded.chapter_content_hash, quote = excluded.quote, '
             + 'note = excluded.note, user_note = excluded.user_note, shared_to_club = excluded.shared_to_club, deleted_at_ms = excluded.deleted_at_ms, '
-            + 'server_seq = excluded.server_seq, updated_at_ms = excluded.updated_at_ms',
+            + 'server_seq = excluded.server_seq, updated_at_ms = excluded.updated_at_ms '
+            + 'WHERE excluded.server_seq >= club_highlights.server_seq',
         )
         .bind(
           memberId,
@@ -488,11 +489,14 @@ async function applyProjection(
       if (event.historical !== false) {
         return;
       }
+      // club_highlights 的 book_id/chapter_index/paragraph_index/chapter_content_hash/quote
+      // 均为 NOT NULL，highlight_delete 仅携带 highlightId，无法在删除先到时插入真实 tombstone，
+      // 故保持带 server_seq 单调守卫的条件更新，防止旧删除覆盖较新的 upsert。
       await db
         .prepare(
-          'UPDATE club_highlights SET shared_to_club = 0, deleted_at_ms = ?, updated_at_ms = ?, server_seq = ? WHERE member_id = ? AND highlight_id = ?',
+          'UPDATE club_highlights SET shared_to_club = 0, deleted_at_ms = ?, updated_at_ms = ?, server_seq = ? WHERE member_id = ? AND highlight_id = ? AND server_seq <= ?',
         )
-        .bind(nowMs, nowMs, serverSeq, memberId, event.payload.highlightId)
+        .bind(nowMs, nowMs, serverSeq, memberId, event.payload.highlightId, serverSeq)
         .run();
       return;
     }

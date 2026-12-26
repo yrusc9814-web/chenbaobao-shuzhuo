@@ -74,7 +74,7 @@ it('永久删除最后一本本地书并清空活跃目录，保留积分、打�
     );
     const historicalTables = [
       'quiz_attempts', 'review_controls', 'card_progress', 'action_checkins',
-      'roleplay_summaries', 'daily_reading_logs', 'sync_outbox', 'sync_acked_events',
+      'roleplay_summaries', 'daily_reading_logs', 'sync_acked_events',
     ];
     const history = new Map<string, unknown[]>();
     for (const table of historicalTables) {
@@ -82,6 +82,15 @@ it('永久删除最后一本本地书并清空活跃目录，保留积分、打�
       expect(rows.length, table).toBeGreaterThan(0);
       history.set(table, rows);
     }
+    const allOutboxBefore = await driver.getAll<{
+      client_event_id: string;
+      event_type: string;
+      delivery_state: string;
+    }>('SELECT client_event_id, event_type, delivery_state FROM sync_outbox ORDER BY local_seq');
+    const keptOutboxBefore = allOutboxBefore.filter(
+      (row) => row.delivery_state !== 'pending' || !row.event_type.startsWith('reading_progress_'),
+    );
+    expect(allOutboxBefore.length).toBeGreaterThan(keptOutboxBefore.length);
     const before = await readTodaySnapshot(driver, { asOfLocalDate: localDate, nowMs });
     expect(before.todayPoints).toBeGreaterThan(0);
     expect(await previewBookRemoval(driver, bookId)).toMatchObject({
@@ -111,7 +120,12 @@ it('永久删除最后一本本地书并清空活跃目录，保留积分、打�
       .toMatchObject({ applied: false, queuedResume: false, queuedFurthest: false });
     await resetReaderProgress(driver, { bookId, ...clock });
     expect(await driver.getAll('SELECT * FROM reading_progress')).toEqual([]);
-    expect(await driver.getAll('SELECT * FROM sync_outbox')).toEqual(history.get('sync_outbox'));
+    // 历史账本与已确认事件原样保留；待推的私密阅读进度事件已被撤销。
+    expect(
+      await driver.getAll(
+        'SELECT client_event_id, event_type, delivery_state FROM sync_outbox ORDER BY local_seq',
+      ),
+    ).toEqual(keptOutboxBefore);
   } finally {
     await driver.close();
   }
@@ -346,6 +360,129 @@ it('移除本地绑定书时固化待同步的书包身份，保留已有共享�
     expect(await driver.getFirst('SELECT shared_to_club FROM highlights WHERE id = ?', [highlightId]))
       .toMatchObject({ shared_to_club: 1 });
     expect(await driver.getFirst('SELECT archived FROM books WHERE id = ?', [book.id])).toMatchObject({ archived: 1 });
+  } finally {
+    await driver.close();
+  }
+});
+
+it('永久删除纯本地书时撤销该书待推私密划线与进度，保留账本与其他书的出站事件', async () => {
+  const driver = await openDriver();
+  try {
+    const localBook = await importPastedArticle(driver, {
+      title: '纯本地私密笔记书',
+      content: '第一段私密正文。\n\n第二段私密正文。',
+    });
+    const otherBook = await importPastedArticle(driver, {
+      title: '另一本保留的书',
+      content: '其他书第一段。\n\n其他书第二段。',
+    });
+
+    // 目标书：离线创建带 quote/userNote 的待推划线 + 待推阅读进度 + 离线删除的划线。
+    await upsertParagraphHighlight(driver, {
+      bookId: localBook.id,
+      chapterIndex: 0,
+      paragraphIndex: 0,
+      quote: '第一段私密正文。',
+      note: '私密感悟内容',
+      ...clock,
+    });
+    const deletedOffline = await upsertParagraphHighlight(driver, {
+      bookId: localBook.id,
+      chapterIndex: 0,
+      paragraphIndex: 1,
+      quote: '第二段私密正文。',
+      note: '很快删掉的笔记',
+      ...clock,
+    });
+    await softDeleteHighlight(driver, { highlightId: deletedOffline.highlightId, ...clock });
+    await saveReaderProgress(driver, {
+      bookId: localBook.id,
+      chapterIndex: 0,
+      paragraphIndex: 1,
+      localScrollOffset: 0,
+      ...clock,
+    });
+    await resetReaderProgress(driver, { bookId: localBook.id, ...clock });
+
+    // 目标书：待推积分 / 学习账本事件（必须保留）。
+    await writeBookActionCheckin(driver, '打卡记录保留', clock);
+    await driver.run(
+      `INSERT INTO sync_outbox
+         (client_event_id, event_type, schema_version, local_date, historical,
+          payload_json, created_at_ms, origin, delivery_state)
+       VALUES ('local-quiz-evt', 'quiz_attempt', 1, ?, 0, ?, ?, 'local', 'pending')`,
+      [
+        localDate,
+        JSON.stringify({
+          bookId: localBook.id,
+          questionId: 'q-1',
+          questionType: 'single_choice',
+          status: 'graded',
+          isCorrect: true,
+          aiScore: null,
+          selfRatedMastered: false,
+        }),
+        nowMs,
+      ],
+    );
+
+    // 另一本书：待推划线与进度（必须完好无损）。
+    await upsertParagraphHighlight(driver, {
+      bookId: otherBook.id,
+      chapterIndex: 0,
+      paragraphIndex: 0,
+      quote: '其他书第一段。',
+      note: '保留的感悟',
+      ...clock,
+    });
+    await saveReaderProgress(driver, {
+      bookId: otherBook.id,
+      chapterIndex: 0,
+      paragraphIndex: 1,
+      localScrollOffset: 0,
+      ...clock,
+    });
+
+    expect(await deleteBookFromLibrary(driver, { bookId: localBook.id, ...clock })).toEqual({ deleted: true });
+
+    const remainingOutbox = await driver.getAll<{
+      client_event_id: string;
+      event_type: string;
+      payload_json: string;
+    }>('SELECT client_event_id, event_type, payload_json FROM sync_outbox ORDER BY local_seq');
+
+    // 该书私密划线与进度事件全部被移除。
+    const leaked = remainingOutbox.filter((row) => {
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const isPrivate = [
+        'highlight_upsert',
+        'highlight_delete',
+        'reading_progress_resume',
+        'reading_progress_furthest',
+        'reading_progress_reset',
+      ].includes(row.event_type);
+      return (
+        isPrivate &&
+        (payload.bookId === localBook.id || payload.highlightId === deletedOffline.highlightId)
+      );
+    });
+    expect(leaked).toEqual([]);
+
+    // 账本事件与其他书事件完好保留。
+    expect(remainingOutbox.some((row) => row.event_type === 'action_checkin')).toBe(true);
+    expect(remainingOutbox.some((row) => row.client_event_id === 'local-quiz-evt')).toBe(true);
+    expect(
+      remainingOutbox.some((row) => {
+        const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        return row.event_type === 'highlight_upsert' && payload.bookId === otherBook.id;
+      }),
+    ).toBe(true);
+    expect(
+      remainingOutbox.some((row) => {
+        const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        return row.event_type === 'reading_progress_resume' && payload.bookId === otherBook.id;
+      }),
+    ).toBe(true);
   } finally {
     await driver.close();
   }

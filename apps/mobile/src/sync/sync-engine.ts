@@ -33,6 +33,7 @@ import {
   type PendingSyncOutboxEvent,
 } from '../db/outbox';
 import { normalizeBookEventPayload } from '../db/pending-book-events';
+import { clearAllClubPeerHighlightsCache } from './club-cache';
 import {
   clearClubSessionToken,
   readClubBootstrapState,
@@ -148,9 +149,20 @@ async function normalizePendingPayloads(
   }
   await driver.withTransaction(async (tx) => {
     for (const item of events) {
+      const authoritativeRow = await tx.getFirst<{
+        readonly payload_json: string;
+      }>(
+        `SELECT payload_json
+           FROM sync_outbox
+          WHERE local_seq = ? AND client_event_id = ? AND origin = 'local' AND delivery_state = 'pending'`,
+        [item.localSeq, item.clientEventId],
+      );
+      if (authoritativeRow === null) {
+        continue;
+      }
       let payload: unknown;
       try {
-        payload = JSON.parse(JSON.stringify(item.payload));
+        payload = JSON.parse(authoritativeRow.payload_json);
       } catch {
         continue;
       }
@@ -287,6 +299,11 @@ export class SyncEngine {
       await clearClubSessionToken(this.secretStore);
     } catch {
       // 清除 Token 失败也仍返回 unauthorized，不丢数据。
+    }
+    try {
+      await clearAllClubPeerHighlightsCache(this.driver);
+    } catch {
+      // 清理书院亲友划线缓存失败也仍返回 unauthorized，不动个人账本。
     }
     return {
       result: { status: 'unauthorized', errorCode: 'auth.session_ended' },

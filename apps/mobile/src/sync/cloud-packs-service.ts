@@ -24,6 +24,7 @@ import {
   type CloudPackManifest,
   type CloudPackManifestEntry,
 } from './club-api-client';
+import { clearAllClubPeerHighlightsCache } from './club-cache';
 import {
   clearClubSessionToken,
   readClubServerUrl,
@@ -221,6 +222,11 @@ export async function fetchCloudPackManifest(
     } catch {
       // 清 Token 失败也绝不抛、绝不动 SQLite 学习数据。
     }
+    try {
+      await clearAllClubPeerHighlightsCache(driver);
+    } catch {
+      // 清理书院亲友划线缓存失败也绝不抛、绝不动 SQLite 学习数据。
+    }
   }
   if (!result.ok) {
     return result;
@@ -298,6 +304,11 @@ export async function downloadAndApplyCloudPack(
       await clearClubSessionToken(secretStore);
     } catch {
       // 吞异常。
+    }
+    try {
+      await clearAllClubPeerHighlightsCache(driver);
+    } catch {
+      // 清理书院亲友划线缓存失败也绝不抛、绝不动 SQLite 学习数据。
     }
     return downloaded;
   }

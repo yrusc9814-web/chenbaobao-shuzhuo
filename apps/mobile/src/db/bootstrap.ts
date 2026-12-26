@@ -70,11 +70,37 @@ export async function bootstrapLocalDatabase(driver: SqliteDriver): Promise<Boot
     seedRan = true;
     const dismissedPackIds = await readDismissedDemoPackIds(driver);
     for (const pack of DEMO_BOOK_PACKS) {
-      if (
+      const packId =
         typeof pack === 'object' && pack !== null && 'packId' in pack &&
-        typeof pack.packId === 'string' && dismissedPackIds.has(pack.packId)
-      ) {
-        continue;
+        typeof pack.packId === 'string'
+          ? pack.packId
+          : null;
+      const incomingPackVersion =
+        typeof pack === 'object' && pack !== null && 'packVersion' in pack &&
+        typeof pack.packVersion === 'number'
+          ? pack.packVersion
+          : null;
+      if (packId !== null) {
+        if (dismissedPackIds.has(packId)) {
+          continue;
+        }
+        const existing = await driver.getFirst<{
+          id: string;
+          source_type: string;
+          pack_version: number | null;
+        }>(
+          'SELECT id, source_type, pack_version FROM books WHERE pack_id = ?',
+          [packId],
+        );
+        if (
+          existing !== null &&
+          (existing.source_type !== 'demo_pack' ||
+            (typeof incomingPackVersion === 'number' &&
+              existing.pack_version !== null &&
+              existing.pack_version > incomingPackVersion))
+        ) {
+          continue;
+        }
       }
       const result = await upsertBookPack(driver, pack, {
         sourceType: 'demo_pack',
@@ -94,10 +120,8 @@ export async function bootstrapLocalDatabase(driver: SqliteDriver): Promise<Boot
             WHERE pack_id IN (${placeholders}) AND source_type = 'demo_pack'`,
           RETIRED_DEMO_BOOK_PACK_IDS,
         );
-        for (const packId of RETIRED_DEMO_BOOK_PACK_IDS) {
-          await tx.run('DELETE FROM sync_deferred_book_states WHERE pack_key = ?', [packId]);
-        }
         for (const row of retiredRows) {
+          await tx.run('DELETE FROM sync_deferred_book_states WHERE pack_key = ?', [row.pack_id]);
           await tx.run('DELETE FROM club_peer_highlights_cache WHERE pack_id = ?', [row.pack_id]);
           await clearPracticeStateForBookInTransaction(tx, row.id, cleanupNowMs);
           await tx.run('DELETE FROM books WHERE id = ?', [row.id]);

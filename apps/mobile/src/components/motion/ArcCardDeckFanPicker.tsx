@@ -528,10 +528,14 @@ export const ArcCardDeckFanPicker = forwardRef<
 
   // 连续下标：拖拽期间每帧更新，松手后弹簧（或降级 timing）吸附到整数。
   const continuousIndex = useSharedValue(initial);
+  // 已提交的逻辑整数槽位：区别于动画瞬时连续值，拖拽取消时据此回弹，避免图文与计数器分离。
+  const committedIndex = useSharedValue(initial);
   // 拖拽起点下标快照。
   const panStartIndex = useSharedValue(initial);
   // 当前已震动的刻度槽位：跨过新槽位时触发一次 selection 震动（VAN-325）。
   const activeDetentSlot = useSharedValue(initial);
+  // 当前已激活拖拽是否已结算：防止未激活的轻点或纵向失败误触发取消回弹。
+  const panSettled = useSharedValue(true);
   // 翻面进度：0 正面，1 背面。
   const flipProgress = useSharedValue(0);
 
@@ -560,11 +564,12 @@ export const ArcCardDeckFanPicker = forwardRef<
     const target = cardCount - 1;
     setActiveIndex(target);
     setWindowIndex(target);
+    committedIndex.value = target;
     continuousIndex.value = target;
     flippedRef.current = false;
     setFlipped(false);
     flipProgress.value = 0;
-  }, [activeIndex, cardCount, continuousIndex, flipProgress]);
+  }, [activeIndex, cardCount, committedIndex, continuousIndex, flipProgress]);
 
   /** 复位翻面回正面（150ms 平稳过渡），并同步通知宿主复位按钮文案。 */
   const resetFlip = useCallback(() => {
@@ -594,6 +599,7 @@ export const ArcCardDeckFanPicker = forwardRef<
   const goToCard = useCallback(
     (index: number) => {
       const target = clamp(Math.round(index), 0, Math.max(0, cardCount - 1));
+      committedIndex.value = target;
       continuousIndex.value = reduceMotion
         ? withTiming(target, {
             duration: REDUCED_MOTION_DURATION_MS,
@@ -602,7 +608,7 @@ export const ArcCardDeckFanPicker = forwardRef<
         : withSpring(target, SPRING_CONFIG);
       settleOnIndex(target);
     },
-    [cardCount, continuousIndex, reduceMotion, settleOnIndex],
+    [cardCount, committedIndex, continuousIndex, reduceMotion, settleOnIndex],
   );
 
   /** 翻面切换：正常态弹簧 0 到 1，降级态 150ms timing 纯透明度交叉。 */
@@ -627,7 +633,14 @@ export const ArcCardDeckFanPicker = forwardRef<
         .onBegin(() => {
           'worklet';
           panStartIndex.value = continuousIndex.value;
-          activeDetentSlot.value = Math.round(continuousIndex.value);
+          activeDetentSlot.value = Math.max(
+            0,
+            Math.min(maxIndex, Math.round(continuousIndex.value)),
+          );
+        })
+        .onStart(() => {
+          'worklet';
+          panSettled.value = false;
         })
         .onUpdate((event) => {
           'worklet';
@@ -659,8 +672,12 @@ export const ArcCardDeckFanPicker = forwardRef<
             runOnJS(triggerDetentHaptic)();
           }
         })
-        .onEnd((event) => {
+        .onEnd((event, success) => {
           'worklet';
+          if (!success) {
+            return;
+          }
+          panSettled.value = true;
           // 棘轮限档：公式与 arc-deck-detent.ts 的 resolveDetentEndTarget 完全一致
           // （同步维护）。常规轻拨 / 短拖目标严格钳制在起点槽位 ±1，杜绝高速远抛；
           // 长拖按当前实时磁吸位置落位，绝不叠加 velocityX 惯性项。
@@ -684,6 +701,7 @@ export const ArcCardDeckFanPicker = forwardRef<
             );
           }
           target = Math.min(maxIndex, Math.max(0, target));
+          committedIndex.value = target;
           // 落位到新槽位时补一次刻度震动（快速轻拨步进相邻槽也有反馈）。
           if (target !== activeDetentSlot.value) {
             activeDetentSlot.value = target;
@@ -696,11 +714,30 @@ export const ArcCardDeckFanPicker = forwardRef<
               })
             : withSpring(target, SPRING_CONFIG);
           runOnJS(settleOnIndex)(target);
+        })
+        .onFinalize((_event, success) => {
+          'worklet';
+          if (!success && !panSettled.value) {
+            panSettled.value = true;
+            const restoreSlot = Math.max(
+              0,
+              Math.min(maxIndex, Math.round(committedIndex.value)),
+            );
+            activeDetentSlot.value = restoreSlot;
+            continuousIndex.value = reduceMotion
+              ? withTiming(restoreSlot, {
+                  duration: REDUCED_MOTION_DURATION_MS,
+                  easing: Easing.out(Easing.quad),
+                })
+              : withSpring(restoreSlot, SPRING_CONFIG);
+          }
         }),
     [
       activeDetentSlot,
+      committedIndex,
       continuousIndex,
       maxIndex,
+      panSettled,
       panStartIndex,
       reduceMotion,
       settleOnIndex,

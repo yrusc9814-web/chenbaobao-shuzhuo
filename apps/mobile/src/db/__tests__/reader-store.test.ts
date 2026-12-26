@@ -984,4 +984,74 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
       await driver.close();
     }
   });
+
+  it('P2-01 老版本默认白纸兼容：hasPersistedPaperTheme 四种场景', async () => {
+    const { APP_META_KEYS, setReaderPaperThemeMode, setReaderPreferences, writeAppMeta } =
+      await import('../app-meta');
+
+    // ① 老库仅 reader_paper_theme = 'white'（无 mode）→ false（自动恢复跟随全局外观）
+    const legacyWhiteDriver = await openReaderFixture();
+    try {
+      await writeAppMeta(legacyWhiteDriver, APP_META_KEYS.readerPaperTheme, 'white', 100);
+      const session = await loadReaderSession(legacyWhiteDriver, BOOK_ID);
+      expect(session?.preferences.paperTheme).toBe('white');
+      expect(session?.hasPersistedPaperTheme).toBe(false);
+    } finally {
+      await legacyWhiteDriver.close();
+    }
+
+    // ② 老库 reader_paper_theme = 'warm'（无 mode）→ true（保留老用户暖米/夜读选择）
+    const legacyWarmDriver = await openReaderFixture();
+    try {
+      await writeAppMeta(legacyWarmDriver, APP_META_KEYS.readerPaperTheme, 'warm', 100);
+      const session = await loadReaderSession(legacyWarmDriver, BOOK_ID);
+      expect(session?.preferences.paperTheme).toBe('warm');
+      expect(session?.hasPersistedPaperTheme).toBe(true);
+    } finally {
+      await legacyWarmDriver.close();
+    }
+
+    // ③ 新版显式 setReaderPreferences({ paperTheme: 'white' }) → true（锁定白纸）
+    // ④ 切回 setReaderPaperThemeMode('follow_app') → false（恢复跟随全局外观）
+    const manualDriver = await openReaderFixture();
+    try {
+      await setReaderPreferences(manualDriver, { paperTheme: 'white' }, 100);
+      const locked = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(locked?.preferences.paperTheme).toBe('white');
+      expect(locked?.hasPersistedPaperTheme).toBe(true);
+
+      await setReaderPaperThemeMode(manualDriver, 'follow_app', 200);
+      const following = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(following?.preferences.paperTheme).toBe('white');
+      expect(following?.hasPersistedPaperTheme).toBe(false);
+
+      // ⑤ 从 night / warm 切到 follow_app 后，纸色回到 white 且不再锁定
+      await setReaderPreferences(manualDriver, { paperTheme: 'night' }, 300);
+      await setReaderPaperThemeMode(manualDriver, 'follow_app', 400);
+      const resetFromNight = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(resetFromNight?.preferences.paperTheme).toBe('white');
+      expect(resetFromNight?.hasPersistedPaperTheme).toBe(false);
+
+      await setReaderPreferences(manualDriver, { paperTheme: 'warm' }, 500);
+      await setReaderPaperThemeMode(manualDriver, 'follow_app', 600);
+      const resetFromWarm = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(resetFromWarm?.preferences.paperTheme).toBe('white');
+      expect(resetFromWarm?.hasPersistedPaperTheme).toBe(false);
+
+      // ⑥ 即使外部直接残留 reader_paper_theme = 'night' + mode = 'follow_app'，读取也归一化为 white
+      await writeAppMeta(manualDriver, APP_META_KEYS.readerPaperTheme, 'night', 700);
+      await writeAppMeta(manualDriver, APP_META_KEYS.readerPaperThemeMode, 'follow_app', 700);
+      const staleNightFollow = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(staleNightFollow?.preferences.paperTheme).toBe('white');
+      expect(staleNightFollow?.hasPersistedPaperTheme).toBe(false);
+
+      // ⑦ 再次显式写 white 恢复 manual 与 hasPersistedPaperTheme: true
+      await setReaderPreferences(manualDriver, { paperTheme: 'white' }, 800);
+      const relocked = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(relocked?.preferences.paperTheme).toBe('white');
+      expect(relocked?.hasPersistedPaperTheme).toBe(true);
+    } finally {
+      await manualDriver.close();
+    }
+  });
 });

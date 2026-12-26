@@ -122,3 +122,109 @@ export async function normalizePendingOutboxEventsForBook(
   }
   return { normalized, skipped };
 }
+
+/**
+ * 永久删除纯本地书时允许撤销的私密阅读/划线出站事件类型。
+ *
+ * 仅涵盖 `packages/core/src/sync/events.ts` 中的划线与阅读进度事件；
+ * 积分 / 学习账本事件（`quiz_attempt`、`review_control`、`card_progress`、
+ * `action_checkin`、`roleplay_completed`、`daily_reading`、`club_poke`）
+ * 绝不在此集合内。
+ */
+const PRIVATE_BOOK_OUTBOX_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'highlight_upsert',
+  'highlight_delete',
+  'reading_progress_resume',
+  'reading_progress_furthest',
+  'reading_progress_reset',
+]);
+
+/** 撤销某本书尚未推送的私密阅读/划线出站事件统计。 */
+export interface PurgePendingPrivateOutboxEventsResult {
+  /** 已删除的待推私密事件行数。 */
+  readonly deleted: number;
+  /** 坏 JSON 被跳过（未崩事务）的行数。 */
+  readonly skipped: number;
+}
+
+/**
+ * 在永久删除纯本地书前撤销该书尚未推送（pending）的私密阅读与划线出站事件（不套事务）。
+ *
+ * 语义红线：
+ * - 仅扫描 `origin = 'local' AND delivery_state = 'pending'` 的行；
+ * - 仅删除属于 `PRIVATE_BOOK_OUTBOX_EVENT_TYPES` 且归属该书的事件；
+ * - `highlight_delete` 在协议中仅含 `highlightId`（无 `bookId`），故在删书前
+ *   联合比对 `highlights` 表中的该书划线 id，且仅在该划线不存在已确认（acked）
+ *   的 `highlight_upsert` 时撤销，避免误删已同步划线的远端删除指令；
+ * - 绝不触碰任何积分 / 学习账本事件，也不触碰已 acked 行或其他书的待推事件；
+ * - 坏 JSON 行计入 `skipped` 并跳过，绝不阻塞事务。
+ */
+export async function purgePendingPrivateOutboxEventsForBook(
+  tx: SqliteTransactionExecutor,
+  bookId: string,
+): Promise<PurgePendingPrivateOutboxEventsResult> {
+  const trimmedBookId = bookId.trim();
+  if (trimmedBookId.length === 0) {
+    return { deleted: 0, skipped: 0 };
+  }
+  const rows = await tx.getAll<{
+    readonly local_seq: number;
+    readonly event_type: string;
+    readonly payload_json: string;
+  }>(
+    `SELECT local_seq, event_type, payload_json
+       FROM sync_outbox
+      WHERE origin = 'local' AND delivery_state = 'pending'`,
+  );
+  const hasPendingHighlightDelete = rows.some((row) => row.event_type === 'highlight_delete');
+  const bookHighlightIds = new Set<string>();
+  const ackedHighlightIds = new Set<string>();
+  if (hasPendingHighlightDelete) {
+    const highlightRows = await tx.getAll<{ readonly id: string }>(
+      'SELECT id FROM highlights WHERE book_id = ?',
+      [trimmedBookId],
+    );
+    for (const row of highlightRows) {
+      bookHighlightIds.add(row.id);
+    }
+    if (bookHighlightIds.size > 0) {
+      const ackedRows = await tx.getAll<{ readonly payload_json: string }>(
+        `SELECT payload_json
+           FROM sync_outbox
+          WHERE origin = 'local' AND delivery_state = 'acked' AND event_type = 'highlight_upsert'`,
+      );
+      for (const row of ackedRows) {
+        const payload = parsePayload(row.payload_json);
+        if (payload !== null && typeof payload.highlightId === 'string') {
+          ackedHighlightIds.add(payload.highlightId);
+        }
+      }
+    }
+  }
+
+  let deleted = 0;
+  let skipped = 0;
+  for (const row of rows) {
+    if (!PRIVATE_BOOK_OUTBOX_EVENT_TYPES.has(row.event_type)) {
+      continue;
+    }
+    const payload = parsePayload(row.payload_json);
+    if (payload === null) {
+      skipped += 1;
+      continue;
+    }
+    const matchesBook =
+      row.event_type === 'highlight_delete'
+        ? payload.bookId === trimmedBookId ||
+          (typeof payload.highlightId === 'string' &&
+            bookHighlightIds.has(payload.highlightId) &&
+            !ackedHighlightIds.has(payload.highlightId))
+        : payload.bookId === trimmedBookId;
+    if (!matchesBook) {
+      continue;
+    }
+    await tx.run('DELETE FROM sync_outbox WHERE local_seq = ?', [row.local_seq]);
+    deleted += 1;
+  }
+  return { deleted, skipped };
+}

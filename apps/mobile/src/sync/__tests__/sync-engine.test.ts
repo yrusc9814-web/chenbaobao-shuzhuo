@@ -11,6 +11,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { ensureClientInstallId, readSyncCursor } from '../../db/app-meta';
+import { deleteBookFromLibrary } from '../../db/book-delete';
 import { upsertBookPack } from '../../db/book-pack-store';
 import { writeBookActionCheckin } from '../../db/checkin-store';
 import { runLocalMigrations } from '../../db/migrations';
@@ -1125,6 +1126,96 @@ describe('书院只读缓存', () => {
       expect(cached?.unreadPokeCount).toBe(1);
       expect(cached?.isFrozen).toBe(false);
       void readClubPeerHighlightsCache;
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('P1-01：normalizePendingPayloads 发送前核验权威 outbox', () => {
+  it('listPendingSyncOutbox 返回后、normalizePendingPayloads 前永久删书，已删私密划线绝不发出且未删打卡照常推送', async () => {
+    const { driver, secrets, cloud, now } = await setupDevice();
+    try {
+      await sealBootstrap(driver, now);
+      // 模拟纯本地导入书，使 deleteBookFromLibrary 走 permanent 分支并清除待推私密划线。
+      await driver.run(
+        "UPDATE books SET source_type = 'epub', pack_id = NULL, pack_version = NULL WHERE id = ?",
+        [PACK_ID],
+      );
+      const privateHighlight = await upsertParagraphHighlight(driver, {
+        bookId: PACK_ID,
+        chapterIndex: 0,
+        paragraphIndex: 0,
+        quote: '待删除的私密划线',
+        note: '私密批注',
+        localDate: LOCAL_DATE,
+        nowMs: now.value,
+      });
+      const checkin = await writeBookActionCheckin(driver, '未删除的个人打卡', {
+        localDate: LOCAL_DATE,
+        nowMs: now.value + 1,
+      });
+
+      const originalGetAll = driver.getAll.bind(driver);
+      let raceTriggered = false;
+      driver.getAll = (async <T>(
+        sql: string,
+        params?: Parameters<typeof originalGetAll>[1],
+      ): Promise<T[]> => {
+        const rows = await originalGetAll<T>(sql, params);
+        if (
+          !raceTriggered &&
+          sql.includes('FROM sync_outbox') &&
+          sql.includes("delivery_state = 'pending'") &&
+          rows.length >= 2
+        ) {
+          raceTriggered = true;
+          const removed = await deleteBookFromLibrary(driver, {
+            bookId: PACK_ID,
+            localDate: LOCAL_DATE,
+            nowMs: now.value + 2,
+          });
+          expect(removed).toEqual({ deleted: true });
+        }
+        return rows;
+      }) as typeof driver.getAll;
+
+      const pushedClientEventIds: string[] = [];
+      const wrappedFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith('/api/v1/sync/push') && typeof init?.body === 'string') {
+          const body = JSON.parse(init.body) as { events: Array<{ clientEventId: string }> };
+          for (const ev of body.events) {
+            pushedClientEventIds.push(ev.clientEventId);
+          }
+        }
+        return cloud.fetchImpl(input, init);
+      };
+
+      const engine = new SyncEngine({
+        driver,
+        secretStore: secrets,
+        fetchImpl: wrappedFetch,
+        batchSize: 100,
+        pullLimit: 200,
+        now: () => now.value,
+      });
+      const result = await engine.syncNow();
+      expect(raceTriggered).toBe(true);
+      expect(result.status).toBe('synced');
+      expect(pushedClientEventIds).not.toContain(privateHighlight.clientEventId);
+      expect(pushedClientEventIds).toContain(checkin.clientEventId);
+
+      const deletedOutboxRow = await driver.getFirst(
+        'SELECT local_seq FROM sync_outbox WHERE client_event_id = ?',
+        [privateHighlight.clientEventId],
+      );
+      expect(deletedOutboxRow).toBeNull();
+      const checkinOutboxRow = await driver.getFirst<{ delivery_state: string }>(
+        'SELECT delivery_state FROM sync_outbox WHERE client_event_id = ?',
+        [checkin.clientEventId],
+      );
+      expect(checkinOutboxRow?.delivery_state).toBe('acked');
     } finally {
       await driver.close();
     }

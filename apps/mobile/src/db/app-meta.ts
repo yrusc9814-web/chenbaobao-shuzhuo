@@ -33,6 +33,7 @@ export const APP_META_KEYS = {
   demoBooksSeedVersion: 'demo_books_seed_version',
   dismissedDemoPackIds: 'dismissed_demo_pack_ids',
   readerPaperTheme: 'reader_paper_theme',
+  readerPaperThemeMode: 'reader_paper_theme_mode',
   readerFontSize: 'reader_font_size',
   readerFontFamily: 'reader_font_family',
   readerCustomFonts: 'reader_custom_fonts',
@@ -106,6 +107,38 @@ export async function setAppThemeMode(
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */
 export type ReaderPaperTheme = 'white' | 'warm' | 'night';
+
+/** 阅读器纸色模式：跟随全局外观或手动锁定（区分历史误写与显式手选）。 */
+export type ReaderPaperThemeMode = 'follow_app' | 'manual';
+
+/** 阅读器纸色模式合法性校验：只认 `'follow_app' | 'manual'`。 */
+export function isReaderPaperThemeMode(value: unknown): value is ReaderPaperThemeMode {
+  return value === 'follow_app' || value === 'manual';
+}
+
+/** 读取阅读器纸色模式；不存在或非法值返回 null（供老版本数据兼容判定）。 */
+export async function getReaderPaperThemeMode(
+  driver: SqliteDriver,
+): Promise<ReaderPaperThemeMode | null> {
+  const raw = await readAppMeta(driver, APP_META_KEYS.readerPaperThemeMode);
+  return isReaderPaperThemeMode(raw) ? raw : null;
+}
+
+/** 写入阅读器纸色模式；运行时非法值安全回落 `follow_app` 后落库并返回最终值。切回 `follow_app` 时同步清除旧的手动纸色键值，使浅色下自然回落 `'white'`。 */
+export async function setReaderPaperThemeMode(
+  driver: SqliteDriver,
+  mode: ReaderPaperThemeMode,
+  nowMs: number = Date.now(),
+): Promise<ReaderPaperThemeMode> {
+  const nextMode: ReaderPaperThemeMode = isReaderPaperThemeMode(mode) ? mode : 'follow_app';
+  await driver.withTransaction(async (tx) => {
+    await writeAppMeta(tx, APP_META_KEYS.readerPaperThemeMode, nextMode, nowMs);
+    if (nextMode === 'follow_app') {
+      await tx.run('DELETE FROM app_meta WHERE key = ?', [APP_META_KEYS.readerPaperTheme]);
+    }
+  });
+  return nextMode;
+}
 
 /** 阅读器翻页模式（VAN-320 阶段 3B：上下滚动 / 左右滑页 / 仿真翻页三档）。 */
 export type ReaderTurnMode = 'scroll' | 'slide' | 'curl';
@@ -382,6 +415,7 @@ export async function setReaderPreferences(
     const next: ReaderPreferences = { paperTheme, fontSize, fontFamily, turnMode };
     if (patch.paperTheme !== undefined) {
       await writeAppMeta(tx, APP_META_KEYS.readerPaperTheme, next.paperTheme, nowMs);
+      await writeAppMeta(tx, APP_META_KEYS.readerPaperThemeMode, 'manual', nowMs);
     }
     if (patch.fontSize !== undefined) {
       await writeAppMeta(tx, APP_META_KEYS.readerFontSize, String(next.fontSize), nowMs);

@@ -10,7 +10,10 @@ import { describe, expect, it } from 'vitest';
 
 import { runLocalMigrations } from '../migrations';
 import { executeAtomicSyncWrite, generateUuidV4 } from '../outbox';
-import { normalizePendingOutboxEventsForBook } from '../pending-book-events';
+import {
+  normalizePendingOutboxEventsForBook,
+  purgePendingPrivateOutboxEventsForBook,
+} from '../pending-book-events';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
 const NOW = 1_700_000_000_000;
@@ -196,6 +199,112 @@ describe('normalizePendingOutboxEventsForBook（AC3 / D03）', () => {
         normalizePendingOutboxEventsForBook(context.tx, { bookId: 'local-book', packId: 'pack-a' }),
       );
       expect(result.normalized).toBe(1);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('purgePendingPrivateOutboxEventsForBook（P1-01）', () => {
+  it('仅删除该书待推私密划线/进度事件，保留账本事件、acked 行与坏 JSON', async () => {
+    const driver = await openFixture();
+    try {
+      await driver.run(
+        `INSERT INTO books (id, source_type, kind, title, author, archived, imported_at_ms, updated_at_ms)
+         VALUES ('b-local', 'pasted_article', 'literary', '本地书', '作者', 0, ?, ?)`,
+        [NOW, NOW],
+      );
+      await driver.run(
+        `INSERT INTO highlights (
+           id, book_id, chapter_index, paragraph_index, quote, chapter_content_hash,
+           detached_to_chapter_summary, is_favorite, shared_to_club, client_event_id,
+           created_at_ms, updated_at_ms
+         ) VALUES
+           ('hl-offline', 'b-local', 0, 0, '引文1', 'hash', 0, 0, 0, 'evt-1', ?, ?),
+           ('hl-synced', 'b-local', 0, 1, '引文2', 'hash', 0, 0, 0, 'evt-2', ?, ?)`,
+        [NOW, NOW, NOW, NOW],
+      );
+
+      // 待推：目标书私密事件（应删除）。
+      await insertOutbox(driver, {
+        eventType: 'highlight_upsert',
+        payload: { highlightId: 'hl-offline', bookId: 'b-local', quote: '私密' },
+      });
+      await insertOutbox(driver, {
+        eventType: 'highlight_delete',
+        payload: { highlightId: 'hl-offline' },
+      });
+      await insertOutbox(driver, {
+        eventType: 'reading_progress_resume',
+        payload: { bookId: 'b-local', chapterIndex: 0, paragraphIndex: 1, resetEpoch: 0 },
+      });
+      await insertOutbox(driver, {
+        eventType: 'reading_progress_furthest',
+        payload: { bookId: 'b-local', chapterIndex: 0, paragraphIndex: 1, resetEpoch: 0 },
+      });
+      await insertOutbox(driver, {
+        eventType: 'reading_progress_reset',
+        payload: { bookId: 'b-local', resetEpoch: 1 },
+      });
+
+      // 已 acked 的划线 + 对应的待推 highlight_delete（应保留删除指令以同步云端）。
+      const ackedUpsertId = await insertOutbox(driver, {
+        eventType: 'highlight_upsert',
+        deliveryState: 'acked',
+        payload: { highlightId: 'hl-synced', bookId: 'b-local', quote: '已同步' },
+      });
+      const syncedDeleteId = await insertOutbox(driver, {
+        eventType: 'highlight_delete',
+        payload: { highlightId: 'hl-synced' },
+      });
+
+      // 坏 JSON 私密事件（应跳过不崩事务）。
+      await driver.run(
+        `INSERT INTO sync_outbox
+           (client_event_id, event_type, schema_version, local_date, historical,
+            payload_json, created_at_ms, origin, delivery_state)
+         VALUES ('evt-corrupt', 'highlight_upsert', 1, ?, 0, '{bad json', ?, 'local', 'pending')`,
+        [LOCAL_DATE, NOW],
+      );
+
+      // 积分 / 学习账本事件（全部保留）。
+      const ledgerIds = await Promise.all([
+        insertOutbox(driver, { eventType: 'quiz_attempt', payload: { bookId: 'b-local', questionId: 'q1' } }),
+        insertOutbox(driver, { eventType: 'review_control', payload: { bookId: 'b-local', questionId: 'q1', action: 'pause' } }),
+        insertOutbox(driver, { eventType: 'card_progress', payload: { bookId: 'b-local', cardId: 'c1', status: 'understood' } }),
+        insertOutbox(driver, { eventType: 'action_checkin', payload: { bookId: 'b-local', actionId: 'a1' } }),
+        insertOutbox(driver, { eventType: 'roleplay_completed', payload: { bookId: 'b-local', scenarioId: 's1', turns: 3 } }),
+        insertOutbox(driver, { eventType: 'daily_reading', payload: { bookId: 'b-local', activeSeconds: 180 } }),
+      ]);
+
+      // 其他书的待推私密事件（应保留）。
+      const otherBookEvtId = await insertOutbox(driver, {
+        eventType: 'highlight_upsert',
+        payload: { highlightId: 'hl-other', bookId: 'b-other', quote: '其他' },
+      });
+
+      const emptyResult = await driver.withTransaction((tx) =>
+        purgePendingPrivateOutboxEventsForBook(tx, '   '),
+      );
+      expect(emptyResult).toEqual({ deleted: 0, skipped: 0 });
+
+      const result = await driver.withTransaction((tx) =>
+        purgePendingPrivateOutboxEventsForBook(tx, 'b-local'),
+      );
+      expect(result).toEqual({ deleted: 5, skipped: 1 });
+
+      const remainingIds = (
+        await driver.getAll<{ client_event_id: string }>('SELECT client_event_id FROM sync_outbox')
+      ).map((row) => row.client_event_id);
+
+      expect(remainingIds).toContain(ackedUpsertId);
+      expect(remainingIds).toContain(syncedDeleteId);
+      expect(remainingIds).toContain('evt-corrupt');
+      expect(remainingIds).toContain(otherBookEvtId);
+      for (const id of ledgerIds) {
+        expect(remainingIds).toContain(id);
+      }
+      expect(remainingIds).toHaveLength(1 + 1 + 1 + ledgerIds.length + 1);
     } finally {
       await driver.close();
     }

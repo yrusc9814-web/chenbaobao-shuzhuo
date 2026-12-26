@@ -772,4 +772,105 @@ describe('shared highlights', () => {
     const anonymous = await app.request('/api/v1/club/books/pack-1/highlights', undefined, envState.env);
     expect(anonymous.status).toBe(401);
   });
+
+  it('guards club_highlights projection with monotonic server_seq against out-of-order events', async () => {
+    const envState = makeEnv();
+    const admin = await bootstrapAdmin(envState);
+    const memberA = await createMember(envState, admin.token, '甲', 120);
+    const app = await envState.app();
+
+    const list = async (packId = 'pack-1') => {
+      const res = await getJson(
+        app,
+        `/api/v1/club/books/${encodeURIComponent(packId)}/highlights`,
+        envState.env,
+        bearer(memberA.token),
+      );
+      expect(res.status).toBe(200);
+      return res.json.highlights;
+    };
+
+    // 1. 较新的取消共享状态（模拟更高 server_seq = 100）：延迟到达的旧共享 upsert 不能覆盖它。
+    expect(
+      (await push(envState, memberA.token, [
+        highlightEvent('h-seq-unshare', { sharedToClub: false, quote: '新取消', clientEventId: 'seq-unshare-new' }),
+      ])).status,
+    ).toBe(200);
+    envState.db
+      .prepare('UPDATE club_highlights SET server_seq = 100, updated_at_ms = ? WHERE member_id = ? AND highlight_id = ?')
+      .bind(NOON + 5 * MINUTE, memberA.member.id, 'h-seq-unshare')
+      .run();
+
+    const staleUpsertUnshare = await push(envState, memberA.token, [
+      highlightEvent('h-seq-unshare', { sharedToClub: true, quote: '旧共享', clientEventId: 'seq-upsert-old-1' }),
+    ]);
+    expect(staleUpsertUnshare.status).toBe(200);
+    expect(staleUpsertUnshare.json.acks[0].serverSeq).toBeLessThan(100);
+    expect(await list()).toEqual([]);
+    const unshareRow = envState.db
+      .prepare('SELECT shared_to_club, quote, server_seq FROM club_highlights WHERE member_id = ? AND highlight_id = ?')
+      .bind(memberA.member.id, 'h-seq-unshare')
+      .first();
+    expect(unshareRow).toEqual({ shared_to_club: 0, quote: '新取消', server_seq: 100 });
+
+    // 2. 较新的 highlight_delete 状态（server_seq = 200）：延迟到达的旧共享 upsert 不能复活它。
+    expect(
+      (await push(envState, memberA.token, [
+        highlightEvent('h-seq-del', { sharedToClub: true, quote: '待删划线', clientEventId: 'seq-del-seed' }),
+      ])).status,
+    ).toBe(200);
+    expect(
+      (await push(envState, memberA.token, [{
+        clientEventId: 'seq-del-new',
+        schemaVersion: 1,
+        localDate: '2026-01-15',
+        historical: false,
+        type: 'highlight_delete',
+        payload: { highlightId: 'h-seq-del' },
+      }])).status,
+    ).toBe(200);
+    envState.db
+      .prepare('UPDATE club_highlights SET server_seq = 200 WHERE member_id = ? AND highlight_id = ?')
+      .bind(memberA.member.id, 'h-seq-del')
+      .run();
+
+    const staleUpsertAfterDel = await push(envState, memberA.token, [
+      highlightEvent('h-seq-del', { sharedToClub: true, quote: '旧共享试图复活', clientEventId: 'seq-upsert-old-2' }),
+    ]);
+    expect(staleUpsertAfterDel.status).toBe(200);
+    expect(staleUpsertAfterDel.json.acks[0].serverSeq).toBeLessThan(200);
+    expect(await list()).toEqual([]);
+    const delRow = envState.db
+      .prepare('SELECT shared_to_club, deleted_at_ms, server_seq FROM club_highlights WHERE member_id = ? AND highlight_id = ?')
+      .bind(memberA.member.id, 'h-seq-del')
+      .first();
+    expect(delRow.shared_to_club).toBe(0);
+    expect(delRow.deleted_at_ms).not.toBeNull();
+    expect(delRow.server_seq).toBe(200);
+
+    // 3. 较新的共享 upsert（server_seq = 300）：延迟到达的旧 highlight_delete 不能删除它。
+    expect(
+      (await push(envState, memberA.token, [
+        highlightEvent('h-seq-live', { sharedToClub: true, quote: '最新共享', clientEventId: 'seq-live-new' }),
+      ])).status,
+    ).toBe(200);
+    envState.db
+      .prepare('UPDATE club_highlights SET server_seq = 300 WHERE member_id = ? AND highlight_id = ?')
+      .bind(memberA.member.id, 'h-seq-live')
+      .run();
+
+    const staleDelete = await push(envState, memberA.token, [{
+      clientEventId: 'seq-del-old',
+      schemaVersion: 1,
+      localDate: '2026-01-15',
+      historical: false,
+      type: 'highlight_delete',
+      payload: { highlightId: 'h-seq-live' },
+    }]);
+    expect(staleDelete.status).toBe(200);
+    expect(staleDelete.json.acks[0].serverSeq).toBeLessThan(300);
+    const liveHighlights = await list();
+    expect(liveHighlights.map((row) => row.highlightId)).toEqual(['h-seq-live']);
+    expect(liveHighlights[0].quote).toBe('最新共享');
+  });
 });
