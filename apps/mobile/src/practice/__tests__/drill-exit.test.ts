@@ -12,7 +12,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 
-import { DEMO_BOOK_PACKS } from '../../db/demo-packs';
+import { buildMultiBookTestPacks, TEST_MULTI_BOOK_IDS } from '../../db/__tests__/fixtures';
 import { runLocalMigrations } from '../../db/migrations';
 import { upsertBookPack } from '../../db/book-pack-store';
 import { APP_META_KEYS, readAppMeta } from '../../db/app-meta';
@@ -31,10 +31,10 @@ import {
   resolveDrillExitNextStep,
 } from '../view-model';
 
-const BOOK_ID = 'demo-active-reading';
-const SINGLE_Q = 'q-active-01';
-const TRUE_FALSE_Q = 'q-active-05';
-const SUBJECTIVE_Q = 'q-active-08';
+const BOOK_ID = TEST_MULTI_BOOK_IDS.gamma;
+const SINGLE_Q = 'q-gamma-01';
+const TRUE_FALSE_Q = 'q-gamma-03';
+const SUBJECTIVE_Q = 'q-gamma-05';
 const LOCAL_DATE = '2026-12-13';
 
 function readSource(relativePath: string): string {
@@ -152,7 +152,7 @@ describe('UX-02 真 SQLite：注入读库失败不覆盖磁盘普通快照与 cu
     const driver = await openNodeSqliteTestDriver();
     try {
       await runLocalMigrations(driver);
-      for (const pack of DEMO_BOOK_PACKS) {
+      for (const pack of buildMultiBookTestPacks()) {
         await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
       }
       const normal = await loadOrStartPracticeSession(driver, {

@@ -27,6 +27,7 @@ import { listBookFavoriteHighlights, listChapterHighlights, upsertParagraphHighl
 import { ackSyncOutboxEvents, countPendingSyncOutbox, recordPulledSyncEvents } from '../outbox';
 import { recordActiveReadingTime } from '../reader-store';
 import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { buildPackFixture } from './fixtures';
 import {
   bumpTodayRotationIndex,
   countStreakDays,
@@ -1061,6 +1062,10 @@ describe('VAN-247 / 主线推荐与本机同步状态', () => {
   it('M-19：多本在读书按 reading_progress.updated_at_ms DESC 优先推荐最近读的一本', async () => {
     const driver = await openDemoDriver();
     try {
+      await upsertBookPack(driver, buildPackFixture('second-today-book'), {
+        sourceType: 'book_pack',
+        nowMs: 1_500,
+      });
       const books = await driver.getAll<{ readonly id: string; readonly title: string }>(
         'SELECT id, title FROM books WHERE archived = 0 ORDER BY updated_at_ms DESC, imported_at_ms DESC',
       );

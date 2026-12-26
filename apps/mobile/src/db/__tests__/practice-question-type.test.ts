@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { buildMultiBookTestPacks, TEST_MULTI_BOOK_IDS } from './fixtures';
 import { upsertBookPack } from '../book-pack-store';
 import { runLocalMigrations } from '../migrations';
 import { APP_META_KEYS, readAppMeta, writeAppMeta } from '../app-meta';
@@ -20,13 +20,13 @@ import type { SqliteDriver } from '../driver';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
 const LOCAL_DATE = '2026-12-13';
-const BOOK = 'demo-bei-ying';
-const OTHER_BOOK = 'demo-shan-yue-ji';
+const BOOK = TEST_MULTI_BOOK_IDS.beta;
+const OTHER_BOOK = TEST_MULTI_BOOK_IDS.alpha;
 
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
-  for (const pack of DEMO_BOOK_PACKS) {
+  for (const pack of buildMultiBookTestPacks()) {
     await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
   }
   return driver;
@@ -366,7 +366,7 @@ describe('VAN-323 0 题返回 null 与练习模式点名', () => {
     const driver = await openDemoDriver();
     try {
       const seedSession = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-active-reading',
+        scopeBookId: TEST_MULTI_BOOK_IDS.gamma,
         scopeQuestionType: 'single_choice',
         localDate: LOCAL_DATE,
         forceNew: true,

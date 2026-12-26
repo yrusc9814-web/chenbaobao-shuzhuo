@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { buildMultiBookTestPacks, TEST_MULTI_BOOK_IDS } from './fixtures';
 import { upsertBookPack } from '../book-pack-store';
 import type { SqliteDriver } from '../driver';
 
@@ -31,11 +31,11 @@ import {
 } from '../../practice/view-model';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
-/** 打开迁移完毕的内存库并导入 3 本示范书。 */
+/** 打开迁移完毕的内存库并导入多书合成夹具。 */
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
-  for (const pack of DEMO_BOOK_PACKS) {
+  for (const pack of buildMultiBookTestPacks()) {
     await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
   }
   return driver;
@@ -94,13 +94,13 @@ describe('K. M-08 被动恢复：restorePracticeSession 绝不新建或覆盖快
     try {
       // 单书详情页「直接刷题」：组一轮限定单书的会话。
       const scoped = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-shan-yue-ji',
+        scopeBookId: TEST_MULTI_BOOK_IDS.alpha,
         localDate: '2026-12-13',
         nowMs: 2000,
       });
       expect(scoped).not.toBeNull();
       const scopedSession = scoped as PracticeSession;
-      expect(scopedSession.snapshot.scopeBookId).toBe('demo-shan-yue-ji');
+      expect(scopedSession.snapshot.scopeBookId).toBe(TEST_MULTI_BOOK_IDS.alpha);
       const rawBefore = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
 
       const restored = await restorePracticeSession(driver);
@@ -109,7 +109,7 @@ describe('K. M-08 被动恢复：restorePracticeSession 绝不新建或覆盖快
       expect(restoredSession.resumed).toBe(true);
       expect(restoredSession.snapshot.sessionId).toBe(scopedSession.snapshot.sessionId);
       // 关键：被动恢复不看调用方默认作用域，快照自己的 scopeBookId 必须原样保住。
-      expect(restoredSession.snapshot.scopeBookId).toBe('demo-shan-yue-ji');
+      expect(restoredSession.snapshot.scopeBookId).toBe(TEST_MULTI_BOOK_IDS.alpha);
       expect(restoredSession.questions.map((item) => item.questionId)).toEqual(
         scopedSession.questions.map((item) => item.questionId),
       );
@@ -548,7 +548,7 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
       gen += 1; // 切到 A
       const aGen = gen;
       const pendingA = loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-shan-yue-ji',
+        scopeBookId: TEST_MULTI_BOOK_IDS.alpha,
         localDate: '2026-12-13',
         forceNew: true,
         nowMs: 3000,
@@ -580,7 +580,7 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
       // 4) 对照：代数未变时同样的组卷会正常落盘（闸门本身不误伤正常路径）。
       const committedGen = gen;
       const committed = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-shan-yue-ji',
+        scopeBookId: TEST_MULTI_BOOK_IDS.alpha,
         localDate: '2026-12-13',
         forceNew: true,
         nowMs: 4000,
@@ -589,7 +589,7 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
       expect(committed).not.toBeNull();
       const persisted = (await restorePracticeSession(driver)) as PracticeSession;
       expect(persisted.snapshot.sessionId).toBe(committed?.snapshot.sessionId);
-      expect(persisted.snapshot.scopeBookId).toBe('demo-shan-yue-ji');
+      expect(persisted.snapshot.scopeBookId).toBe(TEST_MULTI_BOOK_IDS.alpha);
     } finally {
       await driver.close();
     }
@@ -600,7 +600,7 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
     const driver = await openDemoDriver();
     try {
       const session = (await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: TEST_MULTI_BOOK_IDS.beta,
         localDate: '2026-12-13',
         forceNew: true,
         nowMs: 2000,
@@ -643,7 +643,7 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
     const driver = await openDemoDriver();
     try {
       const started = (await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: TEST_MULTI_BOOK_IDS.beta,
         localDate: '2026-12-13',
         forceNew: true,
         nowMs: 2000,
@@ -717,7 +717,7 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
     const driver = await openDemoDriver();
     try {
       const session = (await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: TEST_MULTI_BOOK_IDS.beta,
         localDate: '2026-12-13',
         forceNew: true,
         nowMs: 2000,

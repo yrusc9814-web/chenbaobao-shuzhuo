@@ -30,7 +30,7 @@ import {
   type BookPack,
 } from '@glint/core';
 
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { buildMultiBookTestPacks, TEST_MULTI_BOOK_IDS } from './fixtures';
 import { getBookDetail } from '../library-store';
 import { runLocalMigrations } from '../migrations';
 import {
@@ -67,11 +67,11 @@ import {
 /* 通用 helper                                                          */
 /* ------------------------------------------------------------------ */
 
-/** 打开迁移完毕的内存库并导入 4 本示范书（固定时钟 1000ms）。 */
+/** 打开迁移完毕的内存库并导入多书合成夹具（固定时钟 1000ms）。 */
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
-  for (const pack of DEMO_BOOK_PACKS) {
+  for (const pack of buildMultiBookTestPacks()) {
     await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
   }
   return driver;
@@ -84,9 +84,9 @@ async function openEmptyDriver(): Promise<SqliteDriver> {
   return driver;
 }
 
-/** 解析后的示范书（按 packId 索引）。 */
+/** 解析后的多书合成夹具（按 packId 索引）。 */
 const DEMO_PACKS_BY_ID = new Map<string, BookPack>(
-  DEMO_BOOK_PACKS.map((raw) => {
+  buildMultiBookTestPacks().map((raw) => {
     const { pack } = parseAndNormalizeBookPack(raw);
     return [pack.packId, pack];
   }),
@@ -254,26 +254,25 @@ async function insertCustomBook(
 /* ------------------------------------------------------------------ */
 
 describe('A. 知识卡单调状态机与幂等防重', () => {
-  it('A1 初始 21 张卡全部 unseen，覆盖 4 本书，card-active-layer 关联两道可练题', async () => {
+  it('A1 初始 6 张卡全部 unseen，覆盖 3 本合成书，card-gamma-layer 关联两道可练题', async () => {
     const driver = await openDemoDriver();
     try {
       const cards = await listPracticeCards(driver);
-      expect(cards).toHaveLength(21);
+      expect(cards).toHaveLength(6);
       const nonUnseen = cards.filter((card) => card.status !== 'unseen');
       expect(nonUnseen).toHaveLength(0);
 
       const bookIds = new Set(cards.map((card) => card.bookId));
       expect([...bookIds].sort()).toEqual([
-        'book-10-guan-jian-dui-hua',
-        'demo-active-reading',
-        'demo-bei-ying',
-        'demo-shan-yue-ji',
+        TEST_MULTI_BOOK_IDS.alpha,
+        TEST_MULTI_BOOK_IDS.beta,
+        TEST_MULTI_BOOK_IDS.gamma,
       ]);
 
-      const layerCard = cards.find((card) => card.cardId === 'card-active-layer');
+      const layerCard = cards.find((card) => card.cardId === 'card-gamma-layer');
       expect(layerCard).toBeDefined();
       expect((layerCard as { readonly relatedObjectiveQuestionIds: readonly string[] })
-        .relatedObjectiveQuestionIds).toEqual(['q-active-04', 'q-active-06']);
+        .relatedObjectiveQuestionIds).toEqual(['q-gamma-04', 'q-gamma-06']);
     } finally {
       await driver.close();
     }
@@ -283,8 +282,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
     const driver = await openDemoDriver();
     try {
       const result = await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
         localDate: '2026-12-13',
         nowMs: 1000,
@@ -301,8 +300,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
       expect(Object.keys(payload).sort()).toEqual(['bookId', 'cardId', 'status']);
       const parsed = cardProgressPayloadSchema.parse(payload);
       expect(parsed).toEqual({
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
       });
     } finally {
@@ -314,8 +313,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
     const driver = await openDemoDriver();
     try {
       const first = await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
         localDate: '2026-12-13',
         nowMs: 1000,
@@ -323,8 +322,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
       expect(first.updated).toBe(true);
 
       const repeat = await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
         localDate: '2026-12-13',
         nowMs: 2000,
@@ -344,15 +343,15 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
     const driver = await openDemoDriver();
     try {
       await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
         localDate: '2026-12-13',
         nowMs: 1000,
       });
       const second = await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'understood',
         localDate: '2026-12-13',
         nowMs: 2000,
@@ -364,7 +363,7 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
       expect(rows).toHaveLength(2);
       const secondPayload = JSON.parse(rows[1]?.payload_json ?? '{}') as Record<string, unknown>;
       expect(secondPayload.status).toBe('understood');
-      expect(secondPayload.cardId).toBe('card-active-layer');
+      expect(secondPayload.cardId).toBe('card-gamma-layer');
     } finally {
       await driver.close();
     }
@@ -374,29 +373,29 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
     const driver = await openDemoDriver();
     try {
       await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
         localDate: '2026-12-13',
         nowMs: 1000,
       });
       await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'understood',
         localDate: '2026-12-13',
         nowMs: 2000,
       });
       const backToViewed = await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'viewed',
         localDate: '2026-12-13',
         nowMs: 3000,
       });
       const backToUnderstood = await advanceCardProgress(driver, {
-        bookId: 'demo-active-reading',
-        cardId: 'card-active-layer',
+        bookId: TEST_MULTI_BOOK_IDS.gamma,
+        cardId: 'card-gamma-layer',
         status: 'understood',
         localDate: '2026-12-13',
         nowMs: 4000,
@@ -406,8 +405,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
       expect(backToUnderstood.updated).toBe(false);
       expect(backToUnderstood.clientEventId).toBeNull();
 
-      const cards = await listPracticeCards(driver, { bookId: 'demo-active-reading' });
-      const layer = cards.find((card) => card.cardId === 'card-active-layer');
+      const cards = await listPracticeCards(driver, { bookId: TEST_MULTI_BOOK_IDS.gamma });
+      const layer = cards.find((card) => card.cardId === 'card-gamma-layer');
       expect(layer?.status).toBe('understood');
       expect(await outboxRows(driver)).toHaveLength(2);
     } finally {
@@ -422,8 +421,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
       try {
         await expect(
           advanceCardProgress(driver, {
-            bookId: 'demo-active-reading',
-            cardId: 'card-active-layer',
+            bookId: TEST_MULTI_BOOK_IDS.gamma,
+            cardId: 'card-gamma-layer',
             status: 'viewed',
             localDate: badDate,
             nowMs: 1000,
@@ -445,8 +444,8 @@ describe('A. 知识卡单调状态机与幂等防重', () => {
 describe('B. 客观题 + 判断题原子判分', () => {
   /**
    * 开一轮并保证同时含单选与判断题：
-   * demo-bei-ying 题池前 5 道（q-beiying-01..05）恰好含
-   * 单选 q-beiying-01（correct=1）与判断 q-beiying-04（correctAnswer=true）。
+   * 示例书乙题池前 5 道（q-beta-01..05）恰好含
+   * 单选 q-beta-01（correct=1）、判断 q-beta-03（false）与判断 q-beta-04（true）。
    */
   async function startMixedSession(): Promise<{
     readonly driver: SqliteDriver;
@@ -454,7 +453,7 @@ describe('B. 客观题 + 判断题原子判分', () => {
   }> {
     const driver = await openDemoDriver();
     const session = await loadOrStartPracticeSession(driver, {
-      scopeBookId: 'demo-bei-ying',
+      scopeBookId: TEST_MULTI_BOOK_IDS.beta,
       localDate: '2026-12-13',
       nowMs: 1000,
     });
@@ -639,7 +638,7 @@ describe('B. 客观题 + 判断题原子判分', () => {
       });
       expect(singleResult.alreadyAnswered).toBe(false);
 
-      // 第一道判断题（q-beiying-03，correctAnswer=false）：答 false 即答对
+      // 第一道判断题（q-beta-03，correctAnswer=false）：答 false 即答对
       // → selected_boolean=0、is_correct=1。
       const tf = session.questions.find((item) => item.type === 'true_false') as
         | PracticeQuestionItem
@@ -659,7 +658,7 @@ describe('B. 客观题 + 判断题原子判分', () => {
       expect(tfResult.answer.selectedBoolean).toBe(false);
       expect(tfResult.answer.selectedOptionIndex).toBeNull();
 
-      // 第二道判断题（q-beiying-04，correctAnswer=true）：答 true 即答对
+      // 第二道判断题（q-beta-04，correctAnswer=true）：答 true 即答对
       // → selected_boolean=1、is_correct=1。
       const firstTfIndex = session.questions.findIndex(
         (item) => item.type === 'true_false',
@@ -704,11 +703,11 @@ describe('B. 客观题 + 判断题原子判分', () => {
   it('B6 答对一题后 getBookDetail 的 masteredQuestionCount 从 0 变 1', async () => {
     const driver = await openDemoDriver();
     try {
-      const before = await getBookDetail(driver, 'demo-bei-ying');
+      const before = await getBookDetail(driver, TEST_MULTI_BOOK_IDS.beta);
       expect(before?.masteredQuestionCount).toBe(0);
 
       const session = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: TEST_MULTI_BOOK_IDS.beta,
         localDate: '2026-12-13',
         nowMs: 1000,
       });
@@ -727,7 +726,7 @@ describe('B. 客观题 + 判断题原子判分', () => {
       });
       expect(result.answer.isCorrect).toBe(true);
 
-      const after = await getBookDetail(driver, 'demo-bei-ying');
+      const after = await getBookDetail(driver, TEST_MULTI_BOOK_IDS.beta);
       expect(after?.masteredQuestionCount).toBe(1);
     } finally {
       await driver.close();
@@ -738,7 +737,7 @@ describe('B. 客观题 + 判断题原子判分', () => {
     const driver = await openDemoDriver();
     try {
       const session = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: TEST_MULTI_BOOK_IDS.beta,
         localDate: '2026-12-13',
         nowMs: 1000,
       });
@@ -748,20 +747,20 @@ describe('B. 客观题 + 判断题原子判分', () => {
       await expect(
         submitObjectiveAttempt(driver, {
           sessionId: 'no-such-session',
-          bookId: 'demo-bei-ying',
-          questionId: 'q-beiying-01',
+          bookId: TEST_MULTI_BOOK_IDS.beta,
+          questionId: 'q-beta-01',
           selectedOptionIndex: 0,
           localDate: '2026-12-13',
           nowMs: 2000,
         }),
       ).rejects.toThrow();
 
-      // scope 是 demo-bei-ying，另一本书的题必然不在本轮 items 里。
+      // scope 是示例书乙，另一本书的题必然不在本轮 items 里。
       await expect(
         submitObjectiveAttempt(driver, {
           sessionId: active.snapshot.sessionId,
-          bookId: 'demo-shan-yue-ji',
-          questionId: 'q-shanyue-01',
+          bookId: TEST_MULTI_BOOK_IDS.alpha,
+          questionId: 'q-alpha-01',
           selectedOptionIndex: 1,
           localDate: '2026-12-13',
           nowMs: 2000,
@@ -1143,7 +1142,7 @@ describe('E. 刷到第 3 题强杀重启无缝续练（核心 AC）', () => {
       // 第 1 段：开库 → 迁移 → 导入示范书 → 开 5 题轮 → 作答 2 题 → 停在第 3 题。
       killedDriver = await openNodeSqliteTestDriver(path);
       await runLocalMigrations(killedDriver);
-      for (const pack of DEMO_BOOK_PACKS) {
+      for (const pack of buildMultiBookTestPacks()) {
         await upsertBookPack(killedDriver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
       }
       const started = await loadOrStartPracticeSession(killedDriver, {
@@ -1271,15 +1270,15 @@ describe('F. 知识卡关联题直达 + 原书依据落点', () => {
   it('F1 seedQuestions 直达：items[0..1] 与 relatedQuestions 完全一致且 source=seed', async () => {
     const driver = await openDemoDriver();
     try {
-      const cards = await listPracticeCards(driver, { bookId: 'demo-active-reading' });
-      const layer = cards.find((card) => card.cardId === 'card-active-layer');
+      const cards = await listPracticeCards(driver, { bookId: TEST_MULTI_BOOK_IDS.gamma });
+      const layer = cards.find((card) => card.cardId === 'card-gamma-layer');
       expect(layer).toBeDefined();
       const related = (layer as { readonly relatedQuestions: readonly { readonly bookId: string; readonly questionId: string }[] })
         .relatedQuestions;
-      expect(related.map((key) => key.questionId)).toEqual(['q-active-04', 'q-active-06']);
+      expect(related.map((key) => key.questionId)).toEqual(['q-gamma-04', 'q-gamma-06']);
 
       const session = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-active-reading',
+        scopeBookId: TEST_MULTI_BOOK_IDS.gamma,
         localDate: '2026-12-13',
         seedQuestions: related,
         nowMs: 1000,
@@ -1302,7 +1301,11 @@ describe('F. 知识卡关联题直达 + 原书依据落点', () => {
   it('F2 每张卡的 evidence 与 pack 的 evidenceLocator + evidenceQuote 逐字段一致', async () => {
     const driver = await openDemoDriver();
     try {
-      for (const bookId of ['demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading']) {
+      for (const bookId of [
+        TEST_MULTI_BOOK_IDS.alpha,
+        TEST_MULTI_BOOK_IDS.beta,
+        TEST_MULTI_BOOK_IDS.gamma,
+      ]) {
         const pack = DEMO_PACKS_BY_ID.get(bookId);
         expect(pack).toBeDefined();
         const cards = await listPracticeCards(driver, { bookId });
@@ -1374,22 +1377,22 @@ describe('F. 知识卡关联题直达 + 原书依据落点', () => {
     const driver = await openDemoDriver();
     try {
       const before = await listPracticeCards(driver);
-      expect(before).toHaveLength(21);
+      expect(before).toHaveLength(6);
 
       await driver.run(
-        "UPDATE knowledge_cards SET archived = 1 WHERE book_id = 'demo-active-reading' AND id = 'card-active-layer'",
+        `UPDATE knowledge_cards SET archived = 1 WHERE book_id = '${TEST_MULTI_BOOK_IDS.gamma}' AND id = 'card-gamma-layer'`,
       );
       const afterCardArchive = await listPracticeCards(driver);
-      expect(afterCardArchive).toHaveLength(20);
+      expect(afterCardArchive).toHaveLength(5);
       expect(
-        afterCardArchive.find((card) => card.cardId === 'card-active-layer'),
+        afterCardArchive.find((card) => card.cardId === 'card-gamma-layer'),
       ).toBeUndefined();
 
-      await driver.run("UPDATE books SET archived = 1 WHERE id = 'demo-bei-ying'");
+      await driver.run(`UPDATE books SET archived = 1 WHERE id = '${TEST_MULTI_BOOK_IDS.beta}'`);
       const afterBookArchive = await listPracticeCards(driver);
       const remainingBooks = new Set(afterBookArchive.map((card) => card.bookId));
-      expect(remainingBooks.has('demo-bei-ying')).toBe(false);
-      expect(afterBookArchive).toHaveLength(15);
+      expect(remainingBooks.has(TEST_MULTI_BOOK_IDS.beta)).toBe(false);
+      expect(afterBookArchive).toHaveLength(3);
     } finally {
       await driver.close();
     }
@@ -1639,7 +1642,7 @@ describe('支撑断言：会话快照与 app_meta', () => {
     const driver = await openDemoDriver();
     try {
       const session = await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: TEST_MULTI_BOOK_IDS.beta,
         localDate: '2026-12-13',
         nowMs: 1000,
       });
@@ -1654,7 +1657,7 @@ describe('支撑断言：会话快照与 app_meta', () => {
         completed: boolean;
       };
       expect(parsed.sessionId).toBe((session as PracticeSession).snapshot.sessionId);
-      expect(parsed.scopeBookId).toBe('demo-bei-ying');
+      expect(parsed.scopeBookId).toBe(TEST_MULTI_BOOK_IDS.beta);
       expect(parsed.completed).toBe(false);
       expect(parsed.items.length).toBeGreaterThan(0);
 
@@ -1663,7 +1666,11 @@ describe('支撑断言：会话快照与 app_meta', () => {
       const books = await listPracticeScopeBooks(driver);
       expect(books.length).toBeGreaterThanOrEqual(3);
       const byId = new Map(books.map((book) => [book.bookId, book]));
-      for (const bookId of ['demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading']) {
+      for (const bookId of [
+        TEST_MULTI_BOOK_IDS.alpha,
+        TEST_MULTI_BOOK_IDS.beta,
+        TEST_MULTI_BOOK_IDS.gamma,
+      ]) {
         const entry = byId.get(bookId);
         expect(entry, `作用域书目缺少 ${bookId}`).toBeDefined();
         const cardRow = await driver.getFirst<{ n: number }>(
@@ -1699,15 +1706,15 @@ describe('支撑断言：会话快照与 app_meta', () => {
       const before = await listPracticeScopeBooks(driver);
       expect(before.some((book) => book.bookId === 'empty-book')).toBe(false);
 
-      // 归档示范书的一张卡后，作用域计数应随之减少（不返回归档行）。
+      // 归档合成书的一张卡后，作用域计数应随之减少（不返回归档行）。
       const activeBefore = (await listPracticeScopeBooks(driver)).find(
-        (book) => book.bookId === 'demo-active-reading',
+        (book) => book.bookId === TEST_MULTI_BOOK_IDS.gamma,
       );
       await driver.run(
-        "UPDATE knowledge_cards SET archived = 1 WHERE book_id = 'demo-active-reading' AND id = 'card-active-layer'",
+        `UPDATE knowledge_cards SET archived = 1 WHERE book_id = '${TEST_MULTI_BOOK_IDS.gamma}' AND id = 'card-gamma-layer'`,
       );
       const activeAfter = (await listPracticeScopeBooks(driver)).find(
-        (book) => book.bookId === 'demo-active-reading',
+        (book) => book.bookId === TEST_MULTI_BOOK_IDS.gamma,
       );
       expect(activeAfter?.cardCount).toBe((activeBefore?.cardCount ?? 0) - 1);
     } finally {

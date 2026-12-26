@@ -9,7 +9,18 @@ import { describe, expect, it } from 'vitest';
 import { readAppMeta, APP_META_KEYS, writeAppMeta } from '../app-meta';
 import { bootstrapLocalDatabase } from '../bootstrap';
 import { upsertBookPack } from '../book-pack-store';
-import { DEMO_BOOK_PACK_IDS, DEMO_BOOK_PACKS, DEMO_BOOK_SEED_VERSION } from '../demo-packs';
+import {
+  DEMO_BOOK_PACK_IDS,
+  DEMO_BOOK_PACKS,
+  DEMO_BOOK_SEED_VERSION,
+  RETIRED_DEMO_BOOK_PACK_IDS,
+} from '../demo-packs';
+import {
+  loadOrStartPracticeSession,
+  loadPracticeSessionSnapshot,
+  savePracticeDraft,
+} from '../practice-store';
+import { buildPackFixture } from './fixtures';
 import type { SqliteDriver } from '../driver';
 import {
   createSqliteMigrationAdapter,
@@ -382,25 +393,25 @@ describe('V2 迁移：持久同步事件账本', () => {
 });
 
 describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
-  it('空库一次引导：全表 + install id + 4 本书包，耗时 < 3000ms', async () => {
+  it('空库一次引导：全表 + install id + 1 本内置示范书《关键对话》，耗时 < 3000ms', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const snapshot = await bootstrapLocalDatabase(driver);
       expect(snapshot.schemaVersion).toBe(4);
-      expect(snapshot.seededBookCount).toBe(4);
+      expect(snapshot.seededBookCount).toBe(1);
       expect(snapshot.seedRan).toBe(true);
       expect(snapshot.clientInstallId).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
       );
       expect(snapshot.elapsedMs).toBeLessThan(3000);
 
-      expect(await countRows(driver, 'books')).toBe(4);
-      expect(await countRows(driver, 'chapters')).toBe(24);
-      expect(await countRows(driver, 'knowledge_cards')).toBe(21);
-      expect(await countRows(driver, 'questions')).toBe(42);
-      expect(await countRows(driver, 'inspirations')).toBe(16);
-      expect(await countRows(driver, 'roleplay_scenarios')).toBe(8);
-      expect(await countRows(driver, 'reading_progress')).toBe(4);
+      expect(await countRows(driver, 'books')).toBe(1);
+      expect(await countRows(driver, 'chapters')).toBe(13);
+      expect(await countRows(driver, 'knowledge_cards')).toBe(4);
+      expect(await countRows(driver, 'questions')).toBe(12);
+      expect(await countRows(driver, 'inspirations')).toBe(4);
+      expect(await countRows(driver, 'roleplay_scenarios')).toBe(2);
+      expect(await countRows(driver, 'reading_progress')).toBe(1);
 
       // 《关键对话》按资产逐项落库：13 章 / 1556 段 / 4 卡 / 12 题 / 2 剧本 / 4 灵感。
       expect(await countGuanJianDuihua(driver)).toEqual({
@@ -427,7 +438,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         'true_false',
       ]);
 
-      // 题库/卡片/情景全部归属这 4 本书。
+      // 题库/卡片/情景全部归属《关键对话》。
       const packs = await driver.getAll<{ pack_id: string }>(
         'SELECT pack_id FROM books ORDER BY pack_id',
       );
@@ -438,8 +449,8 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         'SELECT last_server_seq FROM sync_cursor WHERE id = 1',
       );
       expect(cursor?.last_server_seq).toBe(0);
-      expect(DEMO_BOOK_SEED_VERSION).toBe('v2');
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v2');
+      expect(DEMO_BOOK_SEED_VERSION).toBe('v3');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
     } finally {
       await driver.close();
     }
@@ -459,9 +470,9 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(second.seededBookCount).toBe(0);
       expect(second.seedRan).toBe(false);
       expect(second.schemaVersion).toBe(4);
-      expect(await countRows(driver, 'books')).toBe(4);
-      expect(await countRows(driver, 'chapters')).toBe(24);
-      expect(await countRows(driver, 'questions')).toBe(42);
+      expect(await countRows(driver, 'books')).toBe(1);
+      expect(await countRows(driver, 'chapters')).toBe(13);
+      expect(await countRows(driver, 'questions')).toBe(12);
 
       // 快速幂等跳过：books 行连 updated_at_ms 都没被碰。
       const secondBookRows = await driver.getAll<{ id: string; updated_at_ms: number }>(
@@ -473,80 +484,151 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
     }
   });
 
-  it('v1 老设备升级到 v2：只增量导入《关键对话》，旧 3 本 unchanged 且阅读进度不被覆盖', async () => {
+  it('v2 老设备升级到 v3：清理旧 3 本 demo_pack，保留《关键对话》进度与用户自导书', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
-      // 模拟 v1 老库：迁移完成 + 已预置旧 3 本示范书 + 种子版本停在 v1。
+      // 模拟 v2 老库：迁移完成 + 旧 3 本合成 demo_pack + 《关键对话》+ 用户自导书 + 种子版本 v2。
       await runLocalMigrations(driver);
-      const oldPacks = DEMO_BOOK_PACKS.slice(0, 3);
-      expect(oldPacks).toHaveLength(3);
-      for (const pack of oldPacks) {
-        const result = await upsertBookPack(driver, pack, {
+      for (const retiredPackId of RETIRED_DEMO_BOOK_PACK_IDS) {
+        const result = await upsertBookPack(driver, buildPackFixture(retiredPackId), {
           sourceType: 'demo_pack',
           nowMs: 1000,
         });
         expect(result.action).toBe('inserted');
+        await driver.run(
+          `INSERT INTO club_peer_highlights_cache
+             (pack_id, highlight_id, member_id, display_name, avatar_hue, chapter_index,
+              paragraph_index, chapter_content_hash, quote, updated_at_ms)
+           VALUES (?, ?, 'peer', '书友', 1, 0, 0, 'hash', '旧书友划线', 1000)`,
+          [retiredPackId, `peer-${retiredPackId}`],
+        );
+        await driver.run(
+          `INSERT INTO sync_deferred_book_states
+             (server_seq, client_event_id, pack_key, event_type, local_date, historical,
+              payload_json, scoring_date, received_at_ms)
+           VALUES (?, ?, ?, 'reading_progress_resume', '2026-12-14', 0, '{}', '2026-12-14', 1000)`,
+          [100 + RETIRED_DEMO_BOOK_PACK_IDS.indexOf(retiredPackId), `deferred-${retiredPackId}`, retiredPackId],
+        );
       }
-      await writeAppMeta(driver, APP_META_KEYS.clientInstallId, 'old-install-id', 1000);
-      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v1', 1000);
+      const guanJianInsert = await upsertBookPack(driver, DEMO_BOOK_PACKS[0], {
+        sourceType: 'demo_pack',
+        nowMs: 1000,
+      });
+      expect(guanJianInsert.action).toBe('inserted');
+      // 同时在《关键对话》下留一条书友划线缓存与暂存记录，验证升级不会误删。
+      await driver.run(
+        `INSERT INTO club_peer_highlights_cache
+           (pack_id, highlight_id, member_id, display_name, avatar_hue, chapter_index,
+            paragraph_index, chapter_content_hash, quote, updated_at_ms)
+         VALUES (?, 'peer-keep', 'peer', '书友', 2, 0, 0, 'hash', '关键对话书友划线', 1000)`,
+        [GUAN_JIAN_DUI_HUA_ID],
+      );
+      // 用户自导书（非 demo_pack），升级清理绝对不能碰。
+      const userBook = await upsertBookPack(driver, buildPackFixture('user-imported-book'), {
+        sourceType: 'book_pack',
+        nowMs: 1000,
+      });
+      expect(userBook.action).toBe('inserted');
+      // 在非下线书（user-imported-book）下留一条暂存记录（须在 upsertBookPack 之后插入，
+      // 避免建夹具本身触发 replayDeferredBookStates），验证升级清理不会误删非下线 pack。
+      await driver.run(
+        `INSERT INTO sync_deferred_book_states
+           (server_seq, client_event_id, pack_key, event_type, local_date, historical,
+            payload_json, scoring_date, received_at_ms)
+         VALUES (200, 'deferred-keep-user', 'user-imported-book', 'reading_progress_resume', '2026-12-14', 0, '{}', '2026-12-14', 1000)`,
+      );
 
-      // 老设备上已有阅读进度（含重置纪元与滚动偏移），升级不能覆盖。
+      await writeAppMeta(driver, APP_META_KEYS.clientInstallId, 'old-install-id', 1000);
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v2', 1000);
+
+      // 给《关键对话》写入真实阅读进度，升级不能覆盖。
       await driver.run(
         `UPDATE reading_progress
             SET reset_epoch = 4, furthest_reset_epoch = 4,
                 furthest_chapter_index = 2, furthest_paragraph_index = 7,
                 resume_reset_epoch = 4, resume_chapter_index = 1, resume_paragraph_index = 3,
                 local_scroll_offset = 123.5, updated_at_ms = 4321
-          WHERE book_id = 'demo-shan-yue-ji'`,
+          WHERE book_id = ?`,
+        [GUAN_JIAN_DUI_HUA_ID],
       );
-      const oldProgressBefore = await readProgressRow(driver, 'demo-shan-yue-ji');
-      expect(oldProgressBefore?.resume_chapter_index).toBe(1);
-      expect(oldProgressBefore?.local_scroll_offset).toBe(123.5);
-      const oldBooksBefore = await driver.getAll<{ id: string; updated_at_ms: number }>(
-        `SELECT id, updated_at_ms FROM books
-          WHERE pack_id IN ('demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading')
-          ORDER BY id`,
+      const keepProgressBefore = await readProgressRow(driver, GUAN_JIAN_DUI_HUA_ID);
+      expect(keepProgressBefore?.resume_chapter_index).toBe(1);
+      expect(keepProgressBefore?.local_scroll_offset).toBe(123.5);
+      const keepBookBefore = await driver.getFirst<{ id: string; updated_at_ms: number }>(
+        'SELECT id, updated_at_ms FROM books WHERE id = ?',
+        [GUAN_JIAN_DUI_HUA_ID],
       );
 
-      // 旧 3 本单独重放必须是 `unchanged`（同版本同哈希快路径）。
-      for (const pack of oldPacks) {
-        const replay = await upsertBookPack(driver, pack, {
-          sourceType: 'demo_pack',
-          nowMs: 2000,
-        });
-        expect(replay.action).toBe('unchanged');
-      }
-      expect(await countRowsWhere(driver, 'books', 'pack_id = ?', [GUAN_JIAN_DUI_HUA_ID])).toBe(0);
-      expect(await countRows(driver, 'reading_progress')).toBe(3);
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v1');
+      // 构造指向旧示范书的活跃练习快照与主观草稿，验证升级一并清理。
+      const retiredBookId = RETIRED_DEMO_BOOK_PACK_IDS[0];
+      const activeSession = await loadOrStartPracticeSession(driver, {
+        scopeBookId: retiredBookId,
+        localDate: '2026-12-14',
+        forceNew: true,
+        nowMs: 1500,
+      });
+      expect(activeSession).not.toBeNull();
+      await savePracticeDraft(driver, {
+        sessionId: activeSession!.snapshot.sessionId,
+        bookId: retiredBookId,
+        questionId: 'fx-q-3',
+        text: '旧示范书未提交草稿',
+        nowMs: 1600,
+      });
+      expect(await loadPracticeSessionSnapshot(driver)).not.toBeNull();
+      expect(await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts)).toContain('旧示范书未提交草稿');
 
-      // 冷启：种子版本从 v1 升到 v2，只增量导入《关键对话》。
+      // 冷启：种子版本从 v2 升到 v3，清理旧 3 本，保留《关键对话》与用户自导书。
       const snapshot = await bootstrapLocalDatabase(driver);
       expect(snapshot.schemaVersion).toBe(4);
       expect(snapshot.seedRan).toBe(true);
-      expect(snapshot.seededBookCount).toBe(1);
+      expect(snapshot.seededBookCount).toBe(0);
       expect(snapshot.clientInstallId).toBe('old-install-id');
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v2');
-      expect(await countRows(driver, 'books')).toBe(4);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
 
-      const packIds = await driver.getAll<{ pack_id: string }>(
-        'SELECT pack_id FROM books ORDER BY pack_id',
-      );
-      expect(packIds.map((row) => row.pack_id)).toEqual([...DEMO_BOOK_PACK_IDS].sort());
+      const remainingPackIds = (
+        await driver.getAll<{ pack_id: string }>('SELECT pack_id FROM books ORDER BY pack_id')
+      ).map((row) => row.pack_id);
+      expect(remainingPackIds).toEqual([GUAN_JIAN_DUI_HUA_ID, 'user-imported-book'].sort());
 
-      // 旧 3 本全部走 unchanged：books.updated_at_ms 原封未动。
-      const oldBooksAfter = await driver.getAll<{ id: string; updated_at_ms: number }>(
-        `SELECT id, updated_at_ms FROM books
-          WHERE pack_id IN ('demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading')
-          ORDER BY id`,
-      );
-      expect(oldBooksAfter).toEqual(oldBooksBefore);
+      // 旧 3 本的章节、题、卡、进度与书友划线缓存全部被级联/显式清除。
+      for (const retiredId of RETIRED_DEMO_BOOK_PACK_IDS) {
+        expect(await countRowsWhere(driver, 'books', 'id = ?', [retiredId])).toBe(0);
+        expect(await countRowsWhere(driver, 'chapters', 'book_id = ?', [retiredId])).toBe(0);
+        expect(await countRowsWhere(driver, 'questions', 'book_id = ?', [retiredId])).toBe(0);
+        expect(await countRowsWhere(driver, 'knowledge_cards', 'book_id = ?', [retiredId])).toBe(0);
+        expect(await countRowsWhere(driver, 'reading_progress', 'book_id = ?', [retiredId])).toBe(0);
+        expect(
+          await countRowsWhere(driver, 'club_peer_highlights_cache', 'pack_id = ?', [retiredId]),
+        ).toBe(0);
+        expect(
+          await countRowsWhere(driver, 'sync_deferred_book_states', 'pack_key = ?', [retiredId]),
+        ).toBe(0);
+      }
 
-      // 已有阅读进度原样保留；只在《关键对话》上新增一行进度。
-      expect(await countRows(driver, 'reading_progress')).toBe(4);
-      expect(await readProgressRow(driver, 'demo-shan-yue-ji')).toEqual(oldProgressBefore);
+      // 指向旧示范书的活跃练习快照与主观题草稿也被清理。
+      expect(await loadPracticeSessionSnapshot(driver)).toBeNull();
+      const draftsAfter = await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts);
+      expect(draftsAfter === null || !draftsAfter.includes('旧示范书未提交草稿')).toBe(true);
 
-      // 新增的只有《关键对话》：13 章 / 1556 段 / 4 卡 / 12 题 / 2 剧本 / 4 灵感。
+      // 《关键对话》及其阅读进度、书友划线缓存原封未动。
+      expect(
+        await driver.getFirst<{ id: string; updated_at_ms: number }>(
+          'SELECT id, updated_at_ms FROM books WHERE id = ?',
+          [GUAN_JIAN_DUI_HUA_ID],
+        ),
+      ).toEqual(keepBookBefore);
+      expect(await readProgressRow(driver, GUAN_JIAN_DUI_HUA_ID)).toEqual(keepProgressBefore);
+      expect(
+        await countRowsWhere(driver, 'club_peer_highlights_cache', 'pack_id = ?', [
+          GUAN_JIAN_DUI_HUA_ID,
+        ]),
+      ).toBe(1);
+      expect(
+        await countRowsWhere(driver, 'sync_deferred_book_states', 'pack_key = ?', [
+          'user-imported-book',
+        ]),
+      ).toBe(1);
       expect(await countGuanJianDuihua(driver)).toEqual({
         chapters: 13,
         paragraphs: 1556,
@@ -556,12 +638,15 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         inspirations: 4,
       });
 
+      // 用户自导书原封未动。
+      expect(await countRowsWhere(driver, 'books', 'id = ?', ['user-imported-book'])).toBe(1);
+
       // 升级后再次冷启：种子版本已是最新，完全幂等。
       const second = await bootstrapLocalDatabase(driver);
       expect(second.seedRan).toBe(false);
       expect(second.seededBookCount).toBe(0);
-      expect(await countRows(driver, 'books')).toBe(4);
-      expect(await countRows(driver, 'reading_progress')).toBe(4);
+      expect(await countRows(driver, 'books')).toBe(2);
+      expect(await countRows(driver, 'reading_progress')).toBe(2);
     } finally {
       await driver.close();
     }

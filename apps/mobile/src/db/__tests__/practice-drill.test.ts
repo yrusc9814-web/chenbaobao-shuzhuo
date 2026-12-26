@@ -18,7 +18,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { buildMultiBookTestPacks, TEST_MULTI_BOOK_IDS } from './fixtures';
 import { runLocalMigrations } from '../migrations';
 import { upsertBookPack } from '../book-pack-store';
 import { APP_META_KEYS, readAppMeta } from '../app-meta';
@@ -47,18 +47,18 @@ import {
   openNodeSqliteTestDriver,
 } from './node-sqlite-driver';
 
-/** 本文件固定使用的书与题（示范书包 `demo-active-reading`）。 */
-const BOOK_ID = 'demo-active-reading';
-const SINGLE_Q = 'q-active-01';
-const TRUE_FALSE_Q = 'q-active-05';
-const SUBJECTIVE_Q = 'q-active-08';
+/** 本文件固定使用的书与题（纯测试合成书包）。 */
+const BOOK_ID = TEST_MULTI_BOOK_IDS.gamma;
+const SINGLE_Q = 'q-gamma-01';
+const TRUE_FALSE_Q = 'q-gamma-03';
+const SUBJECTIVE_Q = 'q-gamma-05';
 const LOCAL_DATE = '2026-12-13';
 
-/** 打开迁移完毕的内存库并导入 3 本示范书（固定时钟 1000ms）。 */
+/** 打开迁移完毕的内存库并导入多书合成夹具（固定时钟 1000ms）。 */
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
-  for (const pack of DEMO_BOOK_PACKS) {
+  for (const pack of buildMultiBookTestPacks()) {
     await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
   }
   return driver;
@@ -493,7 +493,7 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
     try {
       killedDriver = await openNodeSqliteTestDriver(path);
       await runLocalMigrations(killedDriver);
-      for (const pack of DEMO_BOOK_PACKS) {
+      for (const pack of buildMultiBookTestPacks()) {
         await upsertBookPack(killedDriver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
       }
 

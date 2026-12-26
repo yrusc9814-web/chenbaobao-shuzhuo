@@ -2,7 +2,7 @@
  * 情境对练持久化服务层验收测试（VAN-246，真 SQLite 集成）。
  *
  * 覆盖 AC：
- * - A. 内置剧本读取：4 本示范书各 2 个剧本，字段与书包 JSON 逐字段一致，
+ * - A. 内置剧本读取：3 本多书合成夹具各 2 个剧本，字段与书包 JSON 逐字段一致，
  *      `scopeBookId` 限定单书生效；
  * - B. 知识卡兜底：无剧本但有卡的书按卡派生情境（`card:<id>`、开场白取
  *      `commonPitfall` 首句 / `frontTrigger` 兜底、`goal` 取 `actionStep` 或
@@ -25,7 +25,7 @@ import {
 } from '@glint/core';
 
 import { upsertBookPack } from '../book-pack-store';
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { buildMultiBookTestPacks, TEST_MULTI_BOOK_IDS } from './fixtures';
 import type { SqliteDriver } from '../driver';
 import { runLocalMigrations } from '../migrations';
 import { listPracticeScopeBooks } from '../practice-store';
@@ -40,19 +40,19 @@ import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 /* 通用 helper                                                          */
 /* ------------------------------------------------------------------ */
 
-/** 打开迁移完毕的内存库并导入 4 本示范书（固定时钟 1000ms）。 */
+/** 打开迁移完毕的内存库并导入多书合成夹具（固定时钟 1000ms）。 */
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
-  for (const pack of DEMO_BOOK_PACKS) {
+  for (const pack of buildMultiBookTestPacks()) {
     await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
   }
   return driver;
 }
 
-/** 解析后的示范书（按 packId 索引）。 */
+/** 解析后的多书合成夹具（按 packId 索引）。 */
 const DEMO_PACKS_BY_ID = new Map<string, BookPack>(
-  DEMO_BOOK_PACKS.map((raw) => {
+  buildMultiBookTestPacks().map((raw) => {
     const { pack } = parseAndNormalizeBookPack(raw);
     return [pack.packId, pack];
   }),
@@ -190,11 +190,11 @@ function buildScenarioOnlyPack(packId: string) {
 /* ------------------------------------------------------------------ */
 
 describe('A. 内置剧本读取', () => {
-  it('读出 8 个 pack 情境，字段与书包 JSON 逐字段一致', async () => {
+  it('读出 6 个 pack 情境，字段与书包 JSON 逐字段一致', async () => {
     const driver = await openDemoDriver();
     try {
       const scenarios = await listRoleplayScenarios(driver);
-      expect(scenarios).toHaveLength(8);
+      expect(scenarios).toHaveLength(6);
       expect(scenarios.every((item) => item.source === 'pack')).toBe(true);
 
       for (const pack of DEMO_PACKS_BY_ID.values()) {
@@ -239,13 +239,13 @@ describe('A. 内置剧本读取', () => {
   it('scopeBookId 只返回该书剧本', async () => {
     const driver = await openDemoDriver();
     try {
-      const only = await listRoleplayScenarios(driver, { scopeBookId: 'demo-bei-ying' });
+      const only = await listRoleplayScenarios(driver, { scopeBookId: TEST_MULTI_BOOK_IDS.beta });
       expect(only).toHaveLength(2);
-      expect(only.every((item) => item.bookId === 'demo-bei-ying')).toBe(true);
+      expect(only.every((item) => item.bookId === TEST_MULTI_BOOK_IDS.beta)).toBe(true);
 
       // 空串 / null / 省略 = 全部藏书。
-      expect(await listRoleplayScenarios(driver, { scopeBookId: '' })).toHaveLength(8);
-      expect(await listRoleplayScenarios(driver, { scopeBookId: null })).toHaveLength(8);
+      expect(await listRoleplayScenarios(driver, { scopeBookId: '' })).toHaveLength(6);
+      expect(await listRoleplayScenarios(driver, { scopeBookId: null })).toHaveLength(6);
     } finally {
       await driver.close();
     }
@@ -338,7 +338,11 @@ describe('C. 作用域书目计数', () => {
       const cardOnly = byId.get('card-only-pack');
       expect(cardOnly).toMatchObject({ cardCount: 3, questionCount: 0, scenarioCount: 0 });
 
-      for (const bookId of ['demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading']) {
+      for (const bookId of [
+        TEST_MULTI_BOOK_IDS.alpha,
+        TEST_MULTI_BOOK_IDS.beta,
+        TEST_MULTI_BOOK_IDS.gamma,
+      ]) {
         const row = await driver.getFirst<{ n: number }>(
           'SELECT COUNT(*) AS n FROM roleplay_scenarios WHERE book_id = ? AND archived = 0',
           [bookId],
@@ -362,8 +366,8 @@ describe('D. 完整 3 轮原子落库', () => {
     try {
       const transcript = fullTranscript();
       const saved = await completeRoleplaySession(driver, {
-        bookId: 'demo-bei-ying',
-        scenarioId: 'rp-beiying-platform',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        scenarioId: 'rp-beta-1',
         score: 8,
         highlight: '  先接住对方的累，再给最小行动。  ',
         improvement: '  下次把行动拆到 3 分钟以内。  ',
@@ -376,8 +380,8 @@ describe('D. 完整 3 轮原子落库', () => {
       expect(rows).toHaveLength(1);
       const row = rows[0];
       expect(row).toMatchObject({
-        book_id: 'demo-bei-ying',
-        scenario_id: 'rp-beiying-platform',
+        book_id: TEST_MULTI_BOOK_IDS.beta,
+        scenario_id: 'rp-beta-1',
         turns: 3,
         score: 8,
         highlight_feedback: '先接住对方的累，再给最小行动。',
@@ -397,8 +401,8 @@ describe('D. 完整 3 轮原子落库', () => {
       // payload 键集合必须恰好四键（strictObject）。
       expect(Object.keys(payload).sort()).toEqual(['bookId', 'scenarioId', 'score', 'turns']);
       expect(payload).toEqual({
-        bookId: 'demo-bei-ying',
-        scenarioId: 'rp-beiying-platform',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        scenarioId: 'rp-beta-1',
         turns: 3,
         score: 8,
       });
@@ -417,10 +421,10 @@ describe('D. 完整 3 轮原子落库', () => {
       expect(summaries[0]).toMatchObject({
         clientEventId: saved.clientEventId,
         localSeq: saved.localSeq,
-        bookId: 'demo-bei-ying',
-        bookTitle: '背影',
-        scenarioId: 'rp-beiying-platform',
-        scenarioTitle: '月台上的告别',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        bookTitle: '示例书乙',
+        scenarioId: 'rp-beta-1',
+        scenarioTitle: '月台告别练习',
         turns: 3,
         score: 8,
         highlight: '先接住对方的累，再给最小行动。',
@@ -431,9 +435,9 @@ describe('D. 完整 3 轮原子落库', () => {
       expect(summaries[0]?.transcript).toHaveLength(6);
 
       // scopeBookId 过滤：其他书读不到这张卡，本书能读到。
-      expect(await listRoleplaySummaries(driver, { scopeBookId: 'demo-shan-yue-ji' })).toHaveLength(0);
+      expect(await listRoleplaySummaries(driver, { scopeBookId: TEST_MULTI_BOOK_IDS.alpha })).toHaveLength(0);
       expect(
-        await listRoleplaySummaries(driver, { scopeBookId: 'demo-bei-ying' }),
+        await listRoleplaySummaries(driver, { scopeBookId: TEST_MULTI_BOOK_IDS.beta }),
       ).toHaveLength(1);
     } finally {
       await driver.close();
@@ -473,8 +477,8 @@ describe('D. 完整 3 轮原子落库', () => {
     const driver = await openDemoDriver();
     try {
       await completeRoleplaySession(driver, {
-        bookId: 'demo-shan-yue-ji',
-        scenarioId: 'rp-shanyue-clerk',
+        bookId: TEST_MULTI_BOOK_IDS.alpha,
+        scenarioId: 'rp-alpha-1',
         score: 9,
         highlight: '先承认风险。',
         improvement: '替代路线要更具体。',
@@ -482,11 +486,11 @@ describe('D. 完整 3 轮原子落库', () => {
         localDate: '2026-12-14',
         nowMs: 7000,
       });
-      await driver.run("UPDATE books SET archived = 1 WHERE id = 'demo-shan-yue-ji'");
+      await driver.run(`UPDATE books SET archived = 1 WHERE id = '${TEST_MULTI_BOOK_IDS.alpha}'`);
       const summaries = await listRoleplaySummaries(driver);
       expect(summaries).toHaveLength(1);
-      expect(summaries[0]?.bookTitle).toBe('山月记');
-      expect(summaries[0]?.scenarioTitle).toBe('劝御史绕路');
+      expect(summaries[0]?.bookTitle).toBe('示例书甲');
+      expect(summaries[0]?.scenarioTitle).toBe('劝同伴留一步');
     } finally {
       await driver.close();
     }
@@ -496,8 +500,8 @@ describe('D. 完整 3 轮原子落库', () => {
     const driver = await openDemoDriver();
     try {
       await completeRoleplaySession(driver, {
-        bookId: 'demo-bei-ying',
-        scenarioId: 'rp-beiying-platform',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        scenarioId: 'rp-beta-1',
         score: 5,
         highlight: '守住了节奏。',
         improvement: '对方情绪还要接得更稳。',
@@ -520,8 +524,8 @@ describe('D. 完整 3 轮原子落库', () => {
     try {
       for (let i = 0; i < 25; i += 1) {
         await completeRoleplaySession(driver, {
-          bookId: 'demo-bei-ying',
-          scenarioId: 'rp-beiying-platform',
+          bookId: TEST_MULTI_BOOK_IDS.beta,
+          scenarioId: 'rp-beta-1',
           score: i % 11,
           highlight: `亮点 ${i}`,
           improvement: `改进 ${i}`,
@@ -555,8 +559,8 @@ describe('E. 非法输入零脏事件', () => {
     const driver = await openDemoDriver();
     try {
       const base = {
-        bookId: 'demo-bei-ying',
-        scenarioId: 'rp-beiying-platform',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        scenarioId: 'rp-beta-1',
         score: 8,
         highlight: '亮点',
         improvement: '改进',
@@ -636,8 +640,8 @@ describe('E. 非法输入零脏事件', () => {
     try {
       await expect(
         completeRoleplaySession(driver, {
-          bookId: 'demo-bei-ying',
-          scenarioId: 'rp-beiying-platform',
+          bookId: TEST_MULTI_BOOK_IDS.beta,
+          scenarioId: 'rp-beta-1',
           turns: 4,
           score: 8,
           highlight: '亮点',
@@ -662,8 +666,8 @@ describe('E. 非法输入零脏事件', () => {
 
       // 第 3 轮完成 → 恰好 1 行复盘 + 1 条事件。
       await completeRoleplaySession(driver, {
-        bookId: 'demo-bei-ying',
-        scenarioId: 'rp-beiying-platform',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        scenarioId: 'rp-beta-1',
         score: 9,
         highlight: '亮点',
         improvement: '改进',
@@ -696,8 +700,8 @@ describe('F. 事务内失败整体回滚', () => {
       );
       await expect(
         completeRoleplaySession(driver, {
-          bookId: 'demo-bei-ying',
-          scenarioId: 'rp-beiying-platform',
+          bookId: TEST_MULTI_BOOK_IDS.beta,
+          scenarioId: 'rp-beta-1',
           score: 7,
           highlight: '亮点',
           improvement: '改进',
@@ -714,8 +718,8 @@ describe('F. 事务内失败整体回滚', () => {
       await driver.run('DROP TRIGGER boom_roleplay_summaries');
       // 恢复后同一入参可正常落库（证明只是回滚而非污染）。
       await completeRoleplaySession(driver, {
-        bookId: 'demo-bei-ying',
-        scenarioId: 'rp-beiying-platform',
+        bookId: TEST_MULTI_BOOK_IDS.beta,
+        scenarioId: 'rp-beta-1',
         score: 7,
         highlight: '亮点',
         improvement: '改进',

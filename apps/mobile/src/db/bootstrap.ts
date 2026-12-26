@@ -5,7 +5,8 @@
  * 1. `runLocalMigrations`：WAL 库建表到最新 schema（幂等）；
  * 2. `ensureClientInstallId` + `ensureSyncCursorInitialized`：本机身份与游标；
  * 3. 检查 `app_meta.demo_books_seed_version`：不等于当前种子版本才导入
- *    未被本机移除的示范书包，最后写种子版本。清掉种子标记重跑也不会重复行，
+ *    未被本机移除的示范书包，清理已下线的旧示范书（仅 `source_type = 'demo_pack'`），
+ *    最后写种子版本。清掉种子标记重跑也不会重复行，
  *    因为 `upsertBookPack` 本身幂等（同版本同哈希走快速跳过）。
  *
  * 整个流程不读系统时钟以外的外部资源，也不阻塞 UI：调用方在
@@ -22,7 +23,15 @@ import {
 } from './app-meta';
 import { upsertBookPack } from './book-pack-store';
 import { runLocalMigrations } from './migrations';
-import { DEMO_BOOK_PACKS, DEMO_BOOK_SEED_VERSION } from './demo-packs';
+import {
+  DEMO_BOOK_PACKS,
+  DEMO_BOOK_SEED_VERSION,
+  RETIRED_DEMO_BOOK_PACK_IDS,
+} from './demo-packs';
+import {
+  clearDrillSessionForBook,
+  clearPracticeStateForBookInTransaction,
+} from './practice-store';
 
 /** 冷启引导诊断快照。 */
 export interface BootstrapSnapshot {
@@ -75,7 +84,31 @@ export async function bootstrapLocalDatabase(driver: SqliteDriver): Promise<Boot
         seededBookCount += 1;
       }
     }
-    await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, DEMO_BOOK_SEED_VERSION, Date.now());
+    const deletedBookIds: string[] = [];
+    const cleanupNowMs = Date.now();
+    await driver.withTransaction(async (tx) => {
+      if (RETIRED_DEMO_BOOK_PACK_IDS.length > 0) {
+        const placeholders = RETIRED_DEMO_BOOK_PACK_IDS.map(() => '?').join(', ');
+        const retiredRows = await tx.getAll<{ id: string; pack_id: string }>(
+          `SELECT id, pack_id FROM books
+            WHERE pack_id IN (${placeholders}) AND source_type = 'demo_pack'`,
+          RETIRED_DEMO_BOOK_PACK_IDS,
+        );
+        for (const packId of RETIRED_DEMO_BOOK_PACK_IDS) {
+          await tx.run('DELETE FROM sync_deferred_book_states WHERE pack_key = ?', [packId]);
+        }
+        for (const row of retiredRows) {
+          await tx.run('DELETE FROM club_peer_highlights_cache WHERE pack_id = ?', [row.pack_id]);
+          await clearPracticeStateForBookInTransaction(tx, row.id, cleanupNowMs);
+          await tx.run('DELETE FROM books WHERE id = ?', [row.id]);
+          deletedBookIds.push(row.id);
+        }
+      }
+      await writeAppMeta(tx, APP_META_KEYS.demoBooksSeedVersion, DEMO_BOOK_SEED_VERSION, cleanupNowMs);
+    });
+    for (const bookId of deletedBookIds) {
+      clearDrillSessionForBook(driver, bookId);
+    }
   }
 
   const elapsedMs = Math.max(0, Date.now() - startedAt);
