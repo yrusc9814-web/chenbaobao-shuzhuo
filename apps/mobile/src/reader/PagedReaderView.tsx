@@ -107,7 +107,7 @@ const CURL_RETURN_DURATION_MS = 200;
 /* 纯判定函数（可被 Node 单测直接覆盖）                                 */
 /* ------------------------------------------------------------------ */
 
-/** 完整单页末章整章可见，多页末章由主动后翻抵达末页时闭合。 */
+/** 完整单页末章整章可见，多页末章仅在完整测量且主动后翻抵达末页时闭合。 */
 export function resolvePagedReachedBookEnd({
   chapterSlot,
   maxSlot,
@@ -125,15 +125,124 @@ export function resolvePagedReachedBookEnd({
   turnDirection?: -1 | 1;
   crossEdge?: 'first' | 'last';
 }): boolean {
-  if (chapterSlot !== maxSlot || pageCount <= 0) {
+  if (chapterSlot !== maxSlot || pageCount <= 0 || !complete) {
     return false;
   }
   if (pageCount === 1) {
-    return complete;
+    return true;
   }
   return (
     pageCount > 1 && crossEdge === undefined && turnDirection === 1 && pageIndex === pageCount - 1
   );
+}
+
+/** 停在末章末页时，仅在测量已完成且用户主动向后翻页或轻点右区时闭合完读。 */
+export function shouldCommitBookEndAtBoundary({
+  chapterSlot,
+  maxSlot,
+  pageIndex,
+  pageCount,
+  complete,
+  action,
+  swipeDecision,
+}: {
+  chapterSlot: number;
+  maxSlot: number;
+  pageIndex: number;
+  pageCount: number;
+  complete: boolean;
+  action: 'tap_next' | 'swipe' | 'turn_next';
+  swipeDecision?: SwipeCommitResult;
+}): boolean {
+  if (action === 'swipe' && (!swipeDecision?.commit || swipeDecision.direction !== 1)) {
+    return false;
+  }
+  return resolvePagedReachedBookEnd({
+    chapterSlot,
+    maxSlot,
+    pageIndex,
+    pageCount,
+    complete,
+    turnDirection: 1,
+  });
+}
+
+export interface PagedBookEndLayoutKeyInput {
+  readonly slot: number;
+  readonly chapterId: string;
+  readonly contentHash: string;
+  readonly cacheKey: string;
+  readonly pageIndex: number;
+  readonly pageCount: number;
+}
+
+/** 构造末章末页实际布局确认键（用于防止未确认真实页高前锁定完读）。 */
+export function buildPagedBookEndLayoutKey(input: PagedBookEndLayoutKeyInput): string {
+  return `book-end:${input.slot}:${input.chapterId}:${input.contentHash}:${input.cacheKey}:${input.pageIndex}:${input.pageCount}`;
+}
+
+export interface PagedBookEndLayoutState {
+  readonly pendingKey: string | null;
+  readonly verifiedKey: string | null;
+}
+
+export interface PagedBookEndLayoutOutcome extends PagedBookEndLayoutState {
+  readonly commitBookEnd: boolean;
+}
+
+/**
+ * 完读候选页上报闸门（纯函数）：
+ * - 非候选页：清理 pending，返回 false；
+ * - 该页实际布局已确认：清理 pending，返回 true；
+ * - 尚未确认：记录 pending，先以 false 上报普通锚点，等待 `onBodyLayout`。
+ */
+export function resolvePagedBookEndEmitGate(input: {
+  readonly state: PagedBookEndLayoutState;
+  readonly layoutKey: string;
+  readonly candidateReachedBookEnd: boolean;
+}): { readonly state: PagedBookEndLayoutState; readonly emitReachedBookEnd: boolean } {
+  if (!input.candidateReachedBookEnd) {
+    return {
+      state: { pendingKey: null, verifiedKey: input.state.verifiedKey },
+      emitReachedBookEnd: false,
+    };
+  }
+  if (input.state.verifiedKey === input.layoutKey) {
+    return {
+      state: { pendingKey: null, verifiedKey: input.state.verifiedKey },
+      emitReachedBookEnd: true,
+    };
+  }
+  return {
+    state: { pendingKey: input.layoutKey, verifiedKey: input.state.verifiedKey },
+    emitReachedBookEnd: false,
+  };
+}
+
+/**
+ * 实际页布局回调后的完读状态迁移（纯函数）：
+ * - 发生溢出退行拆页：清空 pending 与 verified，绝不提交 100% 完读；
+ * - 布局稳定或退行已达上限 / 无法继续拆页：记录 verified，匹配 pending 且允许闭合时提交完读。
+ */
+export function resolvePagedBookEndLayoutOutcome(input: {
+  readonly state: PagedBookEndLayoutState;
+  readonly layoutKey: string;
+  readonly trimmed: boolean;
+  readonly canCommitBookEnd: boolean;
+}): PagedBookEndLayoutOutcome {
+  if (input.trimmed) {
+    return {
+      pendingKey: null,
+      verifiedKey: null,
+      commitBookEnd: false,
+    };
+  }
+  const commitBookEnd = input.canCommitBookEnd && input.state.pendingKey === input.layoutKey;
+  return {
+    pendingKey: input.state.pendingKey === input.layoutKey ? null : input.state.pendingKey,
+    verifiedKey: input.layoutKey,
+    commitBookEnd,
+  };
 }
 
 export type PagedTapZone = 'prev' | 'toggle' | 'next';
@@ -512,6 +621,7 @@ function buildChapterCacheKey(input: {
 }): string {
   return buildPaginationCacheKey({
     bookId: input.bookId,
+    chapterId: input.chapter.id,
     chapterContentHash: input.chapter.contentHash,
     viewportWidth: input.viewportWidth,
     viewportHeight: input.viewportHeight,
@@ -614,6 +724,7 @@ function renderPageCard({
   paragraphGap,
   paperTheme,
   onBodyLayout,
+  bodyLayoutKey,
   captureRef,
 }: {
   page: ReaderPage | null;
@@ -629,6 +740,7 @@ function renderPageCard({
   paragraphGap: number;
   paperTheme: ReaderPaperTheme;
   onBodyLayout?: (pageIndex: number, hasHeader: boolean, measuredHeight: number) => void;
+  bodyLayoutKey?: string;
   captureRef?: RefObject<View | null>;
 }): ReactElement {
   const isPreview = left !== 0;
@@ -683,6 +795,7 @@ function renderPageCard({
               </View>
             ) : null}
             <View
+              key={bodyLayoutKey ?? 'body'}
               style={styles.bodyColumn}
               onLayout={onBodyLayout === undefined ? undefined : (event) => {
                 onBodyLayout(page.pageIndex, page.hasHeader, event.nativeEvent.layout.height);
@@ -819,6 +932,9 @@ export function PagedReaderView({
   const navAppliedTokenRef = useRef<number | null>(null);
   const lastPropSlotRef = useRef(propSlot);
   const trimAttemptsRef = useRef<Map<string, number>>(new Map());
+  const bookEndEmittedKeyRef = useRef<string | null>(null);
+  const pendingBookEndKeyRef = useRef<string | null>(null);
+  const verifiedBookEndLayoutKeyRef = useRef<string | null>(null);
   const layoutsRef = useRef<readonly PagedSliceLayout[]>([]);
   const liveRef = useRef<LiveValues>({
     bookId,
@@ -971,6 +1087,11 @@ export function PagedReaderView({
 
   const emitPageInfo = useCallback(
     (snap: EngineSnapshot, chapter: ReaderChapterContent, reachedBookEnd: boolean): void => {
+      if (reachedBookEnd) {
+        bookEndEmittedKeyRef.current = `${snap.slot}:${chapter.id}:${chapter.contentHash}:${snap.cacheKey}:${snap.pageIndex}`;
+      } else {
+        bookEndEmittedKeyRef.current = null;
+      }
       const page = snap.pages[snap.pageIndex];
       const firstSlice = page?.slices[0];
       const paragraphIndex = firstSlice?.paragraphIndex ?? 0;
@@ -990,6 +1111,85 @@ export function PagedReaderView({
       });
     },
     [],
+  );
+
+  const emitWithBookEndLayoutGate = useCallback(
+    (snap: EngineSnapshot, chapter: ReaderChapterContent, candidateReachedBookEnd: boolean): void => {
+      const layoutKey = buildPagedBookEndLayoutKey({
+        slot: snap.slot,
+        chapterId: chapter.id,
+        contentHash: chapter.contentHash,
+        cacheKey: snap.cacheKey,
+        pageIndex: snap.pageIndex,
+        pageCount: snap.pages.length,
+      });
+      const gate = resolvePagedBookEndEmitGate({
+        state: {
+          pendingKey: pendingBookEndKeyRef.current,
+          verifiedKey: verifiedBookEndLayoutKeyRef.current,
+        },
+        layoutKey,
+        candidateReachedBookEnd,
+      });
+      pendingBookEndKeyRef.current = gate.state.pendingKey;
+      verifiedBookEndLayoutKeyRef.current = gate.state.verifiedKey;
+      if (gate.emitReachedBookEnd) {
+        const key = `${snap.slot}:${chapter.id}:${chapter.contentHash}:${snap.cacheKey}:${snap.pageIndex}`;
+        if (bookEndEmittedKeyRef.current !== key) {
+          emitPageInfo(snap, chapter, true);
+        }
+        return;
+      }
+      emitPageInfo(snap, chapter, false);
+    },
+    [emitPageInfo],
+  );
+
+  const commitBookEndAtBoundary = useCallback(
+    (action: 'tap_next' | 'swipe' | 'turn_next', swipeDecision?: SwipeCommitResult): void => {
+      const live = liveRef.current;
+      const snap = snapshotRef.current;
+      const slot = activeSlotRef.current;
+      if (snap === null || snap.slot !== slot) {
+        return;
+      }
+      const chapter = live.chapters[slot];
+      if (chapter === undefined) {
+        return;
+      }
+      if (
+        !shouldCommitBookEndAtBoundary({
+          chapterSlot: slot,
+          maxSlot: live.maxSlot,
+          pageIndex: snap.pageIndex,
+          pageCount: snap.pages.length,
+          complete: snap.complete,
+          action,
+          swipeDecision,
+        })
+      ) {
+        return;
+      }
+      const key = `${snap.slot}:${chapter.id}:${chapter.contentHash}:${snap.cacheKey}:${snap.pageIndex}`;
+      if (bookEndEmittedKeyRef.current === key) {
+        return;
+      }
+      const layoutKey = buildPagedBookEndLayoutKey({
+        slot: snap.slot,
+        chapterId: chapter.id,
+        contentHash: chapter.contentHash,
+        cacheKey: snap.cacheKey,
+        pageIndex: snap.pageIndex,
+        pageCount: snap.pages.length,
+      });
+      if (verifiedBookEndLayoutKeyRef.current === layoutKey) {
+        pendingBookEndKeyRef.current = null;
+        emitPageInfo(snap, chapter, true);
+        return;
+      }
+      pendingBookEndKeyRef.current = layoutKey;
+    },
+    [emitPageInfo],
   );
 
   const performTurn = useCallback(
@@ -1012,6 +1212,9 @@ export function PagedReaderView({
         direction,
       });
       if (target.kind === 'boundary') {
+        if (direction === 1) {
+          commitBookEndAtBoundary('turn_next');
+        }
         live.onBoundaryFeedback?.(direction === -1 ? 'start' : 'end');
         return false;
       }
@@ -1027,12 +1230,14 @@ export function PagedReaderView({
           complete: next.complete,
           turnDirection: direction,
         });
-        emitPageInfo(next, chapter, reachedBookEnd);
+        emitWithBookEndLayoutGate(next, chapter, reachedBookEnd);
         return true;
       }
       // 跨章：清空当前快照，显示“正在排版…”占位，测完落到目标章 first / last 页。
       const nextSlot = Math.min(live.maxSlot, Math.max(0, target.chapterSlot));
       pendingRequestRef.current = { kind: 'edge', slot: nextSlot, edge: target.edge };
+      pendingBookEndKeyRef.current = null;
+      verifiedBookEndLayoutKeyRef.current = null;
       trimAttemptsRef.current.clear();
       anchorRef.current = null;
       activeSlotRef.current = nextSlot;
@@ -1041,7 +1246,7 @@ export function PagedReaderView({
       live.onChapterSlotChange(nextSlot);
       return true;
     },
-    [applySnapshot, emitPageInfo],
+    [applySnapshot, commitBookEndAtBoundary, emitWithBookEndLayoutGate],
   );
 
   const handleMeasured = useCallback(
@@ -1158,6 +1363,16 @@ export function PagedReaderView({
         // 同一测量结果重复回调（如锚点变化触发缓存命中）：不是新的落页，不重复上报。
         return;
       }
+      if (
+        prev === null ||
+        prev.slot !== slot ||
+        prev.chapterId !== chapter.id ||
+        prev.contentHash !== chapter.contentHash ||
+        prev.cacheKey !== result.cacheKey
+      ) {
+        pendingBookEndKeyRef.current = null;
+        verifiedBookEndLayoutKeyRef.current = null;
+      }
       trimAttemptsRef.current.clear();
       const next: EngineSnapshot = {
         slot,
@@ -1179,13 +1394,16 @@ export function PagedReaderView({
         complete: next.complete,
         crossEdge: pending?.slot === slot && pending.kind === 'edge' ? pending.edge : undefined,
       });
-      emitPageInfo(next, chapter, reachedBookEnd);
+      emitWithBookEndLayoutGate(next, chapter, reachedBookEnd);
     },
-    [applySnapshot, emitPageInfo],
+    [applySnapshot, emitWithBookEndLayoutGate],
   );
 
   const handleBodyLayout = useCallback(
     (pageIndex: number, hasHeader: boolean, measuredHeight: number): void => {
+      if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) {
+        return;
+      }
       const live = liveRef.current;
       const snap = snapshotRef.current;
       const slot = activeSlotRef.current;
@@ -1196,47 +1414,86 @@ export function PagedReaderView({
       if (chapter === undefined) {
         return;
       }
+      const layoutKey = buildPagedBookEndLayoutKey({
+        slot,
+        chapterId: chapter.id,
+        contentHash: chapter.contentHash,
+        cacheKey: snap.cacheKey,
+        pageIndex: snap.pageIndex,
+        pageCount: snap.pages.length,
+      });
       const availableHeight = Math.max(
         1,
         live.viewportHeight - live.footerHeight - (hasHeader ? live.headerHeight : 0),
       );
-      if (!shouldTrimPagedBodyHeight(measuredHeight, availableHeight)) {
-        return;
-      }
-      const attemptKey = `${slot}:${snap.chapterId}:${snap.cacheKey}:${pageIndex}`;
-      const attempts = trimAttemptsRef.current.get(attemptKey) ?? 0;
-      if (attempts >= PAGED_PAGE_TRIM_MAX_ATTEMPTS) {
-        return;
-      }
-      trimAttemptsRef.current.set(attemptKey, attempts + 1);
-      const nextPages = trimOverflowingPageByOneLine(
-        snap.pages,
-        pageIndex,
-        availableHeight,
-        snap.normalizedLines,
-      );
-      if (nextPages === snap.pages) {
-        return;
-      }
-      const lastPageIndex = Math.max(0, nextPages.length - 1);
-      let nextIndex = Math.min(lastPageIndex, Math.max(0, snap.pageIndex));
-      const anchor = anchorFromSnapshotPage(snap, chapter);
-      if (anchor !== null) {
-        const textLength = chapter.paragraphs[anchor.paragraphIndex]?.length ?? 0;
-        const mapped = findPageIndexForParagraphOffset(
-          nextPages,
-          anchor.paragraphIndex,
-          anchor.localCharOffset,
-          textLength,
-        );
-        if (Number.isFinite(mapped)) {
-          nextIndex = Math.min(lastPageIndex, Math.max(0, mapped));
+      if (shouldTrimPagedBodyHeight(measuredHeight, availableHeight)) {
+        const attemptKey = `${slot}:${snap.chapterId}:${snap.cacheKey}:${pageIndex}`;
+        const attempts = trimAttemptsRef.current.get(attemptKey) ?? 0;
+        if (attempts < PAGED_PAGE_TRIM_MAX_ATTEMPTS) {
+          trimAttemptsRef.current.set(attemptKey, attempts + 1);
+          const nextPages = trimOverflowingPageByOneLine(
+            snap.pages,
+            pageIndex,
+            availableHeight,
+            snap.normalizedLines,
+          );
+          if (nextPages !== snap.pages) {
+            const trimmedOutcome = resolvePagedBookEndLayoutOutcome({
+              state: {
+                pendingKey: pendingBookEndKeyRef.current,
+                verifiedKey: verifiedBookEndLayoutKeyRef.current,
+              },
+              layoutKey,
+              trimmed: true,
+              canCommitBookEnd: false,
+            });
+            pendingBookEndKeyRef.current = trimmedOutcome.pendingKey;
+            verifiedBookEndLayoutKeyRef.current = trimmedOutcome.verifiedKey;
+            const lastPageIndex = Math.max(0, nextPages.length - 1);
+            let nextIndex = Math.min(lastPageIndex, Math.max(0, snap.pageIndex));
+            const anchor = anchorFromSnapshotPage(snap, chapter);
+            if (anchor !== null) {
+              const textLength = chapter.paragraphs[anchor.paragraphIndex]?.length ?? 0;
+              const mapped = findPageIndexForParagraphOffset(
+                nextPages,
+                anchor.paragraphIndex,
+                anchor.localCharOffset,
+                textLength,
+              );
+              if (Number.isFinite(mapped)) {
+                nextIndex = Math.min(lastPageIndex, Math.max(0, mapped));
+              }
+            }
+            const next: EngineSnapshot = { ...snap, pages: nextPages, pageIndex: nextIndex };
+            applySnapshot(next);
+            anchorRef.current = anchorFromSnapshotPage(next, chapter);
+            emitPageInfo(next, chapter, false);
+            return;
+          }
         }
       }
-      const next: EngineSnapshot = { ...snap, pages: nextPages, pageIndex: nextIndex };
-      applySnapshot(next);
-      anchorRef.current = anchorFromSnapshotPage(next, chapter);
-      emitPageInfo(next, chapter, false);
+      const isCompleteBookEndPage =
+        snap.complete && slot === live.maxSlot && snap.pageIndex === snap.pages.length - 1;
+      if (!isCompleteBookEndPage) {
+        return;
+      }
+      const settled = resolvePagedBookEndLayoutOutcome({
+        state: {
+          pendingKey: pendingBookEndKeyRef.current,
+          verifiedKey: verifiedBookEndLayoutKeyRef.current,
+        },
+        layoutKey,
+        trimmed: false,
+        canCommitBookEnd: true,
+      });
+      pendingBookEndKeyRef.current = settled.pendingKey;
+      verifiedBookEndLayoutKeyRef.current = settled.verifiedKey;
+      if (settled.commitBookEnd) {
+        const key = `${snap.slot}:${chapter.id}:${chapter.contentHash}:${snap.cacheKey}:${snap.pageIndex}`;
+        if (bookEndEmittedKeyRef.current !== key) {
+          emitPageInfo(snap, chapter, true);
+        }
+      }
     },
     [applySnapshot, emitPageInfo],
   );
@@ -1389,6 +1646,8 @@ export function PagedReaderView({
     });
     return () => {
       mountedRef.current = false;
+      pendingBookEndKeyRef.current = null;
+      verifiedBookEndLayoutKeyRef.current = null;
       subscription.remove();
       cancelCurlWork();
       resetTurn();
@@ -1616,6 +1875,9 @@ export function PagedReaderView({
     }
     const direction = zone === 'prev' ? -1 : 1;
     if (direction === -1 ? atBookStart : atBookEnd) {
+      if (direction === 1) {
+        commitBookEndAtBoundary('tap_next');
+      }
       notifyBoundaryEdge(direction === -1 ? 'start' : 'end');
       return;
     }
@@ -1633,7 +1895,7 @@ export function PagedReaderView({
     } else {
       completeTurn(direction, 'slide', epoch);
     }
-  }, [animateNativeTurn, atBookEnd, atBookStart, beginTurn, completeTurn, curlOriginX, curlRequested,
+  }, [animateNativeTurn, atBookEnd, atBookStart, beginTurn, commitBookEndAtBoundary, completeTurn, curlOriginX, curlRequested,
     curlOriginY, curlProgress, curlTouchX, curlTouchY, hasNextPage, hasPreviousPage, notifyBoundaryEdge,
     reduceMotion, startCurl, turnLocked, viewportHeight]);
 
@@ -1675,6 +1937,8 @@ export function PagedReaderView({
     cancelCurlWork();
     curlOwnerRef.current.pool.invalidateAll();
     navAppliedTokenRef.current = null;
+    pendingBookEndKeyRef.current = null;
+    verifiedBookEndLayoutKeyRef.current = null;
     pendingRequestRef.current = {
       kind: 'anchor',
       slot: navSlot,
@@ -1746,7 +2010,7 @@ export function PagedReaderView({
       pageCount: next.pages.length,
       complete: next.complete,
     });
-    emitPageInfo(next, chapter, reachedBookEnd);
+    emitWithBookEndLayoutGate(next, chapter, reachedBookEnd);
   }, [
     navigationToken,
     navigationChapterSlot,
@@ -1755,7 +2019,7 @@ export function PagedReaderView({
     navigationAnchorContentHash,
     applySnapshot,
     cancelCurlWork,
-    emitPageInfo,
+    emitWithBookEndLayoutGate,
     resetTurn,
   ]);
 
@@ -1774,6 +2038,8 @@ export function PagedReaderView({
     activeSlotRef.current = propSlot;
     anchorRef.current = null;
     navAppliedTokenRef.current = null;
+    pendingBookEndKeyRef.current = null;
+    verifiedBookEndLayoutKeyRef.current = null;
     trimAttemptsRef.current.clear();
     pendingRequestRef.current = {
       kind: 'anchor',
@@ -1857,6 +2123,9 @@ export function PagedReaderView({
             atBookEnd && (decision.commit ? decision.direction === 1 : event.translationX < 0);
           if (blockedAtStart || blockedAtEnd) {
             runOnJS(notifyBoundaryEdge)(blockedAtStart ? 'start' : 'end');
+            if (blockedAtEnd && decision.commit && decision.direction === 1) {
+              runOnJS(commitBookEndAtBoundary)('swipe', decision);
+            }
           }
           const direction = blockedAtStart || blockedAtEnd || !decision.commit ? 0 : decision.direction;
           const hasAdjacentPage = direction === -1 ? hasPreviousPage : hasNextPage;
@@ -1883,7 +2152,7 @@ export function PagedReaderView({
             }
           }
         }),
-    [animateNativeTurn, atBookEnd, atBookStart, curlGestureAvailable, curlOriginX, curlOriginY,
+    [animateNativeTurn, atBookEnd, atBookStart, commitBookEndAtBoundary, curlGestureAvailable, curlOriginX, curlOriginY,
       curlProgress, curlReady, curlTouchX, curlTouchY, curlUiEpoch, dragDirection, dragEpoch,
       dragStarted, finishDragCurl, gesturesEnabled, hasNextPage, hasPreviousPage, isBusy,
       notifyBoundaryEdge, reduceMotion, startDragCurl, translationX, turnLocked, viewportWidth],
@@ -2007,6 +2276,23 @@ export function PagedReaderView({
     paragraphGap,
     paperTheme,
   };
+  const liveBodyLayoutKey =
+    !showCurlNext &&
+    visibleSnapshot !== null &&
+    visibleSnapshot.complete &&
+    activeChapter !== undefined &&
+    currentPage !== null &&
+    activeSlot === maxSlot &&
+    currentPage.pageIndex === visibleSnapshot.pages.length - 1
+      ? buildPagedBookEndLayoutKey({
+          slot: activeSlot,
+          chapterId: activeChapter.id,
+          contentHash: activeChapter.contentHash,
+          cacheKey: visibleSnapshot.cacheKey,
+          pageIndex: currentPage.pageIndex,
+          pageCount: visibleSnapshot.pages.length,
+        })
+      : undefined;
 
   return (
     <View
@@ -2041,6 +2327,7 @@ export function PagedReaderView({
               page: showCurlNext ? (nextPage ?? currentPage) : currentPage,
               left: 0,
               onBodyLayout: showCurlNext ? undefined : handleBodyLayout,
+              bodyLayoutKey: liveBodyLayoutKey,
             })}
             {nextPage !== undefined ? renderPageCard({
               ...pageCardLayout,

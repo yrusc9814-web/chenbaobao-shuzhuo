@@ -21,13 +21,24 @@ import {
 } from '../sync';
 import type { CloudPackViewItem } from './types';
 
+/** 阅读进度百分比（0..100）：未达 100% 完读（`progress < 1`）绝不四舍五入为 100。 */
+export function formatReadingProgressPercent(progress: number): number {
+  if (!Number.isFinite(progress) || progress <= 0) {
+    return 0;
+  }
+  if (progress >= 1) {
+    return 100;
+  }
+  return Math.min(99, Math.round(progress * 100));
+}
+
 /** 生成一句话状态：纯题包看掌握题，有正文看阅读进度。 */
 function captionFor(book: LibraryBookSummary): string {
-  const percent = Math.round(book.progress * 100);
+  const percent = formatReadingProgressPercent(book.progress);
   if (book.chapterCount === 0 && book.questionCount > 0) {
     return `${book.masteredQuestionCount} / ${book.questionCount} 题已掌握`;
   }
-  if (percent >= 100) {
+  if (book.progress >= 1) {
     return '已读完';
   }
   if (percent <= 0) {
@@ -115,7 +126,7 @@ export function toVinylShelfBook(book: LibraryBookSummary): VinylShelfBook {
 
 /** 汇总 → 海报架 / 详单条目。 */
 export function toShelfMorphBook(book: LibraryBookSummary): ShelfMorphBook {
-  const percent = Math.round(book.progress * 100);
+  const percent = formatReadingProgressPercent(book.progress);
   // 四列海报架窄列专用文案：未读且有正文时给更短的一句，避免「共 N 章 · 尚未开读」被截断；
   // 其余状态（纯题包 / 已读 / 阅读中）回落完整 `caption`，详单与单书详情不受影响。
   const compactCaption =

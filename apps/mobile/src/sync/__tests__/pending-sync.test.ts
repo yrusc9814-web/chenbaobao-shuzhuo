@@ -322,6 +322,25 @@ describe('飞行模式打卡 → 恢复联网自动补传', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(syncCalls).toBe(2);
   });
+
+  it('A-02：syncOnce 返回 unauthorized 时触发 onUnauthorized 回调且不触发 onSynced', async () => {
+    const onSynced = vi.fn();
+    const onUnauthorized = vi.fn();
+    const scheduler = createPendingSyncScheduler({
+      hasPending: async () => true,
+      syncOnce: async () => ({ status: 'unauthorized', errorCode: 'auth.session_ended' }),
+      onSynced,
+      onUnauthorized,
+      setIntervalImpl: (() => 1 as unknown as ReturnType<typeof setInterval>) as unknown as typeof setInterval,
+      clearIntervalImpl: (() => undefined) as unknown as typeof clearInterval,
+    });
+
+    const result = await scheduler.triggerNow();
+    expect(result).toEqual({ status: 'unauthorized', errorCode: 'auth.session_ended' });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(onUnauthorized).toHaveBeenCalledWith({ status: 'unauthorized', errorCode: 'auth.session_ended' });
+    expect(onSynced).not.toHaveBeenCalled();
+  });
 });
 
 describe('今日页 / 书院页接线（防回归）', () => {

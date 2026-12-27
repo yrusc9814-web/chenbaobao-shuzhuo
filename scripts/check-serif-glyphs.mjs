@@ -2,9 +2,11 @@
 /**
  * Glint 字体字形覆盖检查（零第三方依赖）。
  *
- * 手写 SFNT / cmap 解析（Format 4 + Format 12），检查仓库真实文本中用到的每个
- * Unicode 码点在 apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 中都有实际字形
- * （glyphId > 0，指向 .notdef 不算收录）。
+ * 手写 SFNT / cmap 解析（Format 4 + Format 12），检查：
+ * 1. apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 覆盖全部 UI 文案、
+ *    内置示范书正文与 --extra-text（glyphId > 0，指向 .notdef 不算收录）；
+ * 2. apps/mobile/assets/fonts/GlintReaderKai-Regular.ttf 与
+ *    GlintReaderFangSong-Regular.ttf 覆盖内置示范书目录与 --extra-text。
  *
  * 用法：
  *   node scripts/check-serif-glyphs.mjs
@@ -19,7 +21,12 @@ import { fileURLToPath } from 'node:url';
 // 仓库根目录：基于脚本自身位置推导，不依赖 process.cwd()。
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const FONT_PATH = path.join(REPO_ROOT, 'apps', 'mobile', 'assets', 'fonts', 'GlintSerifSC-Regular.ttf');
+const FONTS_DIR = path.join(REPO_ROOT, 'apps', 'mobile', 'assets', 'fonts');
+const SERIF_FONT_PATH = path.join(FONTS_DIR, 'GlintSerifSC-Regular.ttf');
+const READER_FONTS = [
+  { name: '楷体子集', filePath: path.join(FONTS_DIR, 'GlintReaderKai-Regular.ttf') },
+  { name: '仿宋子集', filePath: path.join(FONTS_DIR, 'GlintReaderFangSong-Regular.ttf') },
+];
 
 // 固定扫描目录（必须存在）与可选示范书目录（存在才扫）。
 const FIXED_SCAN_DIRS = [
@@ -250,74 +257,107 @@ if (unknownArgs.length > 0) {
 // ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
-let fontBuf;
-try {
-  fontBuf = fs.readFileSync(FONT_PATH);
-} catch (err) {
-  fail(`无法读取字体 ${path.relative(REPO_ROOT, FONT_PATH)}：${err.message}`);
+function loadFontCodes(fontPath) {
+  let fontBuf;
+  try {
+    fontBuf = fs.readFileSync(fontPath);
+  } catch (err) {
+    fail(`无法读取字体 ${path.relative(REPO_ROOT, fontPath)}：${err.message}`);
+  }
+  return readCmapCodes(fontBuf);
 }
-const fontCodes = readCmapCodes(fontBuf);
+
+function scanMissingGlyphs(fontCodes, targetFiles, extraList) {
+  const missing = new Map(); // cp -> { rel, line, col, ch, count }
+  let totalChars = 0;
+
+  function checkContent(content, relPath) {
+    let line = 1;
+    let col = 0;
+    for (const ch of content) {
+      const cp = ch.codePointAt(0);
+      totalChars++;
+      if (cp === 0x0a) {
+        line++;
+        col = 0;
+        continue;
+      }
+      if (cp === 0x0d) continue; // CR 不占列，避免 CRLF 文件列号偏移。
+      col++;
+      if (isSkippedCodePoint(cp)) continue;
+      if (fontCodes.has(cp)) continue;
+      const existing = missing.get(cp);
+      if (existing) {
+        existing.count++;
+      } else {
+        missing.set(cp, { rel: relPath, line, col, ch, count: 1 });
+      }
+    }
+  }
+
+  for (const file of targetFiles) {
+    checkContent(readTextFile(file), path.relative(REPO_ROOT, file).split(path.sep).join('/'));
+  }
+
+  for (const text of extraList) {
+    checkContent(text, '<--extra-text>');
+  }
+
+  return { missing, totalChars };
+}
+
+function reportFontResult(fontPath, fontCodes, targetFiles, result) {
+  const relFont = path.relative(REPO_ROOT, fontPath);
+  if (result.missing.size > 0) {
+    const sorted = [...result.missing.entries()].sort((a, b) => a[0] - b[0]);
+    let occurrences = 0;
+    for (const [cp, info] of sorted) {
+      occurrences += info.count;
+      const where = info.rel === '<--extra-text>' ? info.rel : `${info.rel}:${info.line}:${info.col}`;
+      const shown = info.ch === '\n' ? '\\n' : info.ch;
+      console.log(`[缺字] ${relFont} ${where} '${shown}' ${formatCodePoint(cp)}`);
+    }
+    console.log(`\n共 ${sorted.length} 个缺失码点 / ${occurrences} 处出现；字体 ${relFont} 未覆盖上述字符。`);
+    return false;
+  }
+  console.log(
+    `[ok] 字体 ${relFont} cmap 收录 ${fontCodes.size} 个码点；扫描 ${targetFiles.length} 个文件、${result.totalChars} 个字符；缺失 0`,
+  );
+  return true;
+}
 
 // 1) 固定目录必须存在。
 for (const { dir } of FIXED_SCAN_DIRS) {
   if (!fs.existsSync(dir)) fail(`必需扫描目录不存在：${path.relative(REPO_ROOT, dir)}`);
 }
 
-const files = [];
-for (const { dir, exts } of FIXED_SCAN_DIRS) collectTextFiles(dir, exts, files);
+const fixedFiles = [];
+const optionalFiles = [];
+for (const { dir, exts } of FIXED_SCAN_DIRS) collectTextFiles(dir, exts, fixedFiles);
 for (const { dir, exts } of OPTIONAL_SCAN_DIRS) {
-  if (fs.existsSync(dir)) collectTextFiles(dir, exts, files);
+  if (fs.existsSync(dir)) collectTextFiles(dir, exts, optionalFiles);
 }
 
-const missing = new Map(); // cp -> { rel, line, col, ch, count }
-let totalChars = 0;
+const allSerifFiles = [...fixedFiles, ...optionalFiles];
+let allOk = true;
 
-function checkContent(content, relPath) {
-  let line = 1;
-  let col = 0;
-  for (const ch of content) {
-    const cp = ch.codePointAt(0);
-    totalChars++;
-    if (cp === 0x0a) {
-      line++;
-      col = 0;
-      continue;
-    }
-    if (cp === 0x0d) continue; // CR 不占列，避免 CRLF 文件列号偏移。
-    col++;
-    if (isSkippedCodePoint(cp)) continue;
-    if (fontCodes.has(cp)) continue;
-    const existing = missing.get(cp);
-    if (existing) {
-      existing.count++;
-    } else {
-      missing.set(cp, { rel: relPath, line, col, ch, count: 1 });
-    }
+// 2) 思源宋体全仓校验（保持既有行为 100% 不变）。
+const serifCodes = loadFontCodes(SERIF_FONT_PATH);
+const serifResult = scanMissingGlyphs(serifCodes, allSerifFiles, extraTexts);
+if (!reportFontResult(SERIF_FONT_PATH, serifCodes, allSerifFiles, serifResult)) {
+  allOk = false;
+}
+
+// 3) 阅读正文字体（楷体 / 仿宋）扫描内置示范书目录与 --extra-text。
+if (optionalFiles.length === 0 && extraTexts.length === 0) {
+  fail('内置示范书扫描目录缺失或为空（apps/mobile/assets/demo-books），阅读正文字体未扫描到任何文件');
+}
+for (const readerFont of READER_FONTS) {
+  const readerCodes = loadFontCodes(readerFont.filePath);
+  const readerResult = scanMissingGlyphs(readerCodes, optionalFiles, extraTexts);
+  if (!reportFontResult(readerFont.filePath, readerCodes, optionalFiles, readerResult)) {
+    allOk = false;
   }
 }
 
-for (const file of files) {
-  checkContent(readTextFile(file), path.relative(REPO_ROOT, file).split(path.sep).join('/'));
-}
-
-for (const text of extraTexts) {
-  checkContent(text, '<--extra-text>');
-}
-
-if (missing.size > 0) {
-  const sorted = [...missing.entries()].sort((a, b) => a[0] - b[0]);
-  let occurrences = 0;
-  for (const [cp, info] of sorted) {
-    occurrences += info.count;
-    const where = info.rel === '<--extra-text>' ? info.rel : `${info.rel}:${info.line}:${info.col}`;
-    const shown = info.ch === '\n' ? '\\n' : info.ch;
-    console.log(`[缺字] ${where} '${shown}' ${formatCodePoint(cp)}`);
-  }
-  console.log(`\n共 ${sorted.length} 个缺失码点 / ${occurrences} 处出现；字体 ${path.relative(REPO_ROOT, FONT_PATH)} 未覆盖上述字符。`);
-  process.exit(1);
-}
-
-console.log(
-  `[ok] 字体 cmap 收录 ${fontCodes.size} 个码点；扫描 ${files.length} 个文件、${totalChars} 个字符；缺失 0`,
-);
-process.exit(0);
+process.exit(allOk ? 0 : 1);

@@ -16,6 +16,10 @@ import {
 import { readSyncCursor } from '../db/app-meta';
 import type { SqliteDriver, SqliteTransactionExecutor } from '../db/driver';
 import { countPendingSyncOutbox } from '../db/outbox';
+import {
+  clearAllClubOverviewCache,
+  clearAllClubPeerHighlightsCache,
+} from './club-cache';
 
 /** 安全存储里的书院会话 Token 键名（仅允许 `[A-Za-z0-9._-]`）。 */
 export const CLUB_SESSION_TOKEN_SECRET = 'glint.club.session_token';
@@ -84,6 +88,43 @@ export interface ClubSyncStatus {
 const META_SERVER_URL = 'club_server_url';
 const META_MEMBER_PROFILE = 'club_member_profile';
 const META_BOOTSTRAP_STATE = 'club_bootstrap_state';
+
+const sessionEpochs = new WeakMap<SecretKeyValueStore, number>();
+const sessionTransitionQueues = new WeakMap<SecretKeyValueStore, Promise<void>>();
+
+/** 读取指定安全存储当前的单调书院会话代次（初始为 0）。 */
+export function readClubSessionEpoch(secretStore: SecretKeyValueStore): number {
+  return sessionEpochs.get(secretStore) ?? 0;
+}
+
+function bumpClubSessionEpoch(secretStore: SecretKeyValueStore): number {
+  const next = readClubSessionEpoch(secretStore) + 1;
+  sessionEpochs.set(secretStore, next);
+  return next;
+}
+
+/** 按 `SecretKeyValueStore` 串行化书院会话切换与失效清理。 */
+export async function runClubSessionTransition<T>(
+  secretStore: SecretKeyValueStore,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = sessionTransitionQueues.get(secretStore) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => gate);
+  sessionTransitionQueues.set(secretStore, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sessionTransitionQueues.get(secretStore) === tail) {
+      sessionTransitionQueues.delete(secretStore);
+    }
+  }
+}
 
 function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -284,59 +325,62 @@ export async function bindClubSession(
     clubName: input.member.clubName,
     expiresAtMs: input.member.expiresAtMs,
   };
-  // F-01 轻量防呆：在写安全存储之前先做身份预检，被拦截时零副作用。
-  const preexistingProfile = await readClubMemberProfile(driver);
-  const preexistingServerUrl = await readClubServerUrl(driver);
-  const accountChanged =
-    preexistingProfile !== null && preexistingProfile.memberId !== profile.memberId;
-  if (accountChanged && input.allowAccountSwitch !== true) {
-    throw new ClubAccountSwitchRequiredError(preexistingProfile.memberId, profile.memberId);
-  }
-  const serverChanged =
-    preexistingServerUrl !== null && preexistingServerUrl !== serverUrl;
-  const shouldResetCursorAndCache =
-    accountChanged || serverChanged || input.allowAccountSwitch === true;
-  const key = assertSecureStoreKey(CLUB_SESSION_TOKEN_SECRET);
-  let previousToken: string | null = null;
-  try {
-    previousToken = await secretStore.getSecret(key);
-  } catch {
-    previousToken = null;
-  }
-  await secretStore.setSecret(key, token);
-
-  try {
-    await driver.withTransaction(async (tx) => {
-      await writeMetaString(tx, META_SERVER_URL, serverUrl, nowMs);
-      await writeMetaString(tx, META_MEMBER_PROFILE, JSON.stringify(profile), nowMs);
-      if (shouldResetCursorAndCache) {
-        // 换服 / 显式确认换绑新成员：同一事务内清封印状态、归零同步游标并清书院缓存。
-        // 绝不删除本机书籍、章节、划线、错题或 sync_outbox / sync_acked_events 学习记录。
-        await tx.run('DELETE FROM app_meta WHERE key = ?', [META_BOOTSTRAP_STATE]);
-        await tx.run(
-          'INSERT INTO sync_cursor (id, last_server_seq, updated_at_ms) VALUES (1, 0, ?) '
-            + 'ON CONFLICT(id) DO UPDATE SET last_server_seq = 0, updated_at_ms = excluded.updated_at_ms',
-          [nowMs],
-        );
-        await tx.run('DELETE FROM club_overview_cache');
-        await tx.run('DELETE FROM club_peer_highlights_cache');
-        await tx.run('DELETE FROM sync_deferred_book_states');
-      }
-    });
-  } catch (error) {
-    // 元数据事务失败：尝试回滚安全存储里的 Token，再抛出原始错误。
-    try {
-      if (previousToken !== null && previousToken.length > 0) {
-        await secretStore.setSecret(key, previousToken);
-      } else {
-        await secretStore.deleteSecret(key);
-      }
-    } catch {
-      // 回滚失败：吞掉，保留原始错误。
+  // F-01 轻量防呆：在串行事务内先做身份预检，被拦截时零副作用、不推进代次。
+  return runClubSessionTransition(secretStore, async () => {
+    const preexistingProfile = await readClubMemberProfile(driver);
+    const preexistingServerUrl = await readClubServerUrl(driver);
+    const accountChanged =
+      preexistingProfile !== null && preexistingProfile.memberId !== profile.memberId;
+    if (accountChanged && input.allowAccountSwitch !== true) {
+      throw new ClubAccountSwitchRequiredError(preexistingProfile.memberId, profile.memberId);
     }
-    throw error;
-  }
-  return profile;
+    const serverChanged =
+      preexistingServerUrl !== null && preexistingServerUrl !== serverUrl;
+    const shouldResetCursorAndCache =
+      accountChanged || serverChanged || input.allowAccountSwitch === true;
+    const key = assertSecureStoreKey(CLUB_SESSION_TOKEN_SECRET);
+    let previousToken: string | null = null;
+    try {
+      previousToken = await secretStore.getSecret(key);
+    } catch {
+      previousToken = null;
+    }
+    await secretStore.setSecret(key, token);
+
+    try {
+      await driver.withTransaction(async (tx) => {
+        await writeMetaString(tx, META_SERVER_URL, serverUrl, nowMs);
+        await writeMetaString(tx, META_MEMBER_PROFILE, JSON.stringify(profile), nowMs);
+        if (shouldResetCursorAndCache) {
+          // 换服 / 显式确认换绑新成员：同一事务内清封印状态、归零同步游标并清书院缓存。
+          // 绝不删除本机书籍、章节、划线、错题或 sync_outbox / sync_acked_events 学习记录。
+          await tx.run('DELETE FROM app_meta WHERE key = ?', [META_BOOTSTRAP_STATE]);
+          await tx.run(
+            'INSERT INTO sync_cursor (id, last_server_seq, updated_at_ms) VALUES (1, 0, ?) '
+              + 'ON CONFLICT(id) DO UPDATE SET last_server_seq = 0, updated_at_ms = excluded.updated_at_ms',
+            [nowMs],
+          );
+          await tx.run('DELETE FROM club_overview_cache');
+          await tx.run('DELETE FROM club_peer_highlights_cache');
+          await tx.run('DELETE FROM sync_deferred_book_states');
+        }
+      });
+    } catch (error) {
+      // 元数据事务失败：尝试回滚安全存储里的 Token，再抛出原始错误。
+      try {
+        if (previousToken !== null && previousToken.length > 0) {
+          await secretStore.setSecret(key, previousToken);
+        } else {
+          await secretStore.deleteSecret(key);
+        }
+      } catch {
+        // 回滚失败：吞掉，保留原始错误。
+      }
+      throw error;
+    }
+    bumpClubSessionEpoch(secretStore);
+    return profile;
+  });
 }
 
 /**
@@ -348,7 +392,81 @@ export async function clearClubSessionToken(
   secretStore: SecretKeyValueStore,
 ): Promise<void> {
   const key = assertSecureStoreKey(CLUB_SESSION_TOKEN_SECRET);
-  await secretStore.deleteSecret(key);
+  await runClubSessionTransition(secretStore, async () => {
+    await secretStore.deleteSecret(key);
+    bumpClubSessionEpoch(secretStore);
+  });
+}
+
+/** 会话级鉴权失效目标。 */
+export interface ClubSessionInvalidationTarget {
+  readonly token: string;
+  readonly epoch?: number;
+  readonly clearToken?: boolean;
+}
+
+/** 会话级鉴权失效执行结果。 */
+export interface ClubSessionInvalidationResult {
+  readonly invalidated: boolean;
+  readonly tokenCleared: boolean;
+}
+
+/**
+ * 仅在当前仍为同一会话（代次与 Token 均匹配）时执行失效清理。
+ *
+ * 避免迟到的旧会话 401 / 403 / logoutAll 误删新绑定会话的 Token 与只读缓存；
+ * 清理范围仅限安全存储 Token 与两张书院只读缓存表，绝不触碰个人学习账本。
+ */
+export async function invalidateClubSessionIfCurrent(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  expected: ClubSessionInvalidationTarget,
+): Promise<ClubSessionInvalidationResult> {
+  const key = assertSecureStoreKey(CLUB_SESSION_TOKEN_SECRET);
+  return runClubSessionTransition(secretStore, async () => {
+    if (
+      expected.epoch !== undefined &&
+      readClubSessionEpoch(secretStore) !== expected.epoch
+    ) {
+      return { invalidated: false, tokenCleared: false };
+    }
+    let currentReadOk = false;
+    let currentToken: string | null = null;
+    try {
+      const currentRaw = await secretStore.getSecret(key);
+      currentReadOk = true;
+      currentToken =
+        typeof currentRaw === 'string' && currentRaw.trim().length > 0
+          ? currentRaw.trim()
+          : null;
+    } catch {
+      currentReadOk = false;
+    }
+    if (currentReadOk && currentToken !== expected.token) {
+      return { invalidated: false, tokenCleared: false };
+    }
+    let tokenCleared = false;
+    if (expected.clearToken !== false) {
+      bumpClubSessionEpoch(secretStore);
+      try {
+        await secretStore.deleteSecret(key);
+        tokenCleared = true;
+      } catch {
+        tokenCleared = false;
+      }
+    }
+    try {
+      await clearAllClubPeerHighlightsCache(driver);
+    } catch {
+      // 清理书院亲友划线缓存失败绝不抛、绝不动个人学习账本。
+    }
+    try {
+      await clearAllClubOverviewCache(driver);
+    } catch {
+      // 清理书院概览缓存失败绝不抛、绝不动个人学习账本。
+    }
+    return { invalidated: true, tokenCleared };
+  });
 }
 
 /**

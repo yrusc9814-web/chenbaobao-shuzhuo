@@ -1050,6 +1050,15 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
       const relocked = await loadReaderSession(manualDriver, BOOK_ID);
       expect(relocked?.preferences.paperTheme).toBe('white');
       expect(relocked?.hasPersistedPaperTheme).toBe(true);
+
+      // ⑧ 通过 reader-store 统一封装 saveReaderPaperThemeMode('follow_app') 恢复自动跟随
+      const { saveReaderPaperThemeMode } = await import('../reader-store');
+      await setReaderPreferences(manualDriver, { paperTheme: 'warm' }, 900);
+      expect((await loadReaderSession(manualDriver, BOOK_ID))?.hasPersistedPaperTheme).toBe(true);
+      await saveReaderPaperThemeMode(manualDriver, 'follow_app', 1000);
+      const restored = await loadReaderSession(manualDriver, BOOK_ID);
+      expect(restored?.preferences.paperTheme).toBe('white');
+      expect(restored?.hasPersistedPaperTheme).toBe(false);
     } finally {
       await manualDriver.close();
     }

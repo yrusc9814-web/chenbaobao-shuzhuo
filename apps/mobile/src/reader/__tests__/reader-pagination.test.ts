@@ -752,6 +752,7 @@ describe('resolvePageTurnTarget：跨章边界', () => {
 describe('buildPaginationCacheKey', () => {
   const base: Parameters<typeof buildPaginationCacheKey>[0] = {
     bookId: 'book-1',
+    chapterId: 'ch-1',
     chapterContentHash: 'hash-a',
     viewportWidth: 390,
     viewportHeight: 844,
@@ -767,6 +768,7 @@ describe('buildPaginationCacheKey', () => {
     const baseKey = buildPaginationCacheKey(base);
     const variants: (typeof base)[] = [
       { ...base, bookId: 'book-2' },
+      { ...base, chapterId: 'ch-2' },
       { ...base, chapterContentHash: 'hash-b' },
       { ...base, viewportWidth: 391 },
       { ...base, viewportHeight: 845 },
@@ -780,6 +782,12 @@ describe('buildPaginationCacheKey', () => {
     for (const variant of variants) {
       expect(buildPaginationCacheKey(variant)).not.toBe(baseKey);
     }
+  });
+
+  it('B-03：同书同内容哈希但 chapterId 不同的章节生成不同缓存键', () => {
+    const chA = buildPaginationCacheKey({ ...base, chapterId: 'ch-a' });
+    const chB = buildPaginationCacheKey({ ...base, chapterId: 'ch-b' });
+    expect(chA).not.toBe(chB);
   });
 
   it('微小浮点抖动归一化后键稳定', () => {

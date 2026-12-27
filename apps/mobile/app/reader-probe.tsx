@@ -30,7 +30,7 @@ import {
   makeImageFromView,
   type SkImage,
 } from '@shopify/react-native-skia';
-import { Link } from 'expo-router';
+import { Link, Redirect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -234,6 +234,13 @@ interface CrossfadeOverlayState {
 }
 
 export default function ReaderProbeScreen(): React.JSX.Element {
+  if (!__DEV__) {
+    return <Redirect href="/" />;
+  }
+  return <ReaderProbeScreenContent />;
+}
+
+function ReaderProbeScreenContent(): React.JSX.Element {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();

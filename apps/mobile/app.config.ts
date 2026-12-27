@@ -32,6 +32,10 @@ const config: ExpoConfig = {
         image: './assets/splash-icon.png',
         backgroundColor: '#F7F4EC',
         imageWidth: 200,
+        dark: {
+          image: './assets/splash-icon.png',
+          backgroundColor: '#08241B',
+        },
       },
     ],
     /*

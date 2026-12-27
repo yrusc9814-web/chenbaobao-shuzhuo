@@ -59,6 +59,7 @@ export interface ReaderPage {
 /** 分页缓存键入参（全部影响布局的字段都要参与）。 */
 export interface PaginationCacheKeyInput {
   readonly bookId: string;
+  readonly chapterId?: string;
   readonly chapterContentHash: string;
   readonly viewportWidth: number;
   readonly viewportHeight: number;
@@ -114,6 +115,7 @@ export function buildPaginationCacheKey(input: PaginationCacheKeyInput): string 
     Number.isFinite(value) ? Math.round(value * 100) / 100 : 'NaN';
   return JSON.stringify([
     input.bookId,
+    input.chapterId ?? '',
     input.chapterContentHash,
     num(input.viewportWidth),
     num(input.viewportHeight),

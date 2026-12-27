@@ -554,7 +554,13 @@ export function Vinyl3dPerspectiveShelf({
 
   const focusedIndex = clamp(windowCenterIndex, 0, maxIndex);
   const focusedBook = books[focusedIndex];
-  const percent = Math.round((focusedBook?.progress ?? 0) * 100);
+  const focusedProgress = focusedBook?.progress ?? 0;
+  const percent =
+    !Number.isFinite(focusedProgress) || focusedProgress <= 0
+      ? 0
+      : focusedProgress >= 1
+        ? 100
+        : Math.min(99, Math.round(focusedProgress * 100));
   const positionLabel =
     bookCount === 0 ? '暂无藏书' : `第 ${focusedIndex + 1} / ${bookCount} 册`;
   const titleColor = felt ? colors.onBaize : colors.ink;

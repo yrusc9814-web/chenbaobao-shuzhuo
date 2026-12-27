@@ -13,9 +13,12 @@
  *    - apps/mobile 与 apps/cloud 源码目录不得出现文件名含 scoring 的
  *      .ts/.tsx/.js/.jsx/.mjs 文件；
  *    - 不得重复定义积分规则标识符（import 引用 @glint/core 不算违规）。
- * D. 中文衬线字体子集：
- *    - apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 必须存在；
- *    - 字节数必须落在 1,000,000–4,500,000 之间。
+ * D. 中文字体子集（构建期产物）：
+ *    - apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 必须存在，
+ *      字节数必须落在 1,000,000–4,500,000 之间；
+ *    - apps/mobile/assets/fonts/GlintReaderKai-Regular.ttf 与
+ *      GlintReaderFangSong-Regular.ttf 必须存在，
+ *      字节数必须落在 1,000,000–5,000,000 之间（实测楷体 3,498,892 B，仿宋 4,493,892 B）。
  */
 
 import fs from 'node:fs';
@@ -208,25 +211,49 @@ for (const v of defViolations) {
 }
 
 // ---------------------------------------------------------------------------
-// D. 中文衬线字体子集（构建期产物）
+// D. 中文字体子集（构建期产物）
 // ---------------------------------------------------------------------------
-const SERIF_FONT_PATH = path.join(REPO_ROOT, 'apps', 'mobile', 'assets', 'fonts', 'GlintSerifSC-Regular.ttf');
-const SERIF_FONT_MIN_BYTES = 1_000_000;
-const SERIF_FONT_MAX_BYTES = 4_500_000;
+const FONTS_DIR = path.join(REPO_ROOT, 'apps', 'mobile', 'assets', 'fonts');
+const FONT_GUARDS = [
+  {
+    fileName: 'GlintSerifSC-Regular.ttf',
+    minBytes: 1_000_000,
+    maxBytes: 4_500_000,
+    rebuildCmd: 'python scripts/build-serif-subset.py',
+  },
+  // 阅读正文字体实测体积：楷体 3,498,892 字节，仿宋 4,493,892 字节（距 4.5 MB 仅差 6 KB），
+  // 上限设为 5,000,000 字节以留出小幅子集增量余量，同时拦截误打全量字库回退。
+  {
+    fileName: 'GlintReaderKai-Regular.ttf',
+    minBytes: 1_000_000,
+    maxBytes: 5_000_000,
+    rebuildCmd: 'python scripts/build-reader-font-subsets.py',
+  },
+  {
+    fileName: 'GlintReaderFangSong-Regular.ttf',
+    minBytes: 1_000_000,
+    maxBytes: 5_000_000,
+    rebuildCmd: 'python scripts/build-reader-font-subsets.py',
+  },
+];
 
-try {
-  const stat = fs.statSync(SERIF_FONT_PATH);
-  if (stat.size <= SERIF_FONT_MIN_BYTES || stat.size >= SERIF_FONT_MAX_BYTES) {
+for (const guard of FONT_GUARDS) {
+  const fontPath = path.join(FONTS_DIR, guard.fileName);
+  const relFontPath = `apps/mobile/assets/fonts/${guard.fileName}`;
+  try {
+    const stat = fs.statSync(fontPath);
+    if (stat.size <= guard.minBytes || stat.size >= guard.maxBytes) {
+      reportViolation(
+        `${relFontPath} 大小为 ${stat.size.toLocaleString('en-US')} 字节，必须落在 ${guard.minBytes.toLocaleString('en-US')}–${guard.maxBytes.toLocaleString('en-US')} 字节（不含边界）之间；请重跑 ${guard.rebuildCmd}。`,
+      );
+    } else {
+      reportOk(`${relFontPath} 存在，大小 ${stat.size} 字节`);
+    }
+  } catch (err) {
     reportViolation(
-      `apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 大小为 ${stat.size.toLocaleString('en-US')} 字节，必须落在 ${SERIF_FONT_MIN_BYTES.toLocaleString('en-US')}–${SERIF_FONT_MAX_BYTES.toLocaleString('en-US')} 字节（不含边界）之间；请重跑 python scripts/build-serif-subset.py。`,
+      `缺少 ${relFontPath}（或无法读取：${err.message}）；请运行 ${guard.rebuildCmd} 生成子集。`,
     );
-  } else {
-    reportOk(`apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 存在，大小 ${stat.size} 字节`);
   }
-} catch (err) {
-  reportViolation(
-    `缺少 apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf（或无法读取：${err.message}）；请运行 python scripts/build-serif-subset.py 生成子集。`,
-  );
 }
 
 // ---------------------------------------------------------------------------

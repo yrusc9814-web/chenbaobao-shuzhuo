@@ -52,12 +52,22 @@ import {
   type PendingSyncScheduler,
 } from '../sync/pending-sync';
 import type {
+  ClubApiError,
   ClubFeedItem,
   ClubLeaderboardEntry,
   ClubOverviewData,
   CloudPackManifestEntry,
   SprintCurrentResponse,
 } from '../sync';
+
+function isClubAuthInvalidError(err: ClubApiError): boolean {
+  return (
+    err.kind === 'unauthorized' ||
+    err.kind === 'not_bound' ||
+    err.errorCode === 'auth.not_bound' ||
+    err.errorCode === 'club.not_bound'
+  );
+}
 
 /** 取驱动：优先单例，否则触发一次初始化。 */
 export async function resolveClubDriver(): Promise<SqliteDriver | null> {
@@ -146,6 +156,10 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     ReadonlyMap<string, { readonly liked: boolean; readonly likeCount: number }>
   >(new Map());
   const unreadAnnouncedRef = useRef<string>('');
+  /** 鉴权代次：登出 / 401 / 未绑定时自增，防止并发缓存读或在途响应回填旧态。 */
+  const authGenerationRef = useRef(0);
+  /** 刷新序号：确保重叠的 `refreshAll` 仅最新一次可落盘视图状态。 */
+  const refreshSeqRef = useRef(0);
   /** 冲榜倒计时权威基准（服务端 serverNowMs + 本机单调时钟锚点）。 */
   const [sprintRemainingSeconds, setSprintRemainingSeconds] = useState(0);
   const sprintClockRef = useRef<{
@@ -245,14 +259,27 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
           return;
         }
         const isBound = status.configured && status.hasToken && status.member !== null;
+        const dates = await readLocalCheckinDates(driver);
+        if (cancelled) {
+          return;
+        }
         setBound(isBound);
         setSelfMemberId(status.member?.memberId ?? '');
         setSelfRole(status.member?.role ?? 'member');
-        setCheckinDates(await readLocalCheckinDates(driver));
+        setCheckinDates(dates);
         if (!isBound) {
+          authGenerationRef.current += 1;
+          unreadAnnouncedRef.current = '';
           // 未绑定：清掉可能残留的旧身份展示状态。
           setOverview(null);
+          setOverviewLoading(false);
           setSprint(null);
+          setLikeOverrides(new Map());
+          setCloudPacks([]);
+          setSprintPackChoice(null);
+          sprintClockRef.current = null;
+          setSprintRemainingSeconds(0);
+          setOffline(false);
           setOverviewFailure('none');
         }
       } catch {
@@ -266,26 +293,70 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     };
   }, [refreshToken]);
 
-  /** 离线秒读缓存：绑定后立即用最新缓存渲染一帧。 */
+  /** 清空书院页的成员会话展示态（未绑定 / 401 / 403 时立即执行）。 */
+  const clearClubViewState = useCallback((): void => {
+    authGenerationRef.current += 1;
+    unreadAnnouncedRef.current = '';
+    setOverview(null);
+    setOverviewLoading(false);
+    setSprint(null);
+    setLikeOverrides(new Map());
+    setCloudPacks([]);
+    setSprintPackChoice(null);
+    sprintClockRef.current = null;
+    setSprintRemainingSeconds(0);
+    setOffline(false);
+    onClubUnreadChange(false);
+  }, [onClubUnreadChange]);
+
+  /** 离线秒读缓存：绑定且持有有效 Token 后才用最新缓存渲染一帧。 */
   const loadCacheFirst = useCallback(async (): Promise<void> => {
     const driver = await resolveClubDriver();
     if (driver === null) {
       return;
     }
+    const generation = authGenerationRef.current;
     try {
+      const status = await readClubSyncStatus(driver, expoSecureSecretStore);
+      if (
+        !status.configured ||
+        !status.hasToken ||
+        status.member === null
+      ) {
+        if (mountedRef.current && authGenerationRef.current === generation) {
+          clearClubViewState();
+        }
+        return;
+      }
+      if (!mountedRef.current || authGenerationRef.current !== generation) {
+        return;
+      }
       // `club_overview_cache` 以上海自然周的周一（week_start）为主键。
       const weekStart = toShanghaiWeekStart(toShanghaiDate(Date.now()));
       const cached = await readClubOverviewCache(driver, weekStart);
-      if (cached !== null && mountedRef.current) {
-        const data = cached as unknown as ClubOverviewData;
-        if (Array.isArray(data.leaderboard) && Array.isArray(data.feed)) {
-          setOverview((previous) => previous ?? data);
-        }
+      if (cached === null || !mountedRef.current || authGenerationRef.current !== generation) {
+        return;
+      }
+      const latestStatus = await readClubSyncStatus(driver, expoSecureSecretStore);
+      if (
+        !latestStatus.configured ||
+        !latestStatus.hasToken ||
+        latestStatus.member === null ||
+        latestStatus.member.memberId !== status.member.memberId ||
+        latestStatus.serverUrl !== status.serverUrl ||
+        !mountedRef.current ||
+        authGenerationRef.current !== generation
+      ) {
+        return;
+      }
+      const data = cached as unknown as ClubOverviewData;
+      if (Array.isArray(data.leaderboard) && Array.isArray(data.feed)) {
+        setOverview((previous) => previous ?? data);
       }
     } catch {
       // 忽略缓存读失败。
     }
-  }, []);
+  }, [clearClubViewState]);
 
   /** 在线同步刷新：总览 + 冲榜赛 + 云书包（院长发起冲榜用）。 */
   const refreshAll = useCallback(async (): Promise<ClubRefreshOutcome> => {
@@ -293,73 +364,139 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     if (driver === null || !mountedRef.current) {
       return { failure: 'error' };
     }
+    const generation = authGenerationRef.current;
+    const requestSeq = ++refreshSeqRef.current;
+    const isCurrent = (): boolean =>
+      mountedRef.current &&
+      authGenerationRef.current === generation &&
+      refreshSeqRef.current === requestSeq;
     let fetchFailure: ClubOverviewFetchFailure = 'error';
     setOverviewLoading(true);
     try {
       // 离线打卡 / 待确认事件：刷新总览前先补传，书院的「我的本周总分」才能立刻对上。
+      let syncUnauthorized = false;
       try {
         if ((await countPendingSyncOutbox(driver)) > 0) {
-          await flushPendingSyncOnce(driver, expoSecureSecretStore);
+          const flushed = await flushPendingSyncOnce(driver, expoSecureSecretStore);
+          syncUnauthorized = flushed.status === 'unauthorized';
         }
       } catch {
         // 补传失败（离线）不阻塞总览拉取。
       }
+      if (!isCurrent()) {
+        return { failure: 'unauthorized' };
+      }
       const result = await fetchClubOverview(driver, expoSecureSecretStore);
-      if (mountedRef.current) {
+      const isAuthInvalidResult =
+        (!result.ok && isClubAuthInvalidError(result)) || syncUnauthorized;
+      const isForbiddenResult =
+        !result.ok && result.kind === 'http' && result.status === 403;
+      if (!mountedRef.current) {
         if (result.ok) {
-          setOverview(result.data);
-          setLikeOverrides(new Map());
-          // `source === 'cache'` 说明在线拉取失败、回退到了上次缓存。
-          setOffline(result.source === 'cache');
-          fetchFailure = result.source === 'cache' ? 'offline' : 'none';
-          setOverviewFailure(result.source === 'cache' ? 'offline' : 'none');
-          // UX-04：在线总览已把本人最新 role 写回本地，这里同步刷新 UI 角色。
-          if (result.selfRole !== null && result.selfRole.length > 0) {
-            setSelfRole(result.selfRole);
-          }
-        } else if (result.kind === 'network' || result.kind === 'timeout') {
-          setOffline(true);
-          fetchFailure = 'offline';
-          setOverviewFailure('offline');
-        } else if (result.kind === 'unauthorized') {
-          setOffline(false);
-          fetchFailure = 'unauthorized';
-          setOverviewFailure('unauthorized');
-        } else {
-          // 5xx / 非法响应等服务端异常：与离线区分，避免空态伪装成 0 人 0 分。
-          setOffline(false);
-          fetchFailure = 'error';
-          setOverviewFailure('server');
+          return { failure: result.source === 'cache' ? 'offline' : 'none' };
         }
-      } else if (result.ok) {
+        if (isAuthInvalidResult) {
+          return { failure: 'unauthorized' };
+        }
+        if (result.kind === 'network' || result.kind === 'timeout') {
+          return { failure: 'offline' };
+        }
+        return { failure: 'error' };
+      }
+      if (!isCurrent()) {
+        return { failure: 'unauthorized' };
+      }
+      if (result.ok && !syncUnauthorized) {
+        setOverview(result.data);
+        setLikeOverrides(new Map());
+        // `source === 'cache'` 说明在线拉取失败、回退到了上次缓存。
+        setOffline(result.source === 'cache');
         fetchFailure = result.source === 'cache' ? 'offline' : 'none';
-      } else if (result.kind === 'network' || result.kind === 'timeout') {
-        fetchFailure = 'offline';
-      } else if (result.kind === 'unauthorized') {
+        setOverviewFailure(result.source === 'cache' ? 'offline' : 'none');
+        // UX-04：在线总览已把本人最新 role 写回本地，这里同步刷新 UI 角色。
+        if (result.selfRole !== null && result.selfRole.length > 0) {
+          setSelfRole(result.selfRole);
+        }
+      } else if (isAuthInvalidResult) {
+        clearClubViewState();
+        const afterClearGen = authGenerationRef.current;
         fetchFailure = 'unauthorized';
+        setOverviewFailure('unauthorized');
+        const status = await readClubSyncStatus(driver, expoSecureSecretStore);
+        const dates = await readLocalCheckinDates(driver);
+        if (mountedRef.current && authGenerationRef.current === afterClearGen) {
+          setSelfRole(status.member?.role ?? 'member');
+          if (status.member === null) {
+            setBound(false);
+          }
+          setCheckinDates(dates);
+        }
+        return { failure: fetchFailure };
+      } else if (isForbiddenResult) {
+        clearClubViewState();
+        const afterClearGen = authGenerationRef.current;
+        fetchFailure = 'error';
+        setOverviewFailure('server');
+        const status = await readClubSyncStatus(driver, expoSecureSecretStore);
+        const dates = await readLocalCheckinDates(driver);
+        if (mountedRef.current && authGenerationRef.current === afterClearGen) {
+          setSelfRole(status.member?.role ?? 'member');
+          setCheckinDates(dates);
+        }
+        return { failure: fetchFailure };
+      } else if (!result.ok && (result.kind === 'network' || result.kind === 'timeout')) {
+        setOffline(true);
+        fetchFailure = 'offline';
+        setOverviewFailure('offline');
+      } else {
+        // 5xx / 非法响应等服务端异常：与离线区分，避免空态伪装成 0 人 0 分。
+        setOffline(false);
+        fetchFailure = 'error';
+        setOverviewFailure('server');
       }
       const sprintResult = await fetchCurrentSprint(driver, expoSecureSecretStore);
-      if (mountedRef.current && sprintResult.ok) {
+      if (!isCurrent()) {
+        return { failure: fetchFailure };
+      }
+      if (sprintResult.ok) {
         setSprint(sprintResult.data);
         anchorSprintClock(sprintResult.data);
+      } else if (isClubAuthInvalidError(sprintResult)) {
+        clearClubViewState();
+        fetchFailure = 'unauthorized';
+        setOverviewFailure('unauthorized');
+        return { failure: fetchFailure };
       }
-      if (mountedRef.current) {
-        const status = await readClubSyncStatus(driver, expoSecureSecretStore);
-        const latestRole = status.member?.role ?? 'member';
-        setSelfRole(latestRole);
-        if (latestRole === 'admin') {
-          const manifest = await fetchCloudPackManifest(driver, expoSecureSecretStore);
-          if (mountedRef.current && manifest.ok) {
-            setCloudPacks(manifest.manifest.packs);
-          }
-        } else {
-          // 旧院长被移交后同步降级：清掉院长专属的云端书包选择。
-          setCloudPacks([]);
+      const status = await readClubSyncStatus(driver, expoSecureSecretStore);
+      if (!isCurrent()) {
+        return { failure: fetchFailure };
+      }
+      const latestRole = status.member?.role ?? 'member';
+      setSelfRole(latestRole);
+      if (latestRole === 'admin') {
+        const manifest = await fetchCloudPackManifest(driver, expoSecureSecretStore);
+        if (!isCurrent()) {
+          return { failure: fetchFailure };
         }
-        setCheckinDates(await readLocalCheckinDates(driver));
+        if (manifest.ok) {
+          setCloudPacks(manifest.manifest.packs);
+        } else if (isClubAuthInvalidError(manifest)) {
+          clearClubViewState();
+          fetchFailure = 'unauthorized';
+          setOverviewFailure('unauthorized');
+          return { failure: fetchFailure };
+        }
+      } else {
+        // 旧院长被移交后同步降级：清掉院长专属的云端书包选择。
+        setCloudPacks([]);
       }
+      const dates = await readLocalCheckinDates(driver);
+      if (!isCurrent()) {
+        return { failure: fetchFailure };
+      }
+      setCheckinDates(dates);
       // 有未读拍一拍：点亮底栏未读点 + 弹胶囊 + 已读消点。
-      if (mountedRef.current && result.ok) {
+      if (isCurrent() && result.ok) {
         const data = result.data;
         if (data.unreadPokeCount > 0 && active) {
           const first = data.unreadPokes[0];
@@ -384,7 +521,16 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
             expoSecureSecretStore,
             maxCreatedAt > 0 ? maxCreatedAt : undefined,
           );
-          if (marked.ok && mountedRef.current) {
+          if (!isCurrent()) {
+            return { failure: fetchFailure };
+          }
+          if (!marked.ok && isClubAuthInvalidError(marked)) {
+            clearClubViewState();
+            fetchFailure = 'unauthorized';
+            setOverviewFailure('unauthorized');
+            return { failure: fetchFailure };
+          }
+          if (marked.ok) {
             onClubUnreadChange(false);
           }
         } else if (data.unreadPokeCount === 0) {
@@ -393,18 +539,18 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       }
     } catch {
       // 离线 / 异常：保留缓存帧，绝不崩页。
-      fetchFailure = 'offline';
-      if (mountedRef.current) {
+      if (isCurrent()) {
+        fetchFailure = 'offline';
         setOffline(true);
         setOverviewFailure('offline');
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && refreshSeqRef.current === requestSeq) {
         setOverviewLoading(false);
       }
     }
     return { failure: fetchFailure };
-  }, [active, onClubUnreadChange]);
+  }, [active, anchorSprintClock, clearClubViewState, onClubUnreadChange]);
 
   useEffect(() => {
     if (bound !== true) {
@@ -439,6 +585,19 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         onSynced: () => {
           void refreshAll();
         },
+        onUnauthorized: () => {
+          if (!mountedRef.current) {
+            return;
+          }
+          void (async () => {
+            const status = await readClubSyncStatus(driver, expoSecureSecretStore);
+            if (!mountedRef.current || status.hasToken) {
+              return;
+            }
+            clearClubViewState();
+            setOverviewFailure('unauthorized');
+          })();
+        },
       });
       scheduler = next;
       next.start();
@@ -447,7 +606,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       cancelled = true;
       scheduler?.stop();
     };
-  }, [active, bound, refreshAll]);
+  }, [active, bound, clearClubViewState, refreshAll]);
 
   /** 手动刷新：同步一轮 + 重拉总览 / 冲榜；按真实结果提示，绝不假报已同步。 */
   const handleManualRefresh = useCallback(async (): Promise<void> => {
@@ -478,11 +637,15 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     if (driver === null) {
       return;
     }
+    const generation = authGenerationRef.current;
     const result = await pokeClubMember(driver, expoSecureSecretStore, entry.memberId);
     if (!mountedRef.current) {
       return;
     }
     if (result.ok) {
+      if (authGenerationRef.current !== generation) {
+        return;
+      }
       setOverview((previous) =>
         previous === null
           ? previous
@@ -497,6 +660,9 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       return;
     }
     if (result.errorCode === 'club.poke_daily_limit') {
+      if (authGenerationRef.current !== generation) {
+        return;
+      }
       setOverview((previous) =>
         previous === null
           ? previous
@@ -510,8 +676,12 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       showPillToast({ message: '今天已经拍过这位书友啦，明天再来打招呼吧', kind: 'poke' });
       return;
     }
+    if (isClubAuthInvalidError(result) && authGenerationRef.current === generation) {
+      clearClubViewState();
+      setOverviewFailure('unauthorized');
+    }
     showPillToast({ message: describeClubApiError(result, Date.now()), kind: 'poke' });
-  }, []);
+  }, [clearClubViewState]);
 
   /** 点赞 / 取消点赞打卡墙某条。 */
   const handleToggleLike = useCallback(
@@ -520,6 +690,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       if (driver === null) {
         return;
       }
+      const generation = authGenerationRef.current;
       const result = await toggleClubCheckinLike(
         driver,
         expoSecureSecretStore,
@@ -530,6 +701,9 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         return;
       }
       if (result.ok) {
+        if (authGenerationRef.current !== generation) {
+          return;
+        }
         setLikeOverrides((previous) => {
           const next = new Map(previous);
           next.set(item.checkinId, {
@@ -539,10 +713,14 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
           return next;
         });
       } else {
+        if (isClubAuthInvalidError(result) && authGenerationRef.current === generation) {
+          clearClubViewState();
+          setOverviewFailure('unauthorized');
+        }
         showPillToast({ message: describeClubApiError(result, Date.now()), kind: 'poke' });
       }
     },
-    [],
+    [clearClubViewState],
   );
 
   const sprintPackSelection = useMemo(
@@ -564,9 +742,17 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     if (driver === null) {
       return;
     }
+    const generation = authGenerationRef.current;
     const manifest = await fetchCloudPackManifest(driver, expoSecureSecretStore);
     if (!manifest.ok) {
+      if (mountedRef.current && isClubAuthInvalidError(manifest) && authGenerationRef.current === generation) {
+        clearClubViewState();
+        setOverviewFailure('unauthorized');
+      }
       showPillToast({ message: describeClubApiError(manifest, Date.now()), kind: 'poke' });
+      return;
+    }
+    if (!mountedRef.current || authGenerationRef.current !== generation) {
       return;
     }
     const targetPack = resolveSprintCreatePack(
@@ -583,17 +769,28 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         packId: targetPack.packId,
         title: `周末答题赛 · ${targetPack.title}`,
       });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || authGenerationRef.current !== generation) {
         return;
       }
       if (created.ok) {
         showPillToast({ message: '周末答题赛已发起，书友可以来挑战了', kind: 'checkin' });
         const sprintResult = await fetchCurrentSprint(driver, expoSecureSecretStore);
-        if (mountedRef.current && sprintResult.ok) {
+        if (!mountedRef.current || authGenerationRef.current !== generation) {
+          return;
+        }
+        if (sprintResult.ok) {
           setSprint(sprintResult.data);
+        } else if (isClubAuthInvalidError(sprintResult)) {
+          clearClubViewState();
+          setOverviewFailure('unauthorized');
+          return;
         }
         onClubOverviewChanged?.();
       } else {
+        if (isClubAuthInvalidError(created)) {
+          clearClubViewState();
+          setOverviewFailure('unauthorized');
+        }
         showPillToast({ message: describeClubApiError(created, Date.now()), kind: 'poke' });
       }
     } finally {
@@ -601,7 +798,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         setCreatingSprint(false);
       }
     }
-  }, [creatingSprint, onClubOverviewChanged, sprintPackSelection.selectedPackId]);
+  }, [clearClubViewState, creatingSprint, onClubOverviewChanged, sprintPackSelection.selectedPackId]);
 
   const calendarModel = useMemo(() => buildCalendarModel(checkinDates, Date.now()), [checkinDates]);
 

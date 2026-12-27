@@ -8,9 +8,9 @@
  *    （assets/fonts/GlintSerifSC-Regular.ttf，约 3 MB），并保证 SplashScreen
  *    必定收起（字体失败 / 超时都走兜底，绝不卡死在启动页）；
  * 4. 台呢底色取当前主题 `colors.baize` 铺满全屏，状态栏图标用浅色；
- * 5. 首帧后 fire-and-forget 初始化本地 SQLite（WAL 建表 + install id +
- *    内置示范书包预置（《关键对话》））：绝不 await、绝不阻塞 SplashScreen 收起，
- *    失败只记录诊断快照，不白屏（VAN-239）。
+ *    启动页同时等待字体就绪与主题偏好 `hydrated`（含 4s/6s 兜底），避免深色冷启闪白；
+ * 5. 首帧后 fire-and-forget 触发本地 SQLite 单例引导（幂等，与 ThemeProvider 共享同一 Promise；
+ *    失败只记录诊断快照，不白屏，VAN-239）。
  */
 import 'react-native-gesture-handler';
 // 冷启动时间戳必须最先求值，因此紧随 polyfill 之后（ESM 按 import 顺序求值）。
@@ -50,12 +50,13 @@ export default function RootLayout(): React.JSX.Element {
 }
 
 function RootLayoutContent(): React.JSX.Element {
-  const { colors } = useTheme();
+  const { colors, hydrated: themeHydrated } = useTheme();
   const [fontsLoaded, fontError] = useFonts({
     [SERIF_FONT_FAMILY]: GlintSerifSC,
   });
   const [failsafeElapsed, setFailsafeElapsed] = useState(false);
   const hiddenRef = useRef(false);
+  const hidingRef = useRef(false);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -67,17 +68,23 @@ function RootLayoutContent(): React.JSX.Element {
   }, []);
 
   const hideSplashOnce = useCallback(() => {
-    if (hiddenRef.current) {
+    if (hiddenRef.current || hidingRef.current) {
       return;
     }
-    hiddenRef.current = true;
-    void SplashScreen.hideAsync().catch(() => {
-      // 隐藏失败不阻断渲染；原生侧会在下一帧自行处理。
-    });
+    hidingRef.current = true;
+    void SplashScreen.hideAsync()
+      .then(() => {
+        hiddenRef.current = true;
+        hidingRef.current = false;
+      })
+      .catch(() => {
+        hidingRef.current = false;
+      });
   }, []);
 
-  // 字体就绪、字体报错、或兜底超时，三者任一发生即收起启动页。
-  const shouldHide = fontsLoaded || fontError !== null || failsafeElapsed;
+  // 字体就绪（或报错）且主题偏好 hydrated 完成，或兜底超时，即收起启动页（防止深色冷启闪白）。
+  const shouldHide =
+    ((fontsLoaded || fontError !== null) && themeHydrated) || failsafeElapsed;
   useEffect(() => {
     if (shouldHide) {
       hideSplashOnce();

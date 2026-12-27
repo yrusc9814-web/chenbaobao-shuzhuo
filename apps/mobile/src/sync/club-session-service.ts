@@ -16,8 +16,10 @@ import {
   bindClubSession,
   clearClubSessionToken,
   ClubAccountSwitchRequiredError,
+  invalidateClubSessionIfCurrent,
   readClubMemberProfile,
   readClubServerUrl,
+  readClubSessionEpoch,
   readClubSessionToken,
   readClubSyncStatus,
   syncClubMemberProfileRole,
@@ -44,6 +46,7 @@ import {
   type TransferCodeResponse,
 } from './club-api-client';
 import {
+  clearAllClubOverviewCache,
   clearAllClubPeerHighlightsCache,
   readClubOverviewCache,
   readClubPeerHighlightsCache,
@@ -129,9 +132,15 @@ async function withAuthedClient<T>(
   driver: SqliteDriver,
   secretStore: SecretKeyValueStore,
   options: ClubServiceOptions | undefined,
-  run: (client: ClubApiClient, token: string, serverUrl: string) => Promise<ClubApiResult<T>>,
+  run: (
+    client: ClubApiClient,
+    token: string,
+    serverUrl: string,
+    epoch: number,
+  ) => Promise<ClubApiResult<T>>,
 ): Promise<ClubApiResult<T> | null> {
   const serverUrl = await readClubServerUrl(driver);
+  const epoch = readClubSessionEpoch(secretStore);
   const token = await readClubSessionToken(secretStore);
   if (serverUrl === null || token === null) {
     return null;
@@ -146,10 +155,13 @@ async function withAuthedClient<T>(
   } catch {
     return null;
   }
-  const result = await run(client, token, serverUrl);
+  const result = await run(client, token, serverUrl, epoch);
   if (!result.ok && result.kind === 'unauthorized') {
-    await tryClearClubSessionToken(secretStore);
-    await tryClearAllClubPeerHighlightsCache(driver);
+    await invalidateClubSessionIfCurrent(driver, secretStore, {
+      token,
+      epoch,
+      clearToken: true,
+    });
   }
   return result;
 }
@@ -167,6 +179,17 @@ async function tryClearClubSessionToken(secretStore: SecretKeyValueStore): Promi
 }
 
 /**
+ * 尝试清空书院概览缓存（异常吞掉、绝不动 SQLite 个人学习账本表）。
+ */
+async function tryClearAllClubOverviewCache(driver: SqliteDriver): Promise<void> {
+  try {
+    await clearAllClubOverviewCache(driver);
+  } catch {
+    // 清理缓存失败也绝不抛、绝不动 SQLite 个人学习账本表。
+  }
+}
+
+/**
  * 尝试清空书院亲友共享划线缓存（异常吞掉、绝不动 SQLite 个人学习账本表）。
  */
 async function tryClearAllClubPeerHighlightsCache(driver: SqliteDriver): Promise<void> {
@@ -175,6 +198,14 @@ async function tryClearAllClubPeerHighlightsCache(driver: SqliteDriver): Promise
   } catch {
     // 清理缓存失败也绝不抛、绝不动 SQLite 个人学习账本表。
   }
+}
+
+/**
+ * 尝试清空全部书院只读缓存（概览 + 亲友划线，互相独立容错）。
+ */
+async function tryClearAllClubCaches(driver: SqliteDriver): Promise<void> {
+  await tryClearAllClubPeerHighlightsCache(driver);
+  await tryClearAllClubOverviewCache(driver);
 }
 
 /** 绑定后立即同步一轮（SyncEngine 401 自清 Token）。 */
@@ -504,7 +535,7 @@ export async function logoutCurrentDevice(
   }
   // 清 Token 失败也绝不抛；但返回的 localTokenCleared 必须如实反映清理结果。
   const localTokenCleared = await tryClearClubSessionToken(secretStore);
-  await tryClearAllClubPeerHighlightsCache(driver);
+  await tryClearAllClubCaches(driver);
   return { ok: true, localTokenCleared, serverConfirmed };
 }
 
@@ -519,8 +550,10 @@ export async function logoutAllMyDevices(
   options?: ClubServiceOptions,
 ): Promise<LogoutOutcome> {
   const serverUrl = await readClubServerUrl(driver);
+  const epoch = readClubSessionEpoch(secretStore);
   const token = await readClubSessionToken(secretStore);
   if (serverUrl === null || token === null) {
+    await tryClearAllClubCaches(driver);
     return { ...notBoundError(), localTokenCleared: false };
   }
   let result: ClubApiResult<{ ok: true }>;
@@ -535,14 +568,20 @@ export async function logoutAllMyDevices(
     return { ...internalError('注销全部设备时遇到问题，请稍后重试'), localTokenCleared: false };
   }
   if (result.ok) {
-    const localTokenCleared = await tryClearClubSessionToken(secretStore);
-    await tryClearAllClubPeerHighlightsCache(driver);
-    return { ok: true, localTokenCleared, serverConfirmed: true };
+    const inv = await invalidateClubSessionIfCurrent(driver, secretStore, {
+      token,
+      epoch,
+      clearToken: true,
+    });
+    return { ok: true, localTokenCleared: inv.tokenCleared, serverConfirmed: true };
   }
   if (result.kind === 'unauthorized') {
-    const localTokenCleared = await tryClearClubSessionToken(secretStore);
-    await tryClearAllClubPeerHighlightsCache(driver);
-    return { ...result, localTokenCleared };
+    const inv = await invalidateClubSessionIfCurrent(driver, secretStore, {
+      token,
+      epoch,
+      clearToken: true,
+    });
+    return { ...result, localTokenCleared: inv.tokenCleared };
   }
   // network / timeout / http 等失败：不清 token（远端未确认吊销）。
   return { ...result, localTokenCleared: false };
@@ -740,17 +779,35 @@ async function syncSelfRoleFromLeaderboard(
   }
 }
 
-/** 读取当前周书院总览：在线写穿缓存，断网回退 `club_overview_cache`。 */
+/** 读取当前周书院总览：在线写穿缓存；仅成员有效时的断网 / 超时 / 5xx 回退 `club_overview_cache`。 */
 export async function fetchClubOverview(
   driver: SqliteDriver,
   secretStore: SecretKeyValueStore,
   options?: ClubServiceOptions & { readonly weekStart?: string },
 ): Promise<ClubOverviewOutcome | ClubApiError> {
   const weekStartInput = options?.weekStart;
-  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
-    client.clubOverview(token, weekStartInput),
-  );
-  if (outcome !== null && outcome.ok) {
+  let usedToken: string | null = null;
+  let usedEpoch = 0;
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token, _serverUrl, epoch) => {
+    usedToken = token;
+    usedEpoch = epoch;
+    return client.clubOverview(token, weekStartInput);
+  });
+  if (outcome === null) {
+    await tryClearAllClubCaches(driver);
+    return notBoundError();
+  }
+  if (outcome.ok) {
+    const latestEpoch = readClubSessionEpoch(secretStore);
+    let latestToken: string | null;
+    try {
+      latestToken = await readClubSessionToken(secretStore);
+    } catch {
+      latestToken = null;
+    }
+    if (latestEpoch !== usedEpoch || latestToken === null || latestToken !== usedToken) {
+      return notBoundError();
+    }
     const data = outcome.data;
     const nowMs = options?.now?.() ?? Date.now();
     // UX-04：每次在线拉到最新总览，都核对本人在 leaderboard 中的最新 role 并写回本地。
@@ -776,8 +833,35 @@ export async function fetchClubOverview(
     }
     return { ok: true, status: outcome.status, source: 'online', data, selfRole };
   }
-  // 在线失败：断网 / 超时 / 5xx 回退缓存（401 不回退）。
-  if (outcome !== null && outcome.kind !== 'network' && outcome.kind !== 'timeout' && outcome.kind !== 'http') {
+  if (outcome.kind === 'unauthorized') {
+    return outcome;
+  }
+  if (outcome.kind === 'http' && outcome.status === 401) {
+    if (usedToken !== null) {
+      await invalidateClubSessionIfCurrent(driver, secretStore, {
+        token: usedToken,
+        epoch: usedEpoch,
+        clearToken: true,
+      });
+    }
+    return outcome;
+  }
+  if (outcome.kind === 'http' && outcome.status === 403) {
+    if (usedToken !== null) {
+      await invalidateClubSessionIfCurrent(driver, secretStore, {
+        token: usedToken,
+        epoch: usedEpoch,
+        clearToken: false,
+      });
+    }
+    return outcome;
+  }
+  // 在线失败：仅断网 / 超时 / 5xx 回退缓存（4xx 不回退）。
+  const canFallbackToCache =
+    outcome.kind === 'network' ||
+    outcome.kind === 'timeout' ||
+    (outcome.kind === 'http' && outcome.status !== null && outcome.status >= 500);
+  if (!canFallbackToCache) {
     return outcome;
   }
   const cached = await readFallbackOverviewCache(driver, secretStore, weekStartInput);
@@ -790,10 +874,7 @@ export async function fetchClubOverview(
     }
     return { ok: true, status: 200, source: 'cache', data: cached, selfRole };
   }
-  if (outcome !== null) {
-    return outcome;
-  }
-  return notBoundError();
+  return outcome;
 }
 
 /** 刷新当前成员角色的结果（UX-04）。 */
@@ -849,7 +930,7 @@ async function readFallbackOverviewCache(
 ): Promise<ClubOverviewData | null> {
   try {
     const status = await readClubSyncStatus(driver, secretStore);
-    if (status.member === null) {
+    if (status.member === null || !status.hasToken) {
       return null;
     }
     const record = await readOverviewCacheByWeek(driver, weekStartInput);
@@ -952,22 +1033,25 @@ export async function fetchBookPeerHighlights(
   ClubApiResult<{ ok: true; packId: string; highlights: readonly ClubPeerHighlight[]; source: 'online' | 'cache' }>
 > {
   let usedToken: string | null = null;
-  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) => {
+  let usedEpoch = 0;
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token, _serverUrl, epoch) => {
     usedToken = token;
+    usedEpoch = epoch;
     return client.bookPeerHighlights(token, packId);
   });
   if (outcome === null) {
-    await tryClearAllClubPeerHighlightsCache(driver);
+    await tryClearAllClubCaches(driver);
     return notBoundError();
   }
   if (outcome.ok) {
+    const latestEpoch = readClubSessionEpoch(secretStore);
     let latestToken: string | null;
     try {
       latestToken = await readClubSessionToken(secretStore);
     } catch {
       latestToken = null;
     }
-    if (latestToken === null || latestToken !== usedToken) {
+    if (latestEpoch !== usedEpoch || latestToken === null || latestToken !== usedToken) {
       return notBoundError();
     }
     const highlights = outcome.data.highlights;
@@ -999,11 +1083,27 @@ export async function fetchBookPeerHighlights(
       data: { ok: true, packId: outcome.data.packId, highlights, source: 'online' },
     };
   }
-  if (
-    outcome.kind === 'unauthorized' ||
-    (outcome.kind === 'http' && (outcome.status === 401 || outcome.status === 403))
-  ) {
-    await tryClearAllClubPeerHighlightsCache(driver);
+  if (outcome.kind === 'unauthorized') {
+    return outcome;
+  }
+  if (outcome.kind === 'http' && outcome.status === 401) {
+    if (usedToken !== null) {
+      await invalidateClubSessionIfCurrent(driver, secretStore, {
+        token: usedToken,
+        epoch: usedEpoch,
+        clearToken: true,
+      });
+    }
+    return outcome;
+  }
+  if (outcome.kind === 'http' && outcome.status === 403) {
+    if (usedToken !== null) {
+      await invalidateClubSessionIfCurrent(driver, secretStore, {
+        token: usedToken,
+        epoch: usedEpoch,
+        clearToken: false,
+      });
+    }
     return outcome;
   }
   const canFallbackToCache =

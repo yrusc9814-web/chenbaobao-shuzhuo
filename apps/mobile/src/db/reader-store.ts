@@ -26,8 +26,10 @@ import {
   DEFAULT_READER_PREFERENCES,
   getReaderPreferences,
   readAppMeta,
+  setReaderPaperThemeMode,
   setReaderPreferences,
   type ReaderFontFamily,
+  type ReaderPaperThemeMode,
   type ReaderPreferences,
 } from './app-meta';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
@@ -466,6 +468,20 @@ export async function saveReaderPreferences(
   nowMs: number = Date.now(),
 ): Promise<ReaderPreferences> {
   return setReaderPreferences(driver, patch, nowMs);
+}
+
+/**
+ * 写出阅读器纸色协同模式（`follow_app` / `manual`）。
+ *
+ * 切回 `follow_app` 时同步清除旧的手动纸色键值，使浅色下回落纯白、
+ * 深色下自动跟随为夜读。
+ */
+export async function saveReaderPaperThemeMode(
+  driver: SqliteDriver,
+  mode: ReaderPaperThemeMode,
+  nowMs: number = Date.now(),
+): Promise<ReaderPaperThemeMode> {
+  return setReaderPaperThemeMode(driver, mode, nowMs);
 }
 
 /* ------------------------------------------------------------------ */

@@ -102,6 +102,7 @@ import {
   readDailyReadingState,
   recordActiveReadingTime,
   resetReaderProgress,
+  saveReaderPaperThemeMode,
   saveReaderProgress,
   saveReaderPreferences,
   type ReaderOpenMode,
@@ -601,6 +602,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       isAppDark,
     });
     const [paperKey, setPaperKey] = useState<ReaderPaperKey>(initialPaperKey);
+    const [followAppPaperTheme, setFollowAppPaperTheme] = useState<boolean>(
+      !initialHasManualPaperOverride,
+    );
     const [fontSize, setFontSize] = useState(() => clampReaderFontSize(session.preferences.fontSize));
     const [bodyFonts, setBodyFonts] = useState(INITIAL_READER_FONTS);
     /**
@@ -803,6 +807,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const paperKeyRef = useRef(initialPaperKey);
     /** 当前阅读器会话是否已由用户在 Aa 面板手动选择过纸色（手动锁定后不被全局深色覆盖）。 */
     const hasManualPaperOverrideRef = useRef(initialHasManualPaperOverride);
+    /** 跟随外观偏好写入失败时保留重试标记，避免下次点击被早退短路。 */
+    const followAppPersistPendingRef = useRef(false);
     const autoAppliedNightRef = useRef(
       !initialHasManualPaperOverride && isAppDark && initialPaperKey === 'night',
     );
@@ -1665,11 +1671,45 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const switchPaper = useCallback(
       (nextKey: ReaderPaperKey) => {
         hasManualPaperOverrideRef.current = true;
+        followAppPersistPendingRef.current = false;
         autoAppliedNightRef.current = false;
+        setFollowAppPaperTheme(false);
         applyPaperTheme(nextKey, { persist: true, animate: true });
       },
       [applyPaperTheme],
     );
+
+    const restoreFollowAppPaper = useCallback(() => {
+      const nextKey = resolveEffectiveReaderPaperTheme({
+        savedPaperTheme: 'white',
+        hasManualPaperOverride: false,
+        isAppDark,
+      });
+      if (
+        !hasManualPaperOverrideRef.current &&
+        paperKeyRef.current === nextKey &&
+        !followAppPersistPendingRef.current
+      ) {
+        return;
+      }
+      hasManualPaperOverrideRef.current = false;
+      autoAppliedNightRef.current = isAppDark && nextKey === 'night';
+      setFollowAppPaperTheme(true);
+      const driver = getMobileDatabase();
+      if (driver !== null) {
+        followAppPersistPendingRef.current = true;
+        void saveReaderPaperThemeMode(driver, 'follow_app')
+          .then(() => {
+            followAppPersistPendingRef.current = false;
+          })
+          .catch(() => {
+            // 偏好写入失败保留标记：下一次点击可重试落库。
+          });
+      } else {
+        followAppPersistPendingRef.current = true;
+      }
+      applyPaperTheme(nextKey, { persist: false, animate: true });
+    }, [applyPaperTheme, isAppDark]);
 
     // 运行中全局深浅色切换：未手动锁死纸色时支持浅切深与深切浅双向联动。
     useEffect(() => {
@@ -1677,7 +1717,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       prevAppDarkRef.current = isAppDark;
       const nextKey = resolvePaperThemeOnAppDarkChange({
         currentPaperTheme: paperKeyRef.current,
-        fallbackPaperTheme: session.preferences.paperTheme,
+        fallbackPaperTheme: hasManualPaperOverrideRef.current
+          ? session.preferences.paperTheme
+          : 'white',
         hasManualPaperOverride: hasManualPaperOverrideRef.current,
         autoAppliedNight: autoAppliedNightRef.current,
         prevIsDark,
@@ -3355,42 +3397,79 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               </PanelShell>
             ) : panel === 'appearance' ? (
               <PanelShell title="外观与纸色" theme={paperTheme} bottomInset={insets.bottom} scrollable>
-                <View style={styles.paperRow}>
-                  {PAPER_OPTIONS.map((option) => {
-                    const selected = option.key === paperKey;
-                    return (
-                      <Pressable
-                        key={option.key}
-                        onPress={() => {
-                          switchPaper(option.key);
+                <View style={styles.paperSection}>
+                  <View style={styles.paperHeading}>
+                    <SansText style={{ fontSize: 12.5, lineHeight: 17, color: paperTheme.ink2 }}>
+                      {followAppPaperTheme
+                        ? `护眼纸色 · 跟随${isAppDark ? '深色' : '浅色'}`
+                        : '护眼纸色'}
+                    </SansText>
+                    <Pressable
+                      onPress={restoreFollowAppPaper}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        followAppPaperTheme ? '跟随外观，当前已开启' : '恢复跟随全局外观'
+                      }
+                      accessibilityState={{ selected: followAppPaperTheme }}
+                      hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                      style={({ pressed }) => [
+                        styles.followAppPill,
+                        {
+                          borderColor: followAppPaperTheme ? paperTheme.ink : paperTheme.hairline,
+                          backgroundColor: followAppPaperTheme ? paperTheme.ink : 'transparent',
+                        },
+                        pressed ? styles.pressed : null,
+                      ]}
+                    >
+                      <SansText
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: followAppPaperTheme ? '600' : '400',
+                          color: followAppPaperTheme ? paperTheme.paper : paperTheme.ink2,
                         }}
-                        accessibilityRole="button"
-                        accessibilityLabel={`切换到${option.label}纸色`}
-                        accessibilityState={{ selected }}
-                        style={({ pressed }) => [styles.paperKey, pressed ? styles.pressed : null]}
                       >
-                        <View
-                          style={[
-                            styles.paperSwatch,
-                            {
-                              backgroundColor: readerPaperThemes[option.key].paper,
-                              borderColor: selected ? paperTheme.ink : paperTheme.hairline,
-                            },
-                          ]}
-                        />
-                        <SansText
-                          style={{
-                            fontSize: 12.5,
-                            lineHeight: 17,
-                            fontWeight: selected ? '600' : '400',
-                            color: selected ? paperTheme.ink : paperTheme.ink2,
+                        跟随外观
+                      </SansText>
+                    </Pressable>
+                  </View>
+                  <View style={styles.paperRow}>
+                    {PAPER_OPTIONS.map((option) => {
+                      const selected = option.key === paperKey;
+                      return (
+                        <Pressable
+                          key={option.key}
+                          onPress={() => {
+                            switchPaper(option.key);
                           }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`切换到${option.label}纸色`}
+                          accessibilityState={{ selected }}
+                          style={({ pressed }) => [styles.paperKey, pressed ? styles.pressed : null]}
                         >
-                          {option.label}
-                        </SansText>
-                      </Pressable>
-                    );
-                  })}
+                          <View
+                            style={[
+                              styles.paperSwatch,
+                              {
+                                backgroundColor: readerPaperThemes[option.key].paper,
+                                borderColor: selected ? paperTheme.ink : paperTheme.hairline,
+                              },
+                            ]}
+                          />
+                          <SansText
+                            style={{
+                              fontSize: 12.5,
+                              lineHeight: 17,
+                              fontWeight: selected ? '600' : '400',
+                              color: selected ? paperTheme.ink : paperTheme.ink2,
+                            }}
+                          >
+                            {option.label}
+                          </SansText>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 </View>
                 <View style={[styles.panelHairlineInner, { backgroundColor: paperTheme.hairline }]} />
                 <View style={styles.fontRow}>
@@ -3726,6 +3805,25 @@ const styles = StyleSheet.create({
     columnGap: 10,
     paddingHorizontal: 12,
     borderRadius: radii.well,
+  },
+  paperSection: {
+    rowGap: 10,
+  },
+  paperHeading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 10,
+    paddingHorizontal: 22,
+  },
+  followAppPill: {
+    minWidth: TOUCH,
+    minHeight: 32,
+    paddingHorizontal: 12,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   paperRow: {
     flexDirection: 'row',

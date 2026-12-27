@@ -308,6 +308,7 @@ export function ChapterPageMeasurer({
   const effectivePixelRatio = pixelRatio ?? 1;
   const cacheKey = buildPaginationCacheKey({
     bookId,
+    chapterId: chapter.id,
     chapterContentHash: chapter.contentHash,
     viewportWidth,
     viewportHeight,

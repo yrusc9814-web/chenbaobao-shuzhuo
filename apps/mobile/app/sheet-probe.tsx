@@ -15,7 +15,7 @@ import BottomSheet, {
   BottomSheetTextInput,
   type BottomSheetBackdropProps,
 } from '@gorhom/bottom-sheet';
-import { Link } from 'expo-router';
+import { Link, Redirect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -44,6 +44,13 @@ const CHAPTERS = PROBE_ARTICLE.sections.map((section, index) => ({
 }));
 
 export default function SheetProbeScreen(): React.JSX.Element {
+  if (!__DEV__) {
+    return <Redirect href="/" />;
+  }
+  return <SheetProbeScreenContent />;
+}
+
+function SheetProbeScreenContent(): React.JSX.Element {
   const { colors, isDark } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();

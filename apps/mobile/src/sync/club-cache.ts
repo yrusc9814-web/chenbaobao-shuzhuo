@@ -242,6 +242,11 @@ export async function readClubPeerHighlightsCache(
   }));
 }
 
+/** 清空全部周的书院概览缓存（鉴权失效 / 退出书院时调用；绝不触碰个人学习账本表）。 */
+export async function clearAllClubOverviewCache(driver: SqliteDriver): Promise<void> {
+  await driver.run('DELETE FROM club_overview_cache');
+}
+
 /** 清空全部书包的书院共享划线缓存（鉴权失效 / 退出书院时调用；绝不触碰个人学习账本表）。 */
 export async function clearAllClubPeerHighlightsCache(driver: SqliteDriver): Promise<void> {
   await driver.run('DELETE FROM club_peer_highlights_cache');

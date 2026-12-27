@@ -1139,6 +1139,42 @@ describe('VAN-247 / 主线推荐与本机同步状态', () => {
     }
   });
 
+  it('B-02：progress 为 1555/1556（< 1）时 progressPercent 钳在 99，不误报 100', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const bookId = 'book-almost-done';
+      await driver.run(
+        `INSERT INTO books (
+           id, pack_id, pack_version, source_type, kind, title, author, subtitle, summary,
+           cover_hue, cover_motif, chapter_count, question_count, card_count,
+           archived, imported_at_ms, updated_at_ms
+         ) VALUES (?, NULL, NULL, 'txt', 'literary', '近乎读完', '作者', NULL, NULL,
+           'cobalt', 'stacked_bars', 1, 0, 0, 0, 1000, 999999)`,
+        [bookId],
+      );
+      await driver.run(
+        `INSERT INTO chapters (
+           book_id, id, chapter_index, title, paragraphs_json, paragraph_count, char_count, content_hash, archived
+         ) VALUES (?, ?, 0, '第一章', '[]', 1556, 3000, 'hash-almost-done', 0)`,
+        [bookId, `${bookId}-ch-0`],
+      );
+      await driver.run(
+        `INSERT INTO reading_progress (
+           book_id, reset_epoch, furthest_reset_epoch, furthest_chapter_index,
+           furthest_paragraph_index, resume_reset_epoch, resume_chapter_index,
+           resume_paragraph_index, local_scroll_offset, updated_at_ms
+         ) VALUES (?, 0, 0, 0, 1554, 0, 0, 1554, 0, 999999)`,
+        [bookId],
+      );
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.recommendation?.bookId).toBe(bookId);
+      expect(snapshot.recommendation?.progress).toBeLessThan(1);
+      expect(snapshot.recommendation?.progressPercent).toBe(99);
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('readLocalSyncStatus 反映 outbox / ack / 设备 id', async () => {    const driver = await openDemoDriver();
     try {
       await driver.run(

@@ -35,6 +35,8 @@ export interface ThemeContextValue {
   readonly isDark: boolean;
   readonly colors: ThemeColors;
   readonly paperStatusBarStyle: 'light' | 'dark';
+  /** 首次从本地持久化完成读取（或失败降级完成）后为 true。 */
+  readonly hydrated: boolean;
   readonly setThemeMode: (nextMode: AppThemeMode) => void;
 }
 
@@ -44,6 +46,7 @@ const DEFAULT_THEME_CONTEXT_VALUE: ThemeContextValue = {
   isDark: false,
   colors: lightColors,
   paperStatusBarStyle: 'dark',
+  hydrated: true,
   setThemeMode: () => undefined,
 };
 
@@ -56,7 +59,7 @@ export interface ThemeProviderProps {
   readonly children: ReactNode;
 }
 
-/** 全局主题提供者：默认浅色，挂载后静默同步本地持久化设置。 */
+/** 全局主题提供者：默认浅色，挂载后异步读取本地持久化设置并通知 hydrated。 */
 export function ThemeProvider({
   initialMode,
   persistMode,
@@ -68,11 +71,13 @@ export function ThemeProvider({
       ? initialMode
       : DEFAULT_APP_THEME_MODE;
   const [themeMode, setThemeModeState] = useState<AppThemeMode>(safeInitialMode);
+  const [hydrated, setHydrated] = useState<boolean>(initialMode !== undefined);
   const userOverrodeRef = useRef(false);
   const writeSeqRef = useRef(0);
 
   useEffect(() => {
     if (initialMode !== undefined) {
+      setHydrated(true);
       return;
     }
     let cancelled = false;
@@ -90,6 +95,10 @@ export function ThemeProvider({
         setThemeModeState(savedMode);
       } catch {
         // 读取失败静默保持默认主题，绝不阻塞或崩溃首屏。
+      } finally {
+        if (!cancelled) {
+          setHydrated(true);
+        }
       }
     })();
     return () => {
@@ -101,6 +110,7 @@ export function ThemeProvider({
     (nextMode: AppThemeMode) => {
       const safeMode = isAppThemeMode(nextMode) ? nextMode : DEFAULT_APP_THEME_MODE;
       userOverrodeRef.current = true;
+      setHydrated(true);
       const seq = ++writeSeqRef.current;
       setThemeModeState(safeMode);
       if (persistMode !== undefined) {
@@ -142,9 +152,10 @@ export function ThemeProvider({
       isDark,
       colors: getThemeColors(resolvedScheme),
       paperStatusBarStyle: isDark ? 'light' : 'dark',
+      hydrated,
       setThemeMode,
     };
-  }, [themeMode, systemScheme, setThemeMode]);
+  }, [themeMode, systemScheme, hydrated, setThemeMode]);
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
@@ -152,4 +163,9 @@ export function ThemeProvider({
 /** 读取当前外观主题 Context（脱离 Provider 时安全回退至浅色默认值）。 */
 export function useTheme(): ThemeContextValue {
   return useContext(ThemeContext);
+}
+
+/** 读取主题偏好是否已完成首次本地持久化读取。 */
+export function useThemeHydrated(): boolean {
+  return useContext(ThemeContext).hydrated;
 }

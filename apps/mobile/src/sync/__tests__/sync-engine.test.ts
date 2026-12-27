@@ -40,7 +40,12 @@ import {
   readClubSessionToken,
   writeClubBootstrapState,
 } from '../club-config-store';
-import { readClubPeerHighlightsCache, readClubOverviewCache, saveClubOverviewCache } from '../club-cache';
+import {
+  readClubPeerHighlightsCache,
+  readClubOverviewCache,
+  saveClubOverviewCache,
+  saveClubPeerHighlightsCache,
+} from '../club-cache';
 import { SyncEngine } from '../sync-engine';
 import { FakeCloud, MemorySecretStore } from './helpers';
 
@@ -804,9 +809,14 @@ describe('⑥ 401 降级：仅清 SecureStore Token、SQLite 数据零丢失且�
       expect(await readClubSessionToken(secrets)).toBeNull();
       expect((await readClubMemberProfile(driver))?.memberId).toBe(MEMBER.memberId);
 
-      // 所有表行数不变（学习数据 / outbox / ack 零丢失）。
+      // 书院只读缓存（club_overview_cache / club_peer_highlights_cache）在 401 时必须清空；
+      // 其余所有表行数不变（学习数据 / outbox / ack 零丢失）。
       for (const { name } of tables) {
         const row = await driver.getFirst<{ n: number }>(`SELECT COUNT(*) AS n FROM "${name}"`);
+        if (name === 'club_overview_cache' || name === 'club_peer_highlights_cache') {
+          expect(row?.n ?? 0, `书院缓存表 ${name} 在 401 时应清空`).toBe(0);
+          continue;
+        }
         expect(row?.n ?? 0, `表 ${name} 行数被改动`).toBe(countsBefore.get(name));
       }
       // 全库扫描无明文 Token。
@@ -826,6 +836,78 @@ describe('⑥ 401 降级：仅清 SecureStore Token、SQLite 数据零丢失且�
       cloud.resetFaults();
       const after = await engine.syncNow();
       expect(after).toEqual({ status: 'not_configured' });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('A-01：SyncEngine 旧 Token 在途请求迟到返回 401，不清除新绑定会话 Token 与缓存', async () => {
+    const { driver, secrets, now } = await setupDevice();
+    try {
+      await sealBootstrap(driver, now);
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const ready = new Promise<void>((resolve) => { started = resolve; });
+
+      const engine = new SyncEngine({
+        driver,
+        secretStore: secrets,
+        fetchImpl: (async () => {
+          started();
+          await gate;
+          return new Response(JSON.stringify({ errorCode: 'auth.session_ended' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as unknown as typeof fetch,
+        now: () => now.value,
+      });
+
+      const pending = engine.syncNow();
+      await ready;
+
+      const nextToken = 'club-token-new-session-999999999999999999';
+      await bindClubSession(driver, secrets, {
+        serverUrl: 'https://club.example.com',
+        token: nextToken,
+        member: { ...MEMBER, clubName: '新院' },
+        nowMs: now.value + 1,
+      });
+      await saveClubOverviewCache(driver, {
+        weekStart: '2026-12-14',
+        clubName: '新院',
+        isFrozen: false,
+        serverNowMs: now.value + 1,
+        shanghaiDate: LOCAL_DATE,
+        leaderboard: [],
+        feed: [],
+        unreadPokes: [],
+        unreadPokeCount: 0,
+      });
+      await saveClubPeerHighlightsCache(driver, PACK_ID, [
+        {
+          packId: PACK_ID,
+          highlightId: 'hl-new',
+          memberId: 'peer-1',
+          displayName: '书友乙',
+          avatarHue: 180,
+          packVersion: 1,
+          chapterIndex: 0,
+          paragraphIndex: 0,
+          chapterContentHash: 'a'.repeat(64),
+          quote: '新会话缓存',
+          userNote: null,
+          updatedAtMs: now.value + 1,
+        },
+      ]);
+
+      release();
+      const result = await pending;
+      expect(result.status).toBe('unauthorized');
+      expect(await readClubSessionToken(secrets)).toBe(nextToken);
+      expect((await readClubOverviewCache(driver, '2026-12-14'))?.clubName).toBe('新院');
+      expect(await readClubPeerHighlightsCache(driver, PACK_ID)).toHaveLength(1);
     } finally {
       await driver.close();
     }

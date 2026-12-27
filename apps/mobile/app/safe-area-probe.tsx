@@ -11,7 +11,7 @@
  * 只作为数据可视化，不做控件填充。
  */
 import { useMemo } from 'react';
-import { Link } from 'expo-router';
+import { Link, Redirect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -25,6 +25,13 @@ interface InsetRow {
 }
 
 export default function SafeAreaProbeScreen(): React.JSX.Element {
+  if (!__DEV__) {
+    return <Redirect href="/" />;
+  }
+  return <SafeAreaProbeScreenContent />;
+}
+
+function SafeAreaProbeScreenContent(): React.JSX.Element {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();

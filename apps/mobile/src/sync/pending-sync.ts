@@ -32,6 +32,8 @@ export interface PendingSyncSchedulerOptions {
   readonly syncOnce: () => Promise<SyncNowResult>;
   /** 一轮同步 `status === 'synced'` 后回调（调用方据此刷新页面快照）。 */
   readonly onSynced?: (result: SyncNowResult) => void | Promise<void>;
+  /** 一轮同步 `status === 'unauthorized'` 后回调（调用方据此核对并清理失效视图态）。 */
+  readonly onUnauthorized?: (result: SyncNowResult) => void | Promise<void>;
   /** 轮询间隔（毫秒，默认 {@link DEFAULT_PENDING_SYNC_INTERVAL_MS}）。 */
   readonly intervalMs?: number;
   /** App 是否在前台；后台不发起同步。缺省视为始终前台。 */
@@ -91,6 +93,8 @@ export function createPendingSyncScheduler(
         const result = await options.syncOnce();
         if (result.status === 'synced') {
           await options.onSynced?.(result);
+        } else if (result.status === 'unauthorized') {
+          await options.onUnauthorized?.(result);
         }
         return result;
       } catch {
@@ -168,6 +172,7 @@ export interface DriverPendingSyncOptions extends ClubServiceOptions {
   readonly intervalMs?: number;
   readonly isActive?: () => boolean;
   readonly onSynced?: (result: SyncNowResult) => void | Promise<void>;
+  readonly onUnauthorized?: (result: SyncNowResult) => void | Promise<void>;
   readonly setIntervalImpl?: typeof setInterval;
   readonly clearIntervalImpl?: typeof clearInterval;
 }
@@ -187,6 +192,7 @@ export function createDriverPendingSyncScheduler(
     syncOnce: (): Promise<SyncNowResult> =>
       flushPendingSyncOnce(options.driver, options.secretStore, serviceOptions),
     ...(options.onSynced !== undefined ? { onSynced: options.onSynced } : {}),
+    ...(options.onUnauthorized !== undefined ? { onUnauthorized: options.onUnauthorized } : {}),
     ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
     ...(options.isActive !== undefined ? { isActive: options.isActive } : {}),
     ...(options.setIntervalImpl !== undefined ? { setIntervalImpl: options.setIntervalImpl } : {}),

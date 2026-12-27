@@ -51,10 +51,17 @@ All dimensions in the nine baseline sections below are iOS points (1pt = 1dp on 
 
 ### PO-1 · Android 中文字体覆盖策略与编译期禁粗体硬锁
 
-- **内嵌衬线字体**：UI 的衬线角色（屏幕标题、书名、人名、台呢上的大数字）内嵌 **思源宋体 Regular**（Source Han Serif SC Regular）动态子集，字库 = `GB2312 ~6700 常用汉字 ∪ 内置示范书全文字符`，体积约 **2.5–3.2 MB**。极少数生僻字回退系统字体；CI 必须跑**缺字检查**（扫描全部 UI 文案与内置示范书正文，发现子集外字符即失败）。
+- **内嵌衬线字体**：UI 的衬线角色（屏幕标题、书名、人名、台呢上的大数字）内嵌 **思源宋体 Regular**（Source Han Serif SC Regular）动态子集（`apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf`，实测 `3,408,928` B），字库 = `GB2312 ~6700 常用汉字 ∪ 内置示范书全文字符`。极少数生僻字回退系统字体；CI 通过 `scripts/check-serif-glyphs.mjs` 跑全仓缺字检查（扫描全部 UI 文案与内置示范书正文，发现子集外字符即失败）。
+- **阅读器正文多字体支持（`VAN-319`）**：阅读器正文支持以下字体档位，默认仍为系统无衬线：
+  - **系统无衬线（`system`）**：默认选项，使用 Android 系统默认无衬线字体（不写死 `sans-serif-medium`、`Noto Sans CJK` 等具体字体名），100% 零缺字并跟随系统字体设置；
+  - **思源宋体（`song`）**：复用 UI 内嵌的 `GlintSerifSC-Regular.ttf` 子集；
+  - **楷体（`kai`）**：内嵌霞鹜文楷 Regular 子集（`apps/mobile/assets/fonts/GlintReaderKai-Regular.ttf`，实测 `3,498,892` B，字库 = `ASCII/Latin-1 ∪ GB2312 全集 ∪ 排版符号区`）；
+  - **仿宋（`fangsong`）**：内嵌朱雀仿宋 Regular 子集（`apps/mobile/assets/fonts/GlintReaderFangSong-Regular.ttf`，实测 `4,493,892` B，字库同上）；
+  - **用户自定义 SFNT 字体（`custom:<uuid>`）**：支持导入本地 `.ttf` / `.otf` 字体（上限 8 款、单文件上限 25 MB）；二进制文件存于应用文件系统，仅将元数据写入 `app_meta.reader_custom_fonts`。
+- **子集裁剪与守卫**：三套内置中文字体分别由 `scripts/build-serif-subset.py` 与 `scripts/build-reader-font-subsets.py` 在构建期生成，OFL 1.1 许可证归档于 `apps/mobile/assets/fonts/LICENSES.md`。CI 通过 `scripts/check-arch.mjs` 校验三套子集的存在性与体积区间（宋体 `1.0–4.5 MB`；楷体与仿宋 `1.0–5.0 MB`），并通过 `scripts/check-serif-glyphs.mjs` 额外对楷体 / 仿宋扫描内置示范书目录与 `--extra-text`，确保示范书正文 0 缺字。
 - **编译期禁粗体硬锁**：业务层统一使用 `<SerifText>`。其 props 类型为 `Omit<TextStyle, 'fontWeight'>`，从 TypeScript 类型层面封死 `fontWeight`，任何粗体衬线在编译期即报错。描述性文字统一使用 `<SansText>`。
 - **禁止绕过封装**：ESLint 规则禁止业务代码直接书写衬线 `fontFamily`（不得绕过 `<SerifText>` / `<SansText>` 封装），也禁止通过 `style` 断言、模块补丁等方式恢复 `fontWeight`。
-- **系统无衬线**：阅读器长正文与 UI 无衬线描述统一使用 **Android 系统默认无衬线字体**（不写死 `sans-serif-medium`、`Noto Sans CJK` 等具体字体名），保证 100% 零缺字并跟随系统字体设置。
+- **UI 无衬线**：UI 无衬线描述统一使用 **Android 系统默认无衬线字体**，保证 100% 零缺字并跟随系统字体设置。
 - 原规范中「Medium 500 only below 15pt」等 iOS 字重细则在 Android 侧由 `<SerifText>` 的单一 Regular 字重取代；层级只靠字号与颜色表达。
 
 ### PO-2 · 全局深浅色模式与轻阅读器护眼三色协同

@@ -768,7 +768,12 @@ async function buildRecommendation(driver: SqliteDriver): Promise<TodayRecommend
     ));
   const chapterIndex = fallbackChapter?.chapter_index ?? 0;
   const chapterTitle = fallbackChapter?.title.trim() ?? '';
-  const progressPercent = Math.round(Math.min(1, Math.max(0, target.progress)) * 100);
+  const progressPercent =
+    !Number.isFinite(target.progress) || target.progress <= 0
+      ? 0
+      : target.progress >= 1
+        ? 100
+        : Math.min(99, Math.round(target.progress * 100));
   return {
     kind: inProgress === undefined ? 'start_reading' : 'continue_reading',
     bookId: target.id,

@@ -246,7 +246,7 @@ describe('PagedReaderView：页高校验、重映射与进度上报', () => {
       /const nextPages = trimOverflowingPageByOneLine\(\s*snap\.pages,\s*pageIndex,\s*availableHeight,\s*snap\.normalizedLines,\s*\);/,
     );
     expect(source).toMatch(/const attempts = trimAttemptsRef\.current\.get\(attemptKey\) \?\? 0;/);
-    expect(source).toMatch(/if \(attempts >= PAGED_PAGE_TRIM_MAX_ATTEMPTS\) \{\s*return;\s*\}/);
+    expect(source).toMatch(/if \(attempts < PAGED_PAGE_TRIM_MAX_ATTEMPTS\) \{/);
     expect(source).toMatch(
       /onLayout=\{onBodyLayout === undefined \? undefined : \(event\) => \{\s*onBodyLayout\(page\.pageIndex, page\.hasHeader, event\.nativeEvent\.layout\.height\);\s*\}\}/,
     );
@@ -258,17 +258,44 @@ describe('PagedReaderView：页高校验、重映射与进度上报', () => {
     expect(source).toMatch(/paragraphTextLength = chapter\.paragraphs\[paragraphIndex\]\?\.length \?\? 0;/);
   });
 
-  it('同章翻页、测量落页与同章导航共用完读判定', () => {
+  it('同章翻页、测量落页与同章导航共用完读判定并经真实页高闸门上报', () => {
     const turn = source.slice(source.indexOf('const performTurn ='), source.indexOf('const handleMeasured ='));
     const measured = source.slice(source.indexOf('const handleMeasured ='), source.indexOf('const handleBodyLayout ='));
     const nav = source.slice(source.indexOf('const navigationToken ='), source.indexOf('if (propSlot === lastPropSlotRef.current)'));
     for (const branch of [turn, measured, nav]) {
-      expect(branch).toMatch(/const reachedBookEnd = resolvePagedReachedBookEnd\(\{[\s\S]*?pageIndex: next\.pageIndex,\s*pageCount: next\.pages\.length,\s*complete: next\.complete,[\s\S]*?\}\);\s*emitPageInfo\(next, chapter, reachedBookEnd\);/);
+      expect(branch).toMatch(/const reachedBookEnd = resolvePagedReachedBookEnd\(\{[\s\S]*?pageIndex: next\.pageIndex,\s*pageCount: next\.pages\.length,\s*complete: next\.complete,[\s\S]*?\}\);\s*emitWithBookEndLayoutGate\(next, chapter, reachedBookEnd\);/);
     }
     expect(turn).toContain('turnDirection: direction');
+    expect(turn).toContain("commitBookEndAtBoundary('turn_next')");
     expect(measured).toContain("crossEdge: pending?.slot === slot && pending.kind === 'edge' ? pending.edge : undefined");
     expect(nav).toContain('chapterSlot: navSlot');
     expect(nav).not.toMatch(/turnDirection:/);
+  });
+
+  it('末章末页需经 onBodyLayout 确认无溢出后才提交 reachedBookEnd（防提前锁死 100%）', () => {
+    expect(source).toContain('const pendingBookEndKeyRef = useRef<string | null>(null);');
+    expect(source).toContain('const verifiedBookEndLayoutKeyRef = useRef<string | null>(null);');
+    expect(source).toContain('key={bodyLayoutKey ?? \'body\'}');
+    expect(source).toContain('bodyLayoutKey: liveBodyLayoutKey,');
+    expect(source).toMatch(/const liveBodyLayoutKey =[\s\S]*?visibleSnapshot\.complete[\s\S]*?buildPagedBookEndLayoutKey\(/);
+    const bodyLayout = source.slice(source.indexOf('const handleBodyLayout ='), source.indexOf('const handleLongPressAt ='));
+    expect(bodyLayout).toContain('if (!Number.isFinite(measuredHeight) || measuredHeight <= 0)');
+    expect(bodyLayout).toContain('trimmed: true');
+    expect(bodyLayout).toContain('trimmed: false');
+    expect(bodyLayout).toContain('if (settled.commitBookEnd)');
+    expect(bodyLayout).toContain('emitPageInfo(snap, chapter, true);');
+  });
+
+  it('直达末页后触碰书尾（轻点右区 / 已提交左滑 / turn_next）闭合完读并去重', () => {
+    const helper = source.slice(
+      source.indexOf('const commitBookEndAtBoundary ='),
+      source.indexOf('const performTurn ='),
+    );
+    expect(helper).toContain('shouldCommitBookEndAtBoundary({');
+    expect(helper).toContain('bookEndEmittedKeyRef.current === key');
+    expect(helper).toContain('emitPageInfo(snap, chapter, true);');
+    expect(source).toContain("commitBookEndAtBoundary('tap_next');");
+    expect(source).toContain("runOnJS(commitBookEndAtBoundary)('swipe', decision);");
   });
 
   it('外部 navigation 与字号 / 字体变化经 mapAnchorToPageIndex 精准重映射', () => {
@@ -324,7 +351,7 @@ describe('PagedReaderView：页高校验、重映射与进度上报', () => {
     expect(source).toContain('const window = useWindowDimensions();');
     expect(source).toMatch(/const fontScale = Number\.isFinite\(window\.fontScale\) && window\.fontScale > 0 \? window\.fontScale : 1;/);
     expect(source).toMatch(/const pixelRatio = Number\.isFinite\(window\.scale\) && window\.scale > 0 \? window\.scale : 1;/);
-    expect(source).toMatch(/return buildPaginationCacheKey\(\{[^}]*fontScale: input\.fontScale,\s*pixelRatio: input\.pixelRatio,/);
+    expect(source).toMatch(/return buildPaginationCacheKey\(\{[^}]*chapterId: input\.chapter\.id,[^}]*fontScale: input\.fontScale,\s*pixelRatio: input\.pixelRatio,/);
     const keys = allNodes(sf).filter(
       (node): node is ts.CallExpression => ts.isCallExpression(node) && node.expression.getText(sf) === 'buildChapterCacheKey',
     ).map((node) => node.getText(sf));

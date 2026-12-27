@@ -375,31 +375,35 @@ jobs:
           [ -f "$APK" ] || { echo "::error::app-release.apk missing for size report."; exit 1; }
           BYTES=$(stat -c%s "$APK")
           MB=$(awk -v b="$BYTES" 'BEGIN { printf "%.2f", b / 1024 / 1024 }')
+          # Architecture baseline (Android 15+ 16KB page-aligned, expo.useLegacyPackaging=false):
+          # uncompressed .so (~22 MB) + DEX (~16 MB) + 3 CJK font subsets (~8 MB compressed /
+          # ~10.9 MB uncompressed) + Hermes bundle (~6 MB) + resources => ~66.7 MB baseline
+          # (~62-64 MB with lucide-react-native on-demand Babel transform).
+          # Hard redline set at 75 MB to keep meaningful headroom while catching real regressions.
+          REDLINE_MB=75
+          REDLINE_BYTES=$((REDLINE_MB * 1024 * 1024))
           echo "APK_BYTES=$BYTES"
           echo "APK_MB=$MB"
-          if awk -v m="$MB" 'BEGIN { exit !(m > 45) }'; then
-            echo "45MB_REDLINE: FAIL"
-            {
-              echo "## APK report"
-              echo ""
-              echo "| metric | value |"
-              echo "| --- | --- |"
-              echo "| exact bytes | $BYTES |"
-              echo "| size (MB) | $MB |"
-              echo "| 45MB redline | FAIL |"
-            } >> "$GITHUB_STEP_SUMMARY"
+          REDLINE_FAILED=0
+          if [ "$BYTES" -gt "$REDLINE_BYTES" ]; then
+            REDLINE_FAILED=1
+            REDLINE_STATUS="FAIL"
+            echo "75MB_REDLINE: FAIL ($MB MB > ${REDLINE_MB} MB)"
+            echo "::error::APK size ${MB} MB exceeds ${REDLINE_MB} MB redline (baseline: uncompressed .so ~22 MB + DEX ~16 MB + 3 CJK font subsets ~8 MB + Hermes bundle ~6 MB)."
           else
-            echo "45MB_REDLINE: PASS"
-            {
-              echo "## APK report"
-              echo ""
-              echo "| metric | value |"
-              echo "| --- | --- |"
-              echo "| exact bytes | $BYTES |"
-              echo "| size (MB) | $MB |"
-              echo "| 45MB redline | PASS |"
-            } >> "$GITHUB_STEP_SUMMARY"
+            REDLINE_STATUS="PASS"
+            echo "75MB_REDLINE: PASS ($MB MB <= ${REDLINE_MB} MB)"
           fi
+          {
+            echo "## APK report"
+            echo ""
+            echo "| metric | value |"
+            echo "| --- | --- |"
+            echo "| exact bytes | $BYTES |"
+            echo "| size (MB) | $MB |"
+            echo "| ${REDLINE_MB}MB redline | $REDLINE_STATUS |"
+            echo "| baseline breakdown | uncompressed .so ~22 MB + DEX ~16 MB + 3 CJK fonts ~8 MB + Hermes ~6 MB |"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo ""
           echo "## Largest 15 entries (uncompressed)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -443,6 +447,9 @@ jobs:
             printf '%s\n' "$TTF_LINES"
           else
             echo "WARNING: no .ttf entry found in APK — check expo-font asset packaging."
+          fi
+          if [ "$REDLINE_FAILED" -eq 1 ]; then
+            exit 1
           fi
 
       - name: Upload APK artifact

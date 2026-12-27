@@ -71,15 +71,19 @@ import {
   PAGED_TAP_ZONE_RATIO,
   PAGED_TURN_DURATION_MS,
   PAGED_VERTICAL_MARGIN,
+  buildPagedBookEndLayoutKey,
   computeBoundaryDamping,
   findParagraphIndexAtY,
   resolvePageSliceLayouts,
+  resolvePagedBookEndEmitGate,
+  resolvePagedBookEndLayoutOutcome,
   resolvePagedCurlProgress,
   resolvePagedReachedBookEnd,
   resolvePagedTapZone,
   resolvePagedViewportHeight,
   resolvePagedViewportWidth,
   resolveSwipeCommit,
+  shouldCommitBookEndAtBoundary,
   shouldTrimPagedBodyHeight,
 } from '../PagedReaderView';
 
@@ -325,8 +329,12 @@ describe('resolvePagedReachedBookEnd：单页末章完读与多页末章保护',
     expect(resolvePagedReachedBookEnd({ ...singlePage, chapterSlot: 2, maxSlot: 2, crossEdge: 'first' })).toBe(true);
   });
 
-  it('部分测量暂估为一页时不算完读', () => {
+  it('部分测量暂估为一页或多页时均不算完读（防增量测量提前误判 100%）', () => {
     expect(resolvePagedReachedBookEnd({ ...singlePage, complete: false, crossEdge: 'first' })).toBe(false);
+    expect(resolvePagedReachedBookEnd({ ...singlePage, complete: false })).toBe(false);
+    expect(
+      resolvePagedReachedBookEnd({ ...finalChapter, complete: false, pageIndex: 2, turnDirection: 1 }),
+    ).toBe(false);
   });
 
   it('主动向后翻到多页末章的末页才算完读', () => {
@@ -338,6 +346,79 @@ describe('resolvePagedReachedBookEnd：单页末章完读与多页末章保护',
   it('进入多页末章首页或后翻到跨多页末段的中间页时不算完读', () => {
     expect(resolvePagedReachedBookEnd({ ...finalChapter, crossEdge: 'first' })).toBe(false);
     expect(resolvePagedReachedBookEnd({ ...finalChapter, pageIndex: 1, turnDirection: 1 })).toBe(false);
+  });
+});
+
+describe('shouldCommitBookEndAtBoundary：直达末页后触碰书尾闭合完读', () => {
+  const atFinalLastPage = {
+    chapterSlot: 2,
+    maxSlot: 2,
+    pageIndex: 2,
+    pageCount: 3,
+    complete: true,
+  };
+
+  it('直达完整多页末章末页时，右区轻点 / turn_next / 已提交左滑均可闭合 100% 完读', () => {
+    expect(shouldCommitBookEndAtBoundary({ ...atFinalLastPage, action: 'tap_next' })).toBe(true);
+    expect(shouldCommitBookEndAtBoundary({ ...atFinalLastPage, action: 'turn_next' })).toBe(true);
+    expect(
+      shouldCommitBookEndAtBoundary({
+        ...atFinalLastPage,
+        action: 'swipe',
+        swipeDecision: { commit: true, direction: 1 },
+      }),
+    ).toBe(true);
+  });
+
+  it('未提交微滑或反向滑不闭合完读', () => {
+    expect(
+      shouldCommitBookEndAtBoundary({
+        ...atFinalLastPage,
+        action: 'swipe',
+        swipeDecision: { commit: false, direction: 0 },
+      }),
+    ).toBe(false);
+    expect(
+      shouldCommitBookEndAtBoundary({
+        ...atFinalLastPage,
+        action: 'swipe',
+        swipeDecision: { commit: true, direction: -1 },
+      }),
+    ).toBe(false);
+    expect(shouldCommitBookEndAtBoundary({ ...atFinalLastPage, action: 'swipe' })).toBe(false);
+  });
+
+  it('测量未完成、非末章或非末页时绝不提前闭合完读', () => {
+    expect(
+      shouldCommitBookEndAtBoundary({ ...atFinalLastPage, complete: false, action: 'tap_next' }),
+    ).toBe(false);
+    expect(
+      shouldCommitBookEndAtBoundary({
+        ...atFinalLastPage,
+        complete: false,
+        action: 'swipe',
+        swipeDecision: { commit: true, direction: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      shouldCommitBookEndAtBoundary({ ...atFinalLastPage, chapterSlot: 1, action: 'tap_next' }),
+    ).toBe(false);
+    expect(
+      shouldCommitBookEndAtBoundary({ ...atFinalLastPage, pageIndex: 1, action: 'turn_next' }),
+    ).toBe(false);
+  });
+
+  it('完整单页末章在边界后翻动作时同样安全闭合', () => {
+    expect(
+      shouldCommitBookEndAtBoundary({
+        chapterSlot: 0,
+        maxSlot: 0,
+        pageIndex: 0,
+        pageCount: 1,
+        complete: true,
+        action: 'tap_next',
+      }),
+    ).toBe(true);
   });
 });
 
@@ -513,5 +594,149 @@ describe('resolvePageSliceLayouts：切片纵向几何', () => {
         { paragraphGap: 18, headerHeight: 65, lineHeight: 28, contentWidth: 346, fontSize: 17 },
       ),
     ).toEqual([]);
+  });
+});
+
+describe('B-01：末章末页实际布局确认后再提交 reachedBookEnd', () => {
+  const baseKeyInput = {
+    slot: 2,
+    chapterId: 'ch-last',
+    contentHash: 'hash-last',
+    cacheKey: 'cache-1',
+    pageIndex: 0,
+    pageCount: 1,
+  };
+
+  it('单页末章先挂起 pending，溢出拆成 2 页时不锁 100%，翻到第 2 页布局稳定后才提交完读', () => {
+    const key1 = buildPagedBookEndLayoutKey(baseKeyInput);
+    const gate1 = resolvePagedBookEndEmitGate({
+      state: { pendingKey: null, verifiedKey: null },
+      layoutKey: key1,
+      candidateReachedBookEnd: true,
+    });
+    expect(gate1.emitReachedBookEnd).toBe(false);
+    expect(gate1.state.pendingKey).toBe(key1);
+
+    // 真实 onBodyLayout 检测到溢出并拆成 2 页。
+    const trimmed = resolvePagedBookEndLayoutOutcome({
+      state: gate1.state,
+      layoutKey: key1,
+      trimmed: true,
+      canCommitBookEnd: false,
+    });
+    expect(trimmed).toEqual({
+      pendingKey: null,
+      verifiedKey: null,
+      commitBookEnd: false,
+    });
+
+    // 翻到新拆出的第 2 页（pageIndex=1, pageCount=2）。
+    const key2 = buildPagedBookEndLayoutKey({ ...baseKeyInput, pageIndex: 1, pageCount: 2 });
+    const gate2 = resolvePagedBookEndEmitGate({
+      state: { pendingKey: trimmed.pendingKey, verifiedKey: trimmed.verifiedKey },
+      layoutKey: key2,
+      candidateReachedBookEnd: true,
+    });
+    expect(gate2.emitReachedBookEnd).toBe(false);
+    expect(gate2.state.pendingKey).toBe(key2);
+
+    // 第 2 页真实 onBodyLayout 未溢出：允许提交 reachedBookEnd = true。
+    const settled = resolvePagedBookEndLayoutOutcome({
+      state: gate2.state,
+      layoutKey: key2,
+      trimmed: false,
+      canCommitBookEnd: true,
+    });
+    expect(settled).toEqual({
+      pendingKey: null,
+      verifiedKey: key2,
+      commitBookEnd: true,
+    });
+  });
+
+  it('多页末章翻到末页若溢出扩页，不提前完读；再翻到新末页布局稳定后提交完读', () => {
+    const keyPage2Of2 = buildPagedBookEndLayoutKey({
+      ...baseKeyInput,
+      pageIndex: 1,
+      pageCount: 2,
+    });
+    const gateTurn = resolvePagedBookEndEmitGate({
+      state: { pendingKey: null, verifiedKey: null },
+      layoutKey: keyPage2Of2,
+      candidateReachedBookEnd: true,
+    });
+    expect(gateTurn.emitReachedBookEnd).toBe(false);
+    expect(gateTurn.state.pendingKey).toBe(keyPage2Of2);
+
+    const split = resolvePagedBookEndLayoutOutcome({
+      state: gateTurn.state,
+      layoutKey: keyPage2Of2,
+      trimmed: true,
+      canCommitBookEnd: false,
+    });
+    expect(split.commitBookEnd).toBe(false);
+    expect(split.verifiedKey).toBeNull();
+
+    const keyPage3Of3 = buildPagedBookEndLayoutKey({
+      ...baseKeyInput,
+      pageIndex: 2,
+      pageCount: 3,
+    });
+    const gateNextTurn = resolvePagedBookEndEmitGate({
+      state: { pendingKey: split.pendingKey, verifiedKey: split.verifiedKey },
+      layoutKey: keyPage3Of3,
+      candidateReachedBookEnd: true,
+    });
+    expect(gateNextTurn.emitReachedBookEnd).toBe(false);
+
+    const settled = resolvePagedBookEndLayoutOutcome({
+      state: gateNextTurn.state,
+      layoutKey: keyPage3Of3,
+      trimmed: false,
+      canCommitBookEnd: true,
+    });
+    expect(settled.commitBookEnd).toBe(true);
+    expect(settled.verifiedKey).toBe(keyPage3Of3);
+  });
+
+  it('退行次数耗尽或无法继续拆页（trimmed=false）时仍可确认并提交完读，绝不死锁', () => {
+    const key = buildPagedBookEndLayoutKey(baseKeyInput);
+    const gate = resolvePagedBookEndEmitGate({
+      state: { pendingKey: null, verifiedKey: null },
+      layoutKey: key,
+      candidateReachedBookEnd: true,
+    });
+    const settled = resolvePagedBookEndLayoutOutcome({
+      state: gate.state,
+      layoutKey: key,
+      trimmed: false,
+      canCommitBookEnd: true,
+    });
+    expect(settled.commitBookEnd).toBe(true);
+    expect(settled.pendingKey).toBeNull();
+    expect(settled.verifiedKey).toBe(key);
+
+    // 同一已确认页再次上报候选完读时可直接通过。
+    const repeatGate = resolvePagedBookEndEmitGate({
+      state: { pendingKey: settled.pendingKey, verifiedKey: settled.verifiedKey },
+      layoutKey: key,
+      candidateReachedBookEnd: true,
+    });
+    expect(repeatGate.emitReachedBookEnd).toBe(true);
+  });
+
+  it('非候选页会清理旧 pending；不同 chapter/cache/page/count 生成不同 key', () => {
+    const key = buildPagedBookEndLayoutKey(baseKeyInput);
+    expect(key).not.toBe(buildPagedBookEndLayoutKey({ ...baseKeyInput, pageCount: 2 }));
+    expect(key).not.toBe(buildPagedBookEndLayoutKey({ ...baseKeyInput, cacheKey: 'cache-2' }));
+    const cleared = resolvePagedBookEndEmitGate({
+      state: { pendingKey: key, verifiedKey: null },
+      layoutKey: key,
+      candidateReachedBookEnd: false,
+    });
+    expect(cleared).toEqual({
+      state: { pendingKey: null, verifiedKey: null },
+      emitReachedBookEnd: false,
+    });
   });
 });

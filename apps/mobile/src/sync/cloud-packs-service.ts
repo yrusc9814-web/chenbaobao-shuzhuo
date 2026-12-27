@@ -24,10 +24,14 @@ import {
   type CloudPackManifest,
   type CloudPackManifestEntry,
 } from './club-api-client';
-import { clearAllClubPeerHighlightsCache } from './club-cache';
 import {
-  clearClubSessionToken,
+  clearAllClubOverviewCache,
+  clearAllClubPeerHighlightsCache,
+} from './club-cache';
+import {
+  invalidateClubSessionIfCurrent,
   readClubServerUrl,
+  readClubSessionEpoch,
   readClubSessionToken,
 } from './club-config-store';
 import type { ClubServiceOptions } from './club-session-service';
@@ -164,6 +168,19 @@ export function describeCloudPackApplyToast(input: {
   return `《${input.title}》已是 v${input.packVersion}，无需重复下载`;
 }
 
+async function tryClearAllClubCaches(driver: SqliteDriver): Promise<void> {
+  try {
+    await clearAllClubPeerHighlightsCache(driver);
+  } catch {
+    // 清理书院亲友划线缓存失败也绝不抛、绝不动 SQLite 学习数据。
+  }
+  try {
+    await clearAllClubOverviewCache(driver);
+  } catch {
+    // 清理书院概览缓存失败也绝不抛、绝不动 SQLite 学习数据。
+  }
+}
+
 /**
  * 拉取云端书包清单。
  *
@@ -175,8 +192,10 @@ export async function fetchCloudPackManifest(
   options?: ClubServiceOptions,
 ): Promise<CloudPackManifestSuccess | ClubApiError> {
   const serverUrl = await readClubServerUrl(driver);
+  const sessionEpoch = readClubSessionEpoch(secretStore);
   const token = await readClubSessionToken(secretStore);
   if (serverUrl === null || token === null) {
+    await tryClearAllClubCaches(driver);
     return {
       ok: false,
       kind: 'not_bound',
@@ -217,16 +236,11 @@ export async function fetchCloudPackManifest(
     };
   }
   if (!result.ok && result.kind === 'unauthorized') {
-    try {
-      await clearClubSessionToken(secretStore);
-    } catch {
-      // 清 Token 失败也绝不抛、绝不动 SQLite 学习数据。
-    }
-    try {
-      await clearAllClubPeerHighlightsCache(driver);
-    } catch {
-      // 清理书院亲友划线缓存失败也绝不抛、绝不动 SQLite 学习数据。
-    }
+    await invalidateClubSessionIfCurrent(driver, secretStore, {
+      token,
+      epoch: sessionEpoch,
+      clearToken: true,
+    });
   }
   if (!result.ok) {
     return result;
@@ -253,8 +267,10 @@ export async function downloadAndApplyCloudPack(
   options?: ClubServiceOptions & { readonly nowMs?: number },
 ): Promise<CloudPackApplyOutcome> {
   const serverUrl = await readClubServerUrl(driver);
+  const sessionEpoch = readClubSessionEpoch(secretStore);
   const token = await readClubSessionToken(secretStore);
   if (serverUrl === null || token === null) {
+    await tryClearAllClubCaches(driver);
     return {
       ok: false,
       kind: 'not_bound',
@@ -300,16 +316,11 @@ export async function downloadAndApplyCloudPack(
     };
   }
   if (!downloaded.ok && downloaded.kind === 'unauthorized') {
-    try {
-      await clearClubSessionToken(secretStore);
-    } catch {
-      // 吞异常。
-    }
-    try {
-      await clearAllClubPeerHighlightsCache(driver);
-    } catch {
-      // 清理书院亲友划线缓存失败也绝不抛、绝不动 SQLite 学习数据。
-    }
+    await invalidateClubSessionIfCurrent(driver, secretStore, {
+      token,
+      epoch: sessionEpoch,
+      clearToken: true,
+    });
     return downloaded;
   }
   if (!downloaded.ok) {

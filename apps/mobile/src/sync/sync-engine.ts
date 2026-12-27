@@ -33,12 +33,12 @@ import {
   type PendingSyncOutboxEvent,
 } from '../db/outbox';
 import { normalizeBookEventPayload } from '../db/pending-book-events';
-import { clearAllClubPeerHighlightsCache } from './club-cache';
 import {
-  clearClubSessionToken,
+  invalidateClubSessionIfCurrent,
   readClubBootstrapState,
   readClubMemberProfile,
   readClubServerUrl,
+  readClubSessionEpoch,
   readClubSessionToken,
   writeClubBootstrapState,
   type ClubBootstrapState,
@@ -294,17 +294,12 @@ export class SyncEngine {
     return run;
   }
 
-  private async handleUnauthorized(): Promise<SyncOutcome> {
-    try {
-      await clearClubSessionToken(this.secretStore);
-    } catch {
-      // 清除 Token 失败也仍返回 unauthorized，不丢数据。
-    }
-    try {
-      await clearAllClubPeerHighlightsCache(this.driver);
-    } catch {
-      // 清理书院亲友划线缓存失败也仍返回 unauthorized，不动个人账本。
-    }
+  private async handleUnauthorized(usedToken: string, usedEpoch: number): Promise<SyncOutcome> {
+    await invalidateClubSessionIfCurrent(this.driver, this.secretStore, {
+      token: usedToken,
+      epoch: usedEpoch,
+      clearToken: true,
+    });
     return {
       result: { status: 'unauthorized', errorCode: 'auth.session_ended' },
       unauthorized: true,
@@ -313,6 +308,7 @@ export class SyncEngine {
 
   private async runOnce(): Promise<SyncOutcome> {
     const serverUrl = await this.resolveServerUrl();
+    const sessionEpoch = readClubSessionEpoch(this.secretStore);
     const token = await this.resolveToken();
     if (serverUrl === null || token === null) {
       return {
@@ -334,7 +330,7 @@ export class SyncEngine {
     // 1. Bootstrap（历史事件分级 + 逐页 ACK + 封印）
     const bootstrap = await this.runBootstrap(client, token);
     if (bootstrap.kind === 'unauthorized') {
-      return this.handleUnauthorized();
+      return this.handleUnauthorized(token, sessionEpoch);
     }
     if (bootstrap.kind === 'error') {
       return {
@@ -348,7 +344,7 @@ export class SyncEngine {
     // 2. Push（与 Pull 事务解耦；绝不修改 sync_cursor）
     const push = await this.runPush(client, token);
     if (push.kind === 'unauthorized') {
-      return this.handleUnauthorized();
+      return this.handleUnauthorized(token, sessionEpoch);
     }
     if (push.kind === 'error') {
       return {
@@ -361,7 +357,7 @@ export class SyncEngine {
     // 3. Pull（循环到 hasMore === false）
     const pull = await this.runPull(client, token);
     if (pull.kind === 'unauthorized') {
-      return this.handleUnauthorized();
+      return this.handleUnauthorized(token, sessionEpoch);
     }
     if (pull.kind === 'error') {
       return {
