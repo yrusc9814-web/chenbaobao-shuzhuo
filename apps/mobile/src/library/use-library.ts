@@ -37,8 +37,9 @@ import {
 } from '../db/book-importer';
 import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
 import { deleteBookFromLibrary, previewBookRemoval as previewBookRemovalFromDb } from '../db/book-delete';
+import { listDismissedBuiltinDemoPacks, restoreBuiltinDemoPacks } from '../db/bootstrap';
 import type { SqliteDriver } from '../db/driver';
-import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
+import { getMobileDatabase, initMobileLocalDatabase, subscribeDemoCatalogSeedChanged } from '../db/init';
 import {
   getBookDetail,
   listLibraryBooks,
@@ -210,6 +211,12 @@ export interface LibraryController {
     bookId: string,
     options?: DeleteBookOptions,
   ) => Promise<DeleteBookResult>;
+  /** 本机已被移除、可离线恢复的内置示范书数量。 */
+  readonly dismissedBuiltinPackCount: number;
+  /** 是否正在恢复内置示范书。 */
+  readonly restoringBuiltinPacks: boolean;
+  /** 纯离线恢复已移除的内置示范书（缺省恢复全部）。 */
+  readonly restoreDismissedBuiltinPacks: (packIds?: readonly string[]) => Promise<void>;
 }
 
 /** 失败时展示错误文案的标准方式。 */
@@ -296,8 +303,13 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   } | null>(null);
   /** 本地书架读取版本：删除成功后递增，屏蔽旧 `refresh` / `loadBooks` 的迟到结果。 */
   const booksRequestIdRef = useRef(0);
+  /** 已移除内置书数量读取版本：只采纳最新一次结果，并发 / 迟到响应绝不回写。 */
+  const dismissedCountRequestIdRef = useRef(0);
   /** 云端清单条目镜像：删除成功后离线立即重算，不依赖网络。 */
   const cloudPacksRef = useRef<readonly CloudPackViewItem[]>(cloudPacks);
+  const [dismissedBuiltinPackCount, setDismissedBuiltinPackCount] = useState(0);
+  const [restoringBuiltinPacks, setRestoringBuiltinPacks] = useState(false);
+  const restoringBuiltinPacksRef = useRef(false);
 
   booksRef.current = books;
   cloudPacksRef.current = cloudPacks;
@@ -325,6 +337,34 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     setCloudPacks(next);
   }, []);
 
+  /** 重算「本机已移除、可离线恢复的内置示范书」数量（失败保留上一帧，不打断书架）。 */
+  const refreshDismissedBuiltinPackCount = useCallback(
+    async (driverOverride?: SqliteDriver | null): Promise<void> => {
+      dismissedCountRequestIdRef.current += 1;
+      const requestId = dismissedCountRequestIdRef.current;
+      let driver = driverOverride ?? driverRef.current ?? getMobileDatabase();
+      if (driver === null) {
+        try {
+          const init = await initMobileLocalDatabase();
+          driver = init.ok ? init.driver : null;
+          if (driver !== null) driverRef.current = driver;
+        } catch {
+          driver = null;
+        }
+      }
+      if (driver === null) return;
+      try {
+        const list = await listDismissedBuiltinDemoPacks(driver);
+        if (mountedRef.current && dismissedCountRequestIdRef.current === requestId) {
+          setDismissedBuiltinPackCount(list.length);
+        }
+      } catch {
+        // 重算失败保留上一帧，不打断书架加载。
+      }
+    },
+    [],
+  );
+
   /** 拉取真实藏书；数据库尚未就绪时先等初始化（绝不阻塞首帧）。 */
   const loadBooks = useCallback(async (): Promise<void> => {
     booksRequestIdRef.current += 1;
@@ -348,6 +388,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       setBooks(list);
       setStatus('ready');
       setErrorMessage(null);
+      // 首屏就绪后重算可离线恢复的内置示范书数量（失败静默，不打断书架）。
+      await refreshDismissedBuiltinPackCount(init.driver);
     } catch {
       if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
         return;
@@ -355,7 +397,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       setStatus('error');
       setErrorMessage('本地书房读取失败，请稍后再试。');
     }
-  }, []);
+  }, [refreshDismissedBuiltinPackCount]);
 
   useEffect(() => {
     void loadBooks();
@@ -481,6 +523,30 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     );
   }, [loadBooks, refreshCloudPacks]);
 
+  /**
+   * 用最新本地书架离线重算已有云端清单（保留原 manifest 顺序，不触网）。
+   *
+   * 「已有云清单」= 当前视图里保留的 manifest 条目；即使整体状态处于 error
+   * （离线保留了上一帧），也能立刻把被移除书对应的条目从「已装」改回「下载」。
+   *
+   * R3-M02：定义提前到 `refresh` 之前，供 `refresh` 写回本地书架时同步重算。
+   */
+  const recomputeCloudPacksForBooks = useCallback(
+    (localBooks: readonly LibraryBookSummary[]): void => {
+      const currentItems = cloudPacksRef.current;
+      if (currentItems.length === 0) {
+        return;
+      }
+      const manifestPacks = currentItems.map((item) => item.entry);
+      const next = buildCloudPackViewItems(manifestPacks, localBooks.map(toCloudPackLocalBook));
+      cloudPacksRef.current = next;
+      if (mountedRef.current) {
+        setCloudPacks(next);
+      }
+    },
+    [],
+  );
+
   const refresh = useCallback(async (): Promise<void> => {
     const driver = driverRef.current ?? getMobileDatabase();
     if (driver === null) {
@@ -497,17 +563,24 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         booksRef.current = list;
         setBooks(list);
         setStatus('ready');
+        // R3-M02：写回本地书架时同步用最新书架离线重算云清单三态；即使后续
+        // 独立的 refreshCloudPacks 因网络失败停留在 error，缓存三态也已同步。
+        recomputeCloudPacksForBooks(list);
       }
     } catch {
       // 刷新失败不清空已有列表：宁可展示上一帧真实数据，也不闪白。
     }
-    if (booksRequestIdRef.current !== requestId) {
-      // 被更新的刷新或删除操作接管：不再发起可能过时的云清单对比。
-      return;
+    // 读取期间即使 booksRequestId 被推进（如后台种子批次回调触发 refreshLocalLibrary），
+    // 也只跳过本地过时写入与缺失数重算，绝不能跳过云清单对比（否则云端更新会滞后）。
+    if (mountedRef.current && booksRequestIdRef.current === requestId) {
+      // 同步重算缺失数（失败静默，不打断刷新）。
+      await refreshDismissedBuiltinPackCount(driver);
     }
     // 本地书架变了，云端三态（已装 / 可升级）可能同步变化；不 await、不阻塞刷新。
-    void refreshCloudPacks();
-  }, [loadBooks, refreshCloudPacks]);
+    if (mountedRef.current) {
+      void refreshCloudPacks();
+    }
+  }, [loadBooks, recomputeCloudPacksForBooks, refreshCloudPacks, refreshDismissedBuiltinPackCount]);
 
   /** 更新任务快照（卸载后丢弃）。 */
   const updateJob = useCallback((patch: Partial<ImportJob> & { readonly id: number }): void => {
@@ -862,25 +935,155 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   );
 
   /**
-   * 用最新本地书架离线重算已有云端清单（保留原 manifest 顺序，不触网）。
+   * 纯离线刷新本地书架（T-VAN-373）：读取真实藏书并同步缺失内置书数量，
+   * 用最新本地书架离线重算已有云清单三态；全程零 HTTP，绝不调用 `refreshCloudPacks`。
    *
-   * 「已有云清单」= 当前视图里保留的 manifest 条目；即使整体状态处于 error
-   * （离线保留了上一帧），也能立刻把被移除书对应的条目从「已装」改回「下载」。
+   * - 读取失败保留上一帧（不清空 books / 不闪白），与 `refresh` 的既有策略一致；
+   * - 订阅后台种子、离线恢复内置书等纯本地场景统一走这里。
    */
-  const recomputeCloudPacksForBooks = useCallback(
-    (localBooks: readonly LibraryBookSummary[]): void => {
-      const currentItems = cloudPacksRef.current;
-      if (currentItems.length === 0) {
+  const refreshLocalLibrary = useCallback(
+    async (driverOverride?: SqliteDriver | null): Promise<void> => {
+      let driver = driverOverride ?? driverRef.current ?? getMobileDatabase();
+      if (driver === null) {
+        try {
+          const init = await initMobileLocalDatabase();
+          driver = init.ok ? init.driver : null;
+          if (driver !== null) {
+            driverRef.current = driver;
+          }
+        } catch {
+          driver = null;
+        }
+      }
+      if (driver === null) {
         return;
       }
-      const manifestPacks = currentItems.map((item) => item.entry);
-      const next = buildCloudPackViewItems(manifestPacks, localBooks.map(toCloudPackLocalBook));
-      cloudPacksRef.current = next;
-      if (mountedRef.current) {
-        setCloudPacks(next);
+      booksRequestIdRef.current += 1;
+      const requestId = booksRequestIdRef.current;
+      try {
+        const list = await listLibraryBooks(driver);
+        if (mountedRef.current && booksRequestIdRef.current === requestId) {
+          booksRef.current = list;
+          setBooks(list);
+          setStatus('ready');
+          setErrorMessage(null);
+          recomputeCloudPacksForBooks(list);
+        }
+      } catch {
+        // 读取失败保留上一帧：不清空已有列表，也不覆盖错误态。
+      }
+      if (booksRequestIdRef.current === requestId) {
+        await refreshDismissedBuiltinPackCount(driver);
       }
     },
-    [],
+    [recomputeCloudPacksForBooks, refreshDismissedBuiltinPackCount],
+  );
+
+  /**
+   * 订阅后台种子进度（T-VAN-373 Step 4.4）：后台种子每 4 本及全部完成时触发回调，
+   * 书架在此无感刷新并同步重算已移除内置书数量，随后通知今日 / 训练页目录。
+   * 走 `refreshLocalLibrary`（纯本地），避免每批种子触发多余联网请求。
+   */
+  useEffect(() => {
+    return subscribeDemoCatalogSeedChanged(() => {
+      void refreshLocalLibrary();
+      notifyCatalogChanged();
+    });
+  }, [notifyCatalogChanged, refreshLocalLibrary]);
+
+  /** 解析恢复流程可用的数据库驱动；未就绪时尝试初始化一次。 */
+  const resolveRestoreDriver = useCallback(async (): Promise<SqliteDriver | null> => {
+    let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
+    if (driver === null) {
+      try {
+        const init = await initMobileLocalDatabase();
+        driver = init.ok ? init.driver : null;
+        if (driver !== null) driverRef.current = driver;
+      } catch {
+        driver = null;
+      }
+    }
+    return driver;
+  }, []);
+
+  /**
+   * 纯离线恢复已移除的内置示范书（T-VAN-373 Step 5）：
+   * 单飞防重入；成功后走 `refreshLocalLibrary`（零网络）同步书架 / 缺失数 / 云书包三态并温和提示；
+   * 中途失败也会在 catch 中同步一次本地书架与缺失数（部分提交后 UI 仍与 DB 一致），随后温和提示。
+   */
+  const restoreDismissedBuiltinPacks = useCallback(
+    async (packIds?: readonly string[]): Promise<void> => {
+      if (restoringBuiltinPacksRef.current) {
+        return;
+      }
+      // 三方双向互斥（R3-M01）：删除（deleteBook）与下载（downloadCloudPack）入口
+      // 各自检查恢复状态——恢复进行中时删除立即抛错、下载温和提示返回；本入口则
+      // 检查删除 / 下载占位，反向互斥，三方互不交错写库。
+      if (activeRemovalRef.current !== null || downloadingPackIdRef.current !== null) {
+        if (mountedRef.current) {
+          showPillToast({
+            message: '正在处理其他书籍操作，稍后再试一次恢复',
+            kind: 'poke',
+          });
+        }
+        return;
+      }
+      restoringBuiltinPacksRef.current = true;
+      if (mountedRef.current) {
+        setRestoringBuiltinPacks(true);
+      }
+      let driver: SqliteDriver | null = null;
+      try {
+        driver = await resolveRestoreDriver();
+        if (driver === null) {
+          if (mountedRef.current) {
+            showPillToast({ message: LOCAL_SHELF_NOT_READY_MESSAGE, kind: 'poke' });
+          }
+          return;
+        }
+        const result = await restoreBuiltinDemoPacks(driver, packIds);
+        await refreshLocalLibrary(driver);
+        try {
+          // 卸载后不再回调宿主（R3-N02）；宿主回调异常不能误报恢复失败（恢复已提交）。
+          if (mountedRef.current) {
+            notifyCatalogChanged();
+          }
+        } catch {
+          /* 宿主回调异常不能误报失败 */
+        }
+        if (result.restoredCount > 0 && mountedRef.current) {
+          showPillToast({
+            message: `已恢复 ${result.restoredCount} 本内置书`,
+            kind: 'checkin',
+          });
+        }
+      } catch {
+        if (driver !== null) {
+          try {
+            await refreshLocalLibrary(driver);
+          } catch {
+            // 兜底刷新失败不掩盖原始错误提示。
+          }
+          try {
+            // 卸载后不再回调宿主（R3-N02）。
+            if (mountedRef.current) {
+              notifyCatalogChanged();
+            }
+          } catch {
+            /* 宿主回调异常不能误报失败 */
+          }
+        }
+        if (mountedRef.current) {
+          showPillToast({ message: '恢复内置书没有完成，稍后再试一次', kind: 'poke' });
+        }
+      } finally {
+        restoringBuiltinPacksRef.current = false;
+        if (mountedRef.current) {
+          setRestoringBuiltinPacks(false);
+        }
+      }
+    },
+    [notifyCatalogChanged, refreshLocalLibrary, resolveRestoreDriver],
   );
 
   /**
@@ -900,6 +1103,11 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       const normalized = typeof bookId === 'string' ? bookId.trim() : '';
       if (normalized.length === 0) {
         throw new Error('缺少要移除的书籍编号');
+      }
+      // 三方双向互斥（R3-M01）：内置书恢复进行中时禁止移除，避免恢复事务与
+      // 删除事务交错写库。同步检查（首个 await 之前）封死 TOCTOU 窗口。
+      if (restoringBuiltinPacksRef.current) {
+        throw new Error('正在恢复内置书，请稍后再移除');
       }
       const activeRemoval = activeRemovalRef.current;
       if (activeRemoval !== null) {
@@ -959,18 +1167,20 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
             setStatus('ready');
             setErrorMessage(null);
           }
+          // R3-M02：离线重算与本地书架写回同守卫——若书架读取被新请求抢占，
+          // 旧删除快照不得覆盖更新后的云书包三态。
+          recomputeCloudPacksForBooks(resolvedBooks);
         }
-        // 立即用最新本地书架离线重算已有云清单（不等待网络，离线也能马上「下载」）。
-        recomputeCloudPacksForBooks(resolvedBooks);
         // 异步触发云端清单刷新（不 await、不阻塞删除结果；新一轮会读取最新本地书）。
         void refreshCloudPacks();
         notifyCatalogChanged();
+        await refreshDismissedBuiltinPackCount(driver);
         return { deleted: true };
       } finally {
         activeRemovalRef.current = null;
       }
     },
-    [notifyCatalogChanged, recomputeCloudPacksForBooks, refreshCloudPacks, resolveRemovalDriver],
+    [notifyCatalogChanged, recomputeCloudPacksForBooks, refreshCloudPacks, refreshDismissedBuiltinPackCount, resolveRemovalDriver],
   );
 
   /** 粘贴长文：标题 / 正文由抽屉表单给出。 */
@@ -1138,6 +1348,14 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       if (trimmedPackId.length === 0) {
         return;
       }
+      // 三方双向互斥（R3-M01）：内置书恢复进行中时温和提示并直接返回，
+      // 不发起下载（下载需要驱动就绪，可能与恢复事务交错写库）。
+      if (restoringBuiltinPacksRef.current) {
+        if (mountedRef.current) {
+          showPillToast({ message: '正在恢复内置书，请稍后再下载', kind: 'poke' });
+        }
+        return;
+      }
       if (downloadingPackIdRef.current !== null) {
         return;
       }
@@ -1243,6 +1461,9 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       downloadCloudPack,
       previewBookRemoval,
       deleteBook,
+      dismissedBuiltinPackCount,
+      restoringBuiltinPacks,
+      restoreDismissedBuiltinPacks,
     }),
     [
       bindPendingPackTo,
@@ -1252,6 +1473,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       cloudPacksError,
       cloudPacksStatus,
       deleteBook,
+      dismissedBuiltinPackCount,
       dismissPendingBinding,
       downloadCloudPack,
       downloadingPackId,
@@ -1268,6 +1490,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       readBookDetail,
       refresh,
       refreshCloudPacks,
+      restoreDismissedBuiltinPacks,
+      restoringBuiltinPacks,
       saveCheckin,
       status,
     ],

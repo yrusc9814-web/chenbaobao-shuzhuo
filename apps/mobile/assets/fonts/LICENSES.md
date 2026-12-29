@@ -7,12 +7,12 @@
 
 | 内部 family | 上游仓库@tag | 原始文件名 | 原始字节 | 产物文件 | 产物字节 | 目标 UPEM |
 |---|---|---|---|---|---|---|
-| GlintReaderKaiRegular | lxgw/LxgwWenKai@v1.530 | LXGWWenKai-Regular.ttf | 25,928,940 | GlintReaderKai-Regular.ttf | 3,498,892 | 864 |
-| GlintReaderFangSongRegular | TrionesType/zhuque@v0.212 | ZhuqueFangsong-v0.212.zip | 5,743,932 | GlintReaderFangSong-Regular.ttf | 4,493,892 | 300 |
+| GlintReaderKaiRegular | lxgw/LxgwWenKai@v1.530 | LXGWWenKai-Regular.ttf | 25,928,940 | GlintReaderKai-Regular.ttf | 3,503,760 | 864 |
+| GlintReaderFangSongRegular | TrionesType/zhuque@v0.212 | ZhuqueFangsong-v0.212.zip | 5,743,932 | GlintReaderFangSong-Regular.ttf | 4,506,212 | 300 |
 
 为满足资源大小预算，脚本使用 fontTools `scale_upem` 重新量化轮廓坐标。
 按 28dp 字号换算，楷体与仿宋的单次坐标取整误差分别不超过 0.017dp 与 0.047dp。
-每份 TTF 的 OpenType `name` 表也保存完整版权声明及 OFL 1.1 文本。
+上述两份阅读正文字体 TTF（楷体与仿宋）的 OpenType `name` 表也保存完整版权声明及 OFL 1.1 文本。
 
 ### 霞鹜文楷（LXGW WenKai）
 
@@ -36,6 +36,12 @@
   "with Reserved Font Name" 声明，即上游未保留任何 Reserved Font Name。
   本项目子集为 Modified Version，内部 family 重命名为 `GlintReaderFangSongRegular`，
   不涉及任何 RFN 限制；OFL 1.1 第 2、5 条（保留版权与许可证声明、整体同许可分发）照常适用。
+
+#### GlintReaderFangSongRegular 补字来源声明
+
+内置示范书（21 个文件）必需、但上游源字体物理未收录的 19 个码点，已按下列来源补入：
+- 补自 **LXGW WenKai**，共 19 个码点：`U+2236` `U+2460` `U+2461` `U+2462` `U+2463` `U+2464` `U+2465` `U+2466` `U+2467` `U+2468` `U+2469` `U+246A` `U+246B` `U+25CB` `U+25CE` `U+FE30` `U+FF0B` `U+FF1D` `U+FF1E`
+以上补缺字形均来自 SIL OFL 1.1 授权字体（LXGW WenKai：Copyright 2021-2026 LXGW），以 Modified Version 形式嵌入，未触发任何 Reserved Font Name。
 
 裁剪字表覆盖 ASCII、Latin-1、GB2312 与排版标点中上游已有的码点。
 保留阅读正文所需 OpenType layout features（ccmp/locl/mark/mkmk/kern/liga/calt/rlig/vert/vertv2/vrt2）。

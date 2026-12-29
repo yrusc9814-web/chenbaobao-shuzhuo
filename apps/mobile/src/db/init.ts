@@ -1,9 +1,11 @@
 /**
- * 本地数据库单例引导（VAN-239 / M3.5-A）。
+ * 本地数据库单例引导（VAN-239 / M3.5-A / T-VAN-373）。
  *
  * `_layout.tsx` 在首帧后 fire-and-forget 调用 `initMobileLocalDatabase()`：
  * - 进程内只打开一次 `glint.db`，并发调用共享同一个 Promise；
- * - 打开 → 冷启引导（迁移 + install id + 示范书包）→ 返回诊断快照；
+ * - 打开 → 冷启引导（迁移 + install id + Phase 1 首本示范书）→ 返回诊断快照；
+ * - 初始化成功后，在下一事件循环 tick 非阻塞启动 Phase 2 后台分片入库
+ *   （`seedRemainingDemoBooks`），绝不阻塞 `initMobileLocalDatabase()` 返回；
  * - 任何失败都收敛为失败快照，绝不向 UI 抛出、绝不影响 SplashScreen 收起。
  *
  * 失败隔离红线（M3.5-A / M-18）：
@@ -14,7 +16,11 @@
  * 引导的健康驱动」，业务页面绝不会在残缺 schema 上写脏数据。
  */
 import type { SqliteDriver } from './driver';
-import { bootstrapLocalDatabaseSafe, type BootstrapResult } from './bootstrap';
+import {
+  bootstrapLocalDatabaseSafe,
+  seedRemainingDemoBooks,
+  type BootstrapResult,
+} from './bootstrap';
 import { openExpoSqliteDriver } from './expo-driver';
 
 /** 初始化结果：成功携带驱动与快照，失败携带可读原因。 */
@@ -30,6 +36,73 @@ let initPromise: Promise<MobileDatabaseInitResult> | null = null;
 let activeDriver: SqliteDriver | null = null;
 let lastResult: MobileDatabaseInitResult | null = null;
 let bootstrapResult: BootstrapResult | null = null;
+
+// ---- Phase 2 后台种子单例状态（T-VAN-373）----
+let backgroundSeedPromise: Promise<void> | null = null;
+let backgroundSeedAbortController: AbortController | null = null;
+const demoCatalogSeedListeners = new Set<() => void>();
+
+/** 快照遍历通知全部监听器；单个 listener 抛错吞掉，绝不影响其它监听器。 */
+function notifyDemoCatalogSeedChanged(): void {
+  for (const listener of [...demoCatalogSeedListeners]) {
+    try {
+      listener();
+    } catch {
+      // UI 监听器异常绝不中断后台种子通知。
+    }
+  }
+}
+
+/** 订阅 Phase 2 分批入库进度通知（书房/今日页无感实时刷新）；返回取消订阅函数。 */
+export function subscribeDemoCatalogSeedChanged(listener: () => void): () => void {
+  demoCatalogSeedListeners.add(listener);
+  return () => {
+    demoCatalogSeedListeners.delete(listener);
+  };
+}
+
+/** 仅供测试：等待当前后台种子 Promise 结束；没有后台种子时立即 resolve。 */
+export function waitForBackgroundDemoSeedForTest(): Promise<void> {
+  return backgroundSeedPromise ?? Promise.resolve();
+}
+
+/** 在下一事件循环 tick 启动一次 Phase 2 后台分片入库（fire-and-forget，绝不 reject）。 */
+function startBackgroundSeed(driver: SqliteDriver): void {
+  // 先 abort 旧的 controller（如有），再创建新的，避免旧种子继续写库。
+  backgroundSeedAbortController?.abort();
+  const controller = new AbortController();
+  backgroundSeedAbortController = controller;
+
+  // 从创建起就让 backgroundSeedPromise 代表「后台种子实际完成（含所有 21 本
+  // 入库与版本写入）或中止完成」：waitForBackgroundDemoSeedForTest() 必须等到
+  // seedRemainingDemoBooks 真正结束才 resolve。timer 本身仍延后到下一事件循环
+  // tick，保证刚完成 initMobileLocalDatabase() 后的同步紧接断言稳定。
+  backgroundSeedPromise = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      if (controller.signal.aborted) {
+        resolve();
+        return;
+      }
+      // R3-M03：通知去重——底层每 4 本及全部完成时都会回调（收尾批次可能
+      // 以相同的 seededSoFar 连续回调两次），只有计数真正增长才通知监听器，
+      // 避免书架/今日页对同一进度快照重复刷新。`done: true` 契约保持不变。
+      let lastNotifiedCount = 0;
+      seedRemainingDemoBooks(driver, {
+        signal: controller.signal,
+        onBatchCommitted: ({ seededSoFar }) => {
+          if (seededSoFar <= lastNotifiedCount) {
+            return;
+          }
+          lastNotifiedCount = seededSoFar;
+          notifyDemoCatalogSeedChanged();
+        },
+      }).then(
+        () => resolve(),
+        () => resolve(),
+      );
+    }, 0);
+  });
+}
 
 async function runInit(): Promise<MobileDatabaseInitResult> {
   let driver: SqliteDriver;
@@ -61,6 +134,10 @@ async function runInit(): Promise<MobileDatabaseInitResult> {
   if (!boot.ok) {
     // 迁移失败 / 版本过高被拒绝降级：驱动处于不可信状态，必须关掉，
     // 绝不让任何业务代码拿到只建了一半表的连接。
+    // 同时中止任何残留的后台种子，绝不给失败驱动启动新的后台种子。
+    backgroundSeedAbortController?.abort();
+    backgroundSeedAbortController = null;
+    backgroundSeedPromise = null;
     activeDriver = null;
     await driver.close().catch(() => undefined);
     const result: MobileDatabaseInitResult = { ok: false, error: boot.error };
@@ -70,6 +147,8 @@ async function runInit(): Promise<MobileDatabaseInitResult> {
     return result;
   }
   activeDriver = driver;
+  // Phase 2 非阻塞启动：不影响 initMobileLocalDatabase() 的返回时机。
+  startBackgroundSeed(driver);
   const result: MobileDatabaseInitResult = {
     ok: true,
     driver,
@@ -109,6 +188,12 @@ export function getBootstrapResult(): BootstrapResult | null {
 
 /** 仅供测试 / 探针：重置单例状态（不会关闭已打开连接）。 */
 export function resetMobileDatabaseSingletonForTest(): void {
+  // 中止后台种子并复位其单例状态，绝不往已关连接写数据。
+  backgroundSeedAbortController?.abort();
+  backgroundSeedAbortController = null;
+  backgroundSeedPromise = null;
+  // 清理订阅监听器集合；此前返回的取消订阅函数仍可安全调用（delete 幂等）。
+  demoCatalogSeedListeners.clear();
   initPromise = null;
   activeDriver = null;
   lastResult = null;

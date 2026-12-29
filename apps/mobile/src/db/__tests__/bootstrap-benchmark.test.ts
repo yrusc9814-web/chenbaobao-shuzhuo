@@ -10,10 +10,11 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { bootstrapLocalDatabase } from '../bootstrap';
+import { bootstrapLocalDatabase, seedRemainingDemoBooks } from '../bootstrap';
 import type { SqliteDriver } from '../driver';
 import { upsertBookPack } from '../book-pack-store';
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { DEMO_BOOK_PACK_IDS, loadPrimaryDemoBookPack } from '../demo-packs';
+import { listLibraryBooks } from '../library-store';
 import { runLocalMigrations } from '../migrations';
 import { currentPid, loadNodeFs, loadNodeOs, openNodeSqliteTestDriver } from './node-sqlite-driver';
 
@@ -66,6 +67,7 @@ describe('冷启耗时基准', () => {
       const start = performance.now();
       const snapshot = await bootstrapLocalDatabase(driver);
       const elapsed = performance.now() - start;
+      console.log(`[bench] 内存首次冷启 ${elapsed.toFixed(2)} ms`);
       expect(snapshot.seededBookCount).toBe(1);
       expect(snapshot.elapsedMs).toBeLessThanOrEqual(Math.ceil(elapsed) + 5);
       // 任务要求 < 300ms 目标、< 3s 硬上限。
@@ -82,6 +84,7 @@ describe('冷启耗时基准', () => {
       const start = performance.now();
       const snapshot = await bootstrapLocalDatabase(driver);
       const elapsed = performance.now() - start;
+      console.log(`[bench] 内存二次冷启 ${elapsed.toFixed(2)} ms`);
       expect(snapshot.seededBookCount).toBe(0);
       expect(elapsed).toBeLessThan(50);
     } finally {
@@ -103,11 +106,11 @@ describe('冷启耗时基准', () => {
     expect(max).toBeLessThan(3000);
   });
 
-  it('单本完整书（《关键对话》13 章 / 1556 段）10 次重复导入平均 < 50ms（幂等快路径）', async () => {
+  it('单本完整书（《关键对话》v2 正式版 13 章 / 1556 段）10 次重复导入平均 < 50ms（幂等快路径）', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       await runLocalMigrations(driver);
-      const pack = DEMO_BOOK_PACKS[0];
+      const pack = loadPrimaryDemoBookPack();
       expect(pack).toBeDefined();
       await upsertBookPack(driver, pack, { sourceType: 'demo_pack' });
       const samples: number[] = [];
@@ -125,4 +128,36 @@ describe('冷启耗时基准', () => {
       await driver.close();
     }
   });
+
+  it('21 本全量入库后连续 10 次 listLibraryBooks 平均耗时 < 30ms，并打印实测值', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await bootstrapLocalDatabase(driver);
+      await seedRemainingDemoBooks(driver, { yieldBetweenBooks: false });
+
+      const bookCount = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM books WHERE archived = 0',
+      );
+      const questionCount = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM questions WHERE archived = 0',
+      );
+      expect(bookCount?.count).toBe(21);
+      expect(questionCount?.count).toBe(1135);
+
+      const expectedOrder = [...DEMO_BOOK_PACK_IDS];
+      const samples: number[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const start = performance.now();
+        const books = await listLibraryBooks(driver);
+        samples.push(performance.now() - start);
+        expect(books).toHaveLength(21);
+        expect(books.map((book) => book.packId)).toEqual(expectedOrder);
+      }
+      const average = samples.reduce((total, value) => total + value, 0) / samples.length;
+      console.log(`[bench] 21 本 listLibraryBooks 10 次平均 ${average.toFixed(2)} ms / 次`);
+      expect(average).toBeLessThan(30);
+    } finally {
+      await driver.close();
+    }
+  }, 30_000);
 });

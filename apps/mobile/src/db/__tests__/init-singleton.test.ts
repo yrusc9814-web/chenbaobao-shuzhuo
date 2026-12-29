@@ -18,6 +18,17 @@ const holders = vi.hoisted(() => ({
 
 const bootstrapHolders = vi.hoisted(() => ({
   impl: null as null | ((driver: SqliteDriver) => Promise<unknown>),
+  seedImpl: null as null | ((
+    driver: SqliteDriver,
+    options?: {
+      readonly onBatchCommitted?: (progress: {
+        readonly seededSoFar: number;
+        readonly completedIndex: number;
+        readonly totalCatalogCount: number;
+        readonly done: boolean;
+      }) => void;
+    },
+  ) => Promise<unknown>),
 }));
 
 vi.mock('../bootstrap', async () => {
@@ -30,6 +41,13 @@ vi.mock('../bootstrap', async () => {
       }
       return actual.bootstrapLocalDatabaseSafe(driver);
     },
+    seedRemainingDemoBooks: (
+      driver: SqliteDriver,
+      options?: Parameters<typeof actual.seedRemainingDemoBooks>[1],
+    ) =>
+      bootstrapHolders.seedImpl !== null
+        ? bootstrapHolders.seedImpl(driver, options)
+        : actual.seedRemainingDemoBooks(driver, options),
   };
 });
 
@@ -50,16 +68,30 @@ const {
   getMobileDatabaseInitResult,
   initMobileLocalDatabase,
   resetMobileDatabaseSingletonForTest,
+  subscribeDemoCatalogSeedChanged,
+  waitForBackgroundDemoSeedForTest,
 } = await import('../init');
+const { APP_META_KEYS, readAppMeta } = await import('../app-meta');
 const { openNodeSqliteTestDriver, currentPid, loadNodeFs, loadNodeOs } = await import(
   './node-sqlite-driver'
 );
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function removeTempDb(path: string): void {
+  loadNodeFs().rmSync(path, { force: true });
+  loadNodeFs().rmSync(`${path}-wal`, { force: true });
+  loadNodeFs().rmSync(`${path}-shm`, { force: true });
+}
 
 afterEach(() => {
   resetMobileDatabaseSingletonForTest();
   holders.open = null;
   holders.calls = 0;
   bootstrapHolders.impl = null;
+  bootstrapHolders.seedImpl = null;
 });
 
 function tempDbPath(): string {
@@ -96,6 +128,7 @@ describe('initMobileLocalDatabase', () => {
       const books = await driver.getAll<{ id: string }>('SELECT id FROM books ORDER BY id');
       expect(books).toHaveLength(1);
     } finally {
+      resetMobileDatabaseSingletonForTest();
       await driver.close();
       loadNodeFs().rmSync(path, { force: true });
       loadNodeFs().rmSync(`${path}-wal`, { force: true });
@@ -218,10 +251,173 @@ describe('initMobileLocalDatabase', () => {
       expect(second.snapshot.clientInstallId).toBe(first.snapshot.clientInstallId);
       expect(second.snapshot.seededBookCount).toBe(0);
     } finally {
+      resetMobileDatabaseSingletonForTest();
       await driver.close();
       loadNodeFs().rmSync(path, { force: true });
       loadNodeFs().rmSync(`${path}-wal`, { force: true });
       loadNodeFs().rmSync(`${path}-shm`, { force: true });
+    }
+  });
+
+  it('初始化成功后后台种子分批入库完成：21 本 / 1135 题 / catalog 版本 v4，并触发订阅通知', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    holders.open = async () => driver;
+    let seedChangedCalls = 0;
+    let cancelledAfterFirstCalls = 0;
+    const unsubscribeAll = subscribeDemoCatalogSeedChanged(() => {
+      seedChangedCalls += 1;
+    });
+    let unsubscribeOnce: (() => void) | null = null;
+    unsubscribeOnce = subscribeDemoCatalogSeedChanged(() => {
+      cancelledAfterFirstCalls += 1;
+      // 第一次通知后立即取消订阅：后续分批通知不应再触达该监听器。
+      unsubscribeOnce?.();
+    });
+    try {
+      const first = await initMobileLocalDatabase();
+      expect(first.ok).toBe(true);
+      if (!first.ok) {
+        throw new Error(`初始化失败：${first.error}`);
+      }
+      // Phase 1 返回时只入库目录第 0 本《关键对话》。
+      expect(first.snapshot.seededBookCount).toBe(1);
+      const booksRightAfterInit = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM books WHERE archived = 0',
+      );
+      expect(booksRightAfterInit?.count).toBe(1);
+
+      await waitForBackgroundDemoSeedForTest();
+      const books = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM books WHERE archived = 0',
+      );
+      const questions = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM questions WHERE archived = 0',
+      );
+      expect(books?.count).toBe(21);
+      expect(questions?.count).toBe(1135);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v4');
+      expect(seedChangedCalls).toBeGreaterThan(1);
+      // 取消订阅后不再收到后续通知。
+      expect(cancelledAfterFirstCalls).toBe(1);
+    } finally {
+      unsubscribeOnce?.();
+      unsubscribeAll();
+      resetMobileDatabaseSingletonForTest();
+      await driver.close();
+      removeTempDb(path);
+    }
+  }, 30_000);
+
+  it('reset 中止后台种子：不写 catalog 版本、不继续落库且不向已关闭驱动残留写入', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    let closedSqlCalls = 0;
+    let closed = false;
+    const trackedDriver: SqliteDriver = new Proxy(driver, {
+      get(target, prop, receiver) {
+        if (
+          closed &&
+          (prop === 'exec' ||
+            prop === 'run' ||
+            prop === 'getFirst' ||
+            prop === 'getAll' ||
+            prop === 'withTransaction')
+        ) {
+          closedSqlCalls += 1;
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    holders.open = async () => trackedDriver;
+    try {
+      const init = await initMobileLocalDatabase();
+      expect(init.ok).toBe(true);
+      expect(holders.calls).toBe(1);
+
+      // 等后台种子确实开始分片入库（books > 1）后立即复位。
+      const deadline = Date.now() + 3_000;
+      let booksBeforeReset = 0;
+      while (Date.now() < deadline) {
+        const row = await driver.getFirst<{ count: number }>('SELECT COUNT(*) AS count FROM books');
+        booksBeforeReset = row?.count ?? 0;
+        if (booksBeforeReset > 1) {
+          break;
+        }
+        await delay(5);
+      }
+      expect(booksBeforeReset).toBeGreaterThan(1);
+
+      resetMobileDatabaseSingletonForTest();
+      expect(getMobileDatabase()).toBeNull();
+      // 复位后后台种子 Promise 已清空：等待函数应立即 resolve。
+      await waitForBackgroundDemoSeedForTest();
+
+      // 复位后在途的一本收尾即停：不写 catalog 版本，书数也不再增长。
+      await delay(120);
+      const booksAfterReset = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM books',
+      );
+      expect(booksAfterReset?.count ?? 0).toBeLessThan(21);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBeNull();
+
+      await delay(80);
+      const booksLater = await driver.getFirst<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM books',
+      );
+      expect(booksLater?.count).toBe(booksAfterReset?.count);
+
+      // 关闭驱动后再等一个事件循环：绝不能有向已关闭驱动残留的 SQL 调用。
+      closed = true;
+      await trackedDriver.close();
+      await delay(80);
+      expect(closedSqlCalls).toBe(0);
+      await expect(driver.getFirst('SELECT 1')).rejects.toThrow(/已关闭/);
+    } finally {
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
+    }
+  }, 30_000);
+
+  it('Phase 2 通知去重：相同 seededSoFar 连续回调两次只通知监听器 1 次（R3-M03）', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    holders.open = async () => driver;
+    // mock seedRemainingDemoBooks：收尾批次以相同 seededSoFar 连续回调
+    // （done:false 与 done:true），模拟真实底层「最后一批 4 本 + 收尾 done」形态。
+    bootstrapHolders.seedImpl = async (_mockDriver, options) => {
+      const onBatchCommitted = options?.onBatchCommitted;
+      onBatchCommitted?.({
+        seededSoFar: 4,
+        completedIndex: 3,
+        totalCatalogCount: 21,
+        done: false,
+      });
+      onBatchCommitted?.({
+        seededSoFar: 4,
+        completedIndex: 3,
+        totalCatalogCount: 21,
+        done: true,
+      });
+      return { seededBookCount: 4, elapsedMs: 0 };
+    };
+    let notified = 0;
+    const unsubscribe = subscribeDemoCatalogSeedChanged(() => {
+      notified += 1;
+    });
+    try {
+      const init = await initMobileLocalDatabase();
+      expect(init.ok).toBe(true);
+      await waitForBackgroundDemoSeedForTest();
+      // 两次底层回调中第二次（seededSoFar 未增长）必须被去重，监听器只收到 1 次。
+      expect(notified).toBe(1);
+    } finally {
+      unsubscribe();
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
     }
   });
 });

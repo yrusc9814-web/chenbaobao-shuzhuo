@@ -6,20 +6,29 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { readAppMeta, APP_META_KEYS, writeAppMeta } from '../app-meta';
-import { bootstrapLocalDatabase } from '../bootstrap';
+import { readAppMeta, APP_META_KEYS, dismissDemoPackId, readDismissedDemoPackIds, writeAppMeta } from '../app-meta';
+import {
+  bootstrapLocalDatabase,
+  listDismissedBuiltinDemoPacks,
+  restoreBuiltinDemoPacks,
+  seedRemainingDemoBooks,
+} from '../bootstrap';
+import { deleteBookFromLibrary } from '../book-delete';
 import { upsertBookPack } from '../book-pack-store';
 import {
   DEMO_BOOK_PACK_IDS,
-  DEMO_BOOK_PACKS,
   DEMO_BOOK_SEED_VERSION,
   RETIRED_DEMO_BOOK_PACK_IDS,
+  loadDemoBookPack,
+  loadPrimaryDemoBookPack,
 } from '../demo-packs';
+import { upsertParagraphHighlight } from '../highlight-store';
 import {
   loadOrStartPracticeSession,
   loadPracticeSessionSnapshot,
   savePracticeDraft,
 } from '../practice-store';
+import { listLibraryBooks } from '../library-store';
 import { buildPackFixture } from './fixtures';
 import type { SqliteDriver } from '../driver';
 import {
@@ -95,6 +104,81 @@ interface ReadingProgressRow {
   readonly resume_paragraph_index: number;
   readonly local_scroll_offset: number;
   readonly updated_at_ms: number;
+}
+
+/**
+ * 构造真实 12 题 v1 形态的《关键对话》旧版夹具。
+ *
+ * 从 v2 原始 JSON 切片：题 / 卡 / 灵感 / 剧本全部取真实旧 ID；对 q9 / q10
+ * 改写题干（contentHash 外部值随意填，权威哈希由解析器现算——题干变了
+ * 现算哈希必然与 v2 不同，升级路径会正确标 stale）。
+ */
+function buildV1GuanJianDuiHuaFixture(): Record<string, unknown> {
+  const v2 = loadPrimaryDemoBookPack() as {
+    packId: string;
+    [key: string]: unknown;
+    questions: { id: string; prompt: string; [key: string]: unknown }[];
+    knowledgeCards: { id: string; [key: string]: unknown }[];
+    inspirations: { id: string; [key: string]: unknown }[];
+    roleplayScenarios: { id: string; [key: string]: unknown }[];
+  };
+  const oldQuestionIds = Array.from({ length: 12 }, (_, index) => {
+    const suffix = String(index + 1).padStart(2, '0');
+    return `q-gjdjh-${suffix}`;
+  });
+  const questions = oldQuestionIds.map((id) => {
+    const source = v2.questions.find((question) => question.id === id);
+    if (source === undefined) {
+      throw new Error(`v2 JSON 缺少旧题 ${id}，无法构造 v1 夹具`);
+    }
+    // 旧版 q9 / q10 题干与 v2 不同：追加旧版差异文案并填一个不同的外部哈希
+    // （权威哈希现算后与 v2 版本必然不同 → 升级时这两题标 stale = 1）。
+    if (id === 'q-gjdjh-09' || id === 'q-gjdjh-10') {
+      return {
+        ...source,
+        prompt: `${source.prompt}（v1 旧版题干：当时的第一反应是什么？）`,
+        contentHash: `v1-legacy-${id}-hash`,
+      };
+    }
+    return { ...source };
+  });
+  const cardIds = [
+    'card-gjdjh-safety',
+    'card-gjdjh-contrast',
+    'card-gjdjh-thought',
+    'card-gjdjh-state',
+  ];
+  const knowledgeCards = cardIds.map((id) => {
+    const source = v2.knowledgeCards.find((card) => card.id === id);
+    if (source === undefined) {
+      throw new Error(`v2 JSON 缺少旧卡 ${id}，无法构造 v1 夹具`);
+    }
+    return { ...source };
+  });
+  const inspirations = Array.from({ length: 4 }, (_, index) => {
+    const id = `insp-gjdjh-${String(index + 1).padStart(2, '0')}`;
+    const source = v2.inspirations.find((item) => item.id === id);
+    if (source === undefined) {
+      throw new Error(`v2 JSON 缺少旧灵感 ${id}，无法构造 v1 夹具`);
+    }
+    return { ...source };
+  });
+  const roleplayScenarios = Array.from({ length: 2 }, (_, index) => {
+    const id = `rp-gjdjh-${String(index + 1).padStart(2, '0')}`;
+    const source = v2.roleplayScenarios.find((item) => item.id === id);
+    if (source === undefined) {
+      throw new Error(`v2 JSON 缺少旧剧本 ${id}，无法构造 v1 夹具`);
+    }
+    return { ...source };
+  });
+  return {
+    ...v2,
+    packVersion: 1,
+    questions,
+    knowledgeCards,
+    inspirations,
+    roleplayScenarios,
+  };
 }
 
 async function readProgressRow(
@@ -407,26 +491,26 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
 
       expect(await countRows(driver, 'books')).toBe(1);
       expect(await countRows(driver, 'chapters')).toBe(13);
-      expect(await countRows(driver, 'knowledge_cards')).toBe(4);
-      expect(await countRows(driver, 'questions')).toBe(12);
-      expect(await countRows(driver, 'inspirations')).toBe(4);
-      expect(await countRows(driver, 'roleplay_scenarios')).toBe(2);
+      expect(await countRows(driver, 'knowledge_cards')).toBe(20);
+      expect(await countRows(driver, 'questions')).toBe(70);
+      expect(await countRows(driver, 'inspirations')).toBe(14);
+      expect(await countRows(driver, 'roleplay_scenarios')).toBe(6);
       expect(await countRows(driver, 'reading_progress')).toBe(1);
 
-      // 《关键对话》按资产逐项落库：13 章 / 1556 段 / 4 卡 / 12 题 / 2 剧本 / 4 灵感。
+      // Phase 1 只入库《关键对话》：13 章 / 1556 段 / 20 卡 / 70 题 / 6 剧本 / 14 灵感（packVersion 2）。
       expect(await countGuanJianDuihua(driver)).toEqual({
         chapters: 13,
         paragraphs: 1556,
-        cards: 4,
-        questions: 12,
-        roleplayScenarios: 2,
-        inspirations: 4,
+        cards: 20,
+        questions: 70,
+        roleplayScenarios: 6,
+        inspirations: 14,
       });
       const guanJianBook = await driver.getFirst<{ kind: string; pack_version: number }>(
         'SELECT kind, pack_version FROM books WHERE pack_id = ?',
         [GUAN_JIAN_DUI_HUA_ID],
       );
-      expect(guanJianBook).toEqual({ kind: 'methodology', pack_version: 1 });
+      expect(guanJianBook).toEqual({ kind: 'methodology', pack_version: 2 });
 
       // 三种题型都已在 questions 表里。
       const types = await driver.getAll<{ type: string }>(
@@ -438,19 +522,23 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         'true_false',
       ]);
 
-      // 题库/卡片/情景全部归属《关键对话》。
+      // Phase 1 后 books 只有《关键对话》一行（其余 20 本由 Phase 2 后台入库）。
       const packs = await driver.getAll<{ pack_id: string }>(
         'SELECT pack_id FROM books ORDER BY pack_id',
       );
-      expect(packs.map((row) => row.pack_id)).toEqual([...DEMO_BOOK_PACK_IDS].sort());
+      expect(packs.map((row) => row.pack_id)).toEqual([GUAN_JIAN_DUI_HUA_ID]);
 
-      // 同步游标与种子版本已就位。
+      // 同步游标与种子版本已就位；Phase 1 基准时间戳已写入。
       const cursor = await driver.getFirst<{ last_server_seq: number }>(
         'SELECT last_server_seq FROM sync_cursor WHERE id = 1',
       );
       expect(cursor?.last_server_seq).toBe(0);
-      expect(DEMO_BOOK_SEED_VERSION).toBe('v3');
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
+      expect(DEMO_BOOK_SEED_VERSION).toBe('v4');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v4');
+      const baseMsRaw = await readAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs);
+      expect(baseMsRaw).not.toBeNull();
+      expect(Number(baseMsRaw)).toBeGreaterThan(0);
+      expect(Number.isSafeInteger(Number(baseMsRaw))).toBe(true);
     } finally {
       await driver.close();
     }
@@ -472,7 +560,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(second.schemaVersion).toBe(4);
       expect(await countRows(driver, 'books')).toBe(1);
       expect(await countRows(driver, 'chapters')).toBe(13);
-      expect(await countRows(driver, 'questions')).toBe(12);
+      expect(await countRows(driver, 'questions')).toBe(70);
 
       // 快速幂等跳过：books 行连 updated_at_ms 都没被碰。
       const secondBookRows = await driver.getAll<{ id: string; updated_at_ms: number }>(
@@ -484,7 +572,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
     }
   });
 
-  it('v2 老设备升级到 v3：清理旧 3 本 demo_pack，保留《关键对话》进度与用户自导书', async () => {
+  it('v2 老设备升级到 v4：清理旧 3 本 demo_pack，保留《关键对话》进度与用户自导书', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       // 模拟 v2 老库：迁移完成 + 旧 3 本合成 demo_pack + 《关键对话》+ 用户自导书 + 种子版本 v2。
@@ -510,7 +598,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
           [100 + RETIRED_DEMO_BOOK_PACK_IDS.indexOf(retiredPackId), `deferred-${retiredPackId}`, retiredPackId],
         );
       }
-      const guanJianInsert = await upsertBookPack(driver, DEMO_BOOK_PACKS[0], {
+      const guanJianInsert = await upsertBookPack(driver, loadPrimaryDemoBookPack(), {
         sourceType: 'demo_pack',
         nowMs: 1000,
       });
@@ -578,13 +666,14 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(await loadPracticeSessionSnapshot(driver)).not.toBeNull();
       expect(await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts)).toContain('旧示范书未提交草稿');
 
-      // 冷启：种子版本从 v2 升到 v3，清理旧 3 本，保留《关键对话》与用户自导书。
+      // 冷启：种子版本从 v2 升到 v4，清理旧 3 本，保留《关键对话》与用户自导书。
+      // 既有《关键对话》已是 v2 同版本同哈希，快速跳过，故 seededBookCount = 0。
       const snapshot = await bootstrapLocalDatabase(driver);
       expect(snapshot.schemaVersion).toBe(4);
       expect(snapshot.seedRan).toBe(true);
       expect(snapshot.seededBookCount).toBe(0);
       expect(snapshot.clientInstallId).toBe('old-install-id');
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v4');
 
       const remainingPackIds = (
         await driver.getAll<{ pack_id: string }>('SELECT pack_id FROM books ORDER BY pack_id')
@@ -632,10 +721,10 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(await countGuanJianDuihua(driver)).toEqual({
         chapters: 13,
         paragraphs: 1556,
-        cards: 4,
-        questions: 12,
-        roleplayScenarios: 2,
-        inspirations: 4,
+        cards: 20,
+        questions: 70,
+        roleplayScenarios: 6,
+        inspirations: 14,
       });
 
       // 用户自导书原封未动。
@@ -652,18 +741,19 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
     }
   });
 
-  it('v2 老库已将《关键对话》升至 pack_version=2：冷启升 v3 不降级崩溃，且幂等跳过', async () => {
+  it('v4 老库已将《关键对话》升至 pack_version=3：冷启升 v4 不降级崩溃，且幂等跳过', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       await runLocalMigrations(driver);
-      const basePack = DEMO_BOOK_PACKS[0] as Record<string, unknown>;
-      const upgradedPack = { ...basePack, packVersion: 2 };
+      // 目录期望 packVersion 2；本地已手动升到 3，冷启绝不降级。
+      const basePack = loadPrimaryDemoBookPack() as Record<string, unknown>;
+      const upgradedPack = { ...basePack, packVersion: 3 };
       const inserted = await upsertBookPack(driver, upgradedPack, {
         sourceType: 'demo_pack',
         nowMs: 1000,
       });
       expect(inserted.action).toBe('inserted');
-      expect(inserted.packVersion).toBe(2);
+      expect(inserted.packVersion).toBe(3);
 
       // 同时预置一本旧示范书，确认清理流程仍正常执行。
       const retiredId = RETIRED_DEMO_BOOK_PACK_IDS[0];
@@ -676,13 +766,13 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       const snapshot = await bootstrapLocalDatabase(driver);
       expect(snapshot.seedRan).toBe(true);
       expect(snapshot.seededBookCount).toBe(0);
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v4');
 
       const guanJianRow = await driver.getFirst<{ source_type: string; pack_version: number }>(
         'SELECT source_type, pack_version FROM books WHERE pack_id = ?',
         [GUAN_JIAN_DUI_HUA_ID],
       );
-      expect(guanJianRow).toEqual({ source_type: 'demo_pack', pack_version: 2 });
+      expect(guanJianRow).toEqual({ source_type: 'demo_pack', pack_version: 3 });
       expect(await countRowsWhere(driver, 'books', 'id = ?', [retiredId])).toBe(0);
 
       // 二次调用完全幂等。
@@ -693,7 +783,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         'SELECT pack_version FROM books WHERE pack_id = ?',
         [GUAN_JIAN_DUI_HUA_ID],
       );
-      expect(guanJianAfter?.pack_version).toBe(2);
+      expect(guanJianAfter?.pack_version).toBe(3);
     } finally {
       await driver.close();
     }
@@ -745,7 +835,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
 
       const snapshot = await bootstrapLocalDatabase(driver);
       expect(snapshot.seedRan).toBe(true);
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v3');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v4');
 
       // 同 ID 用户导入书及其 deferred 行原样保留。
       expect(
@@ -826,4 +916,511 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       await driver.close();
     }
   });
+});
+
+describe('V4 全库 21 本：两阶段冷启 / 断点续装 / 离线恢复集成', () => {
+  it(
+    '空库 Phase 1 + Phase 2 全量入库：黄金顺序、1135 题、catalog 版本写入',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        const first = await bootstrapLocalDatabase(driver);
+        expect(first.seedRan).toBe(true);
+        expect(first.seededBookCount).toBe(1);
+
+        const second = await seedRemainingDemoBooks(driver, { yieldBetweenBooks: false });
+        expect(second.alreadyComplete).toBe(false);
+        expect(second.seededBookCount).toBe(20);
+
+        expect(await countRows(driver, 'books')).toBe(21);
+        expect(await countRows(driver, 'questions')).toBe(1135);
+
+        const order = (await listLibraryBooks(driver)).map((book) => book.packId);
+        expect(order).toEqual([...DEMO_BOOK_PACK_IDS]);
+
+        expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v4');
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
+
+  it(
+    'v3 老设备无损升级 v4：book-10 升 v2、进度划线作答保留、book-21 保持移除、二次幂等 < 10ms',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        await runLocalMigrations(driver);
+
+        // 预置真实 12 题 v1 形态的旧版《关键对话》（题目/卡片/灵感/剧本取真实旧 ID）。
+        const v1Pack = buildV1GuanJianDuiHuaFixture();
+        const inserted = await upsertBookPack(driver, v1Pack, {
+          sourceType: 'demo_pack',
+          nowMs: 1000,
+        });
+        expect(inserted.action).toBe('inserted');
+        expect(inserted.packVersion).toBe(1);
+        const guanJianBefore = await driver.getFirst<{ pack_version: number }>(
+          'SELECT pack_version FROM books WHERE pack_id = ?',
+          [GUAN_JIAN_DUI_HUA_ID],
+        );
+        expect(guanJianBefore?.pack_version).toBe(1);
+        // v1 旧书包恰好 12 题。
+        expect(
+          await countRowsWhere(driver, 'questions', 'book_id = ?', [GUAN_JIAN_DUI_HUA_ID]),
+        ).toBe(12);
+
+        // 真实阅读进度（首章内推进到第 3 段）。
+        await driver.run(
+          `UPDATE reading_progress
+              SET reset_epoch = 2, furthest_reset_epoch = 2,
+                  furthest_chapter_index = 0, furthest_paragraph_index = 2,
+                  resume_reset_epoch = 2, resume_chapter_index = 0, resume_paragraph_index = 1,
+                  local_scroll_offset = 88.5, updated_at_ms = 4321
+            WHERE book_id = ?`,
+          [GUAN_JIAN_DUI_HUA_ID],
+        );
+        const progressBefore = await readProgressRow(driver, GUAN_JIAN_DUI_HUA_ID);
+        expect(progressBefore?.furthest_paragraph_index).toBe(2);
+
+        // 真实划线（首章第一段原文引文，哈希取 chapters 表现值）。
+        const chapterRow = await driver.getFirst<{ content_hash: string; paragraphs_json: string }>(
+          'SELECT content_hash, paragraphs_json FROM chapters WHERE book_id = ? AND chapter_index = 0',
+          [GUAN_JIAN_DUI_HUA_ID],
+        );
+        expect(chapterRow).not.toBeNull();
+        const paragraphs = JSON.parse(chapterRow!.paragraphs_json) as string[];
+        expect(paragraphs.length).toBeGreaterThan(0);
+        const firstQuote = paragraphs[0];
+        if (firstQuote === undefined || firstQuote.trim().length === 0) {
+          throw new Error('《关键对话》首章第一段不存在或为空，无法构造划线夹具');
+        }
+        const highlightResult = await upsertParagraphHighlight(driver, {
+          bookId: GUAN_JIAN_DUI_HUA_ID,
+          chapterIndex: 0,
+          paragraphIndex: 0,
+          quote: firstQuote,
+          note: '升级前写下的想法',
+          localDate: '2026-12-27',
+          nowMs: 1500,
+        });
+        expect(highlightResult.created).toBe(true);
+        const highlightCountBefore = await countRowsWhere(driver, 'highlights', 'book_id = ?', [
+          GUAN_JIAN_DUI_HUA_ID,
+        ]);
+        expect(highlightCountBefore).toBe(1);
+
+        // 历史作答：写在真实旧题 ID 上（含升级后会标 stale 的 q9 / q10）。
+        const attemptQuestionIds = ['q-gjdjh-09', 'q-gjdjh-10', 'q-gjdjh-01'];
+        const questionTypeRows = await driver.getAll<{ id: string; type: string }>(
+          `SELECT id, type FROM questions
+            WHERE book_id = ? AND id IN ('q-gjdjh-09', 'q-gjdjh-10', 'q-gjdjh-01')`,
+          [GUAN_JIAN_DUI_HUA_ID],
+        );
+        expect(questionTypeRows).toHaveLength(3);
+        for (const [index, questionId] of attemptQuestionIds.entries()) {
+          const row = questionTypeRows.find((item) => item.id === questionId);
+          expect(row).toBeDefined();
+          await driver.run(
+            `INSERT INTO quiz_attempts
+               (client_event_id, local_seq, book_id, question_id, question_type, status,
+                is_correct, self_rated_mastered, answered_local_date, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, 'graded', 1, 0, '2026-12-27', ?)`,
+            [
+              `attempt-old-${index}`,
+              10 + index,
+              GUAN_JIAN_DUI_HUA_ID,
+              questionId,
+              row!.type,
+              1600 + index,
+            ],
+          );
+        }
+        const attemptCountBefore = await countRowsWhere(driver, 'quiz_attempts', 'book_id = ?', [
+          GUAN_JIAN_DUI_HUA_ID,
+        ]);
+        expect(attemptCountBefore).toBe(3);
+
+        // 模拟 v3 设备：book-21 已被用户移除 + 种子版本 v3。
+        await dismissDemoPackId(driver, 'book-21-xiang-tu-zhong-guo', 1700);
+        await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v3', 1700);
+        await writeAppMeta(driver, APP_META_KEYS.clientInstallId, 'old-v3-install-id', 1000);
+
+        // 冷启 Phase 1 + Phase 2。
+        const phase1 = await bootstrapLocalDatabase(driver);
+        expect(phase1.schemaVersion).toBe(4);
+        expect(phase1.clientInstallId).toBe('old-v3-install-id');
+        const phase2 = await seedRemainingDemoBooks(driver, { yieldBetweenBooks: false });
+        expect(phase2.alreadyComplete).toBe(false);
+
+        // book-10 升到 pack_version 2，活跃题 70 题（归档旧题行保留但不计入活跃）。
+        const guanJianAfter = await driver.getFirst<{ pack_version: number }>(
+          'SELECT pack_version FROM books WHERE pack_id = ?',
+          [GUAN_JIAN_DUI_HUA_ID],
+        );
+        expect(guanJianAfter?.pack_version).toBe(2);
+        expect(
+          await countRowsWhere(
+            driver,
+            'questions',
+            'book_id = ? AND archived = 0',
+            [GUAN_JIAN_DUI_HUA_ID],
+          ),
+        ).toBe(70);
+
+        // q9 / q10 题干在 v1 时被改过 → 升级后标 stale = 1，且内容态已更新为 v2。
+        const v2Raw = loadPrimaryDemoBookPack() as {
+          questions: { id: string; prompt: string }[];
+        };
+        for (const staleId of ['q-gjdjh-09', 'q-gjdjh-10']) {
+          const row = await driver.getFirst<{ prompt: string; stale: number }>(
+            'SELECT prompt, stale FROM questions WHERE book_id = ? AND id = ?',
+            [GUAN_JIAN_DUI_HUA_ID, staleId],
+          );
+          expect(row).not.toBeNull();
+          expect(row!.stale).toBe(1);
+          const v2Prompt = v2Raw.questions.find((question) => question.id === staleId)?.prompt;
+          expect(v2Prompt).toBeDefined();
+          expect(row!.prompt).toBe(v2Prompt);
+          expect(row!.prompt).not.toContain('v1 旧版题干');
+        }
+
+        // 进度、划线、历史作答逐项无损保留（作答含 q9/q10 真实旧题 ID 记录）。
+        expect(await readProgressRow(driver, GUAN_JIAN_DUI_HUA_ID)).toEqual(progressBefore);
+        expect(
+          await countRowsWhere(driver, 'highlights', 'book_id = ?', [GUAN_JIAN_DUI_HUA_ID]),
+        ).toBe(1);
+        const attemptsAfter = await driver.getAll<{ question_id: string }>(
+          'SELECT question_id FROM quiz_attempts WHERE book_id = ? ORDER BY created_at_ms',
+          [GUAN_JIAN_DUI_HUA_ID],
+        );
+        expect(attemptsAfter.map((row) => row.question_id)).toEqual([
+          'q-gjdjh-09',
+          'q-gjdjh-10',
+          'q-gjdjh-01',
+        ]);
+
+        // books 共 20 行：book-21 只在 dismissed 清单中，从未入库（Phase 2 跳过不 load）。
+        expect(await countRows(driver, 'books')).toBe(20);
+        const activeBookIds = (
+          await driver.getAll<{ pack_id: string }>('SELECT pack_id FROM books WHERE archived = 0')
+        ).map((row) => row.pack_id);
+        expect(activeBookIds).toHaveLength(20);
+        expect(activeBookIds).not.toContain('book-21-xiang-tu-zhong-guo');
+        const dismissed = await readDismissedDemoPackIds(driver);
+        expect(dismissed.has('book-21-xiang-tu-zhong-guo')).toBe(true);
+
+        // 书架顺序 = 目录顺序去掉 book-21。
+        const order = (await listLibraryBooks(driver)).map((book) => book.packId);
+        expect(order).toEqual(
+          [...DEMO_BOOK_PACK_IDS].filter((id) => id !== 'book-21-xiang-tu-zhong-guo'),
+        );
+
+        // 二次调用快速幂等：alreadyComplete 且耗时 < 10ms。
+        const wallStart = performance.now();
+        const rerun = await seedRemainingDemoBooks(driver, { yieldBetweenBooks: false });
+        const wallElapsed = performance.now() - wallStart;
+        expect(rerun.alreadyComplete).toBe(true);
+        expect(rerun.seededBookCount).toBe(0);
+        expect(rerun.elapsedMs).toBeLessThan(10);
+        expect(wallElapsed).toBeLessThan(10);
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
+
+  it(
+    'Phase 2 中途 AbortController 中断后断点续装：补齐 21 本且顺序不变',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        // Phase 1：入库目录第 0 本《关键对话》。
+        const phase1 = await bootstrapLocalDatabase(driver);
+        expect(phase1.seededBookCount).toBe(1);
+
+        // Phase 2：第 4 本入库（连同 Phase 1 共 5 本）后中止。
+        const controller = new AbortController();
+        const firstRun = await seedRemainingDemoBooks(driver, {
+          yieldBetweenBooks: true,
+          yieldDelayMs: 1,
+          signal: controller.signal,
+          onBatchCommitted: (progress) => {
+            if (progress.seededSoFar >= 4) {
+              controller.abort();
+            }
+          },
+        });
+        expect(firstRun.alreadyComplete).toBe(false);
+        expect(firstRun.seededBookCount).toBe(4);
+
+        // 中断时不提前写 catalog 版本，books 恰为 5 本。
+        expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBeNull();
+        const booksAfterAbort = await countRows(driver, 'books');
+        expect(booksAfterAbort).toBeLessThan(21);
+        expect(booksAfterAbort).toBe(5);
+
+        // 断点续装：同步跑完补齐剩余 16 本。
+        const resumeRun = await seedRemainingDemoBooks(driver, { yieldBetweenBooks: false });
+        expect(resumeRun.alreadyComplete).toBe(false);
+        expect(await countRows(driver, 'books')).toBe(21);
+        expect(await countRows(driver, 'questions')).toBe(1135);
+        expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v4');
+
+        const order = (await listLibraryBooks(driver)).map((book) => book.packId);
+        expect(order).toEqual([...DEMO_BOOK_PACK_IDS]);
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
+
+  it(
+    'Phase 2 批次通知恰好 5 次（4/8/12/16 done:false + 20 done:true）',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        const phase1 = await bootstrapLocalDatabase(driver);
+        expect(phase1.seededBookCount).toBe(1);
+
+        const events: {
+          seededSoFar: number;
+          completedIndex: number;
+          totalCatalogCount: number;
+          done: boolean;
+        }[] = [];
+        const phase2 = await seedRemainingDemoBooks(driver, {
+          yieldBetweenBooks: false,
+          onBatchCommitted: (progress) => {
+            events.push({ ...progress });
+          },
+        });
+        expect(phase2.seededBookCount).toBe(20);
+        expect(events).toHaveLength(5);
+        expect(events.slice(0, 4).map((event) => event.done)).toEqual([false, false, false, false]);
+        expect(events.slice(0, 4).map((event) => event.seededSoFar)).toEqual([4, 8, 12, 16]);
+        expect(events[4]).toMatchObject({ done: true, seededSoFar: 20 });
+        for (const event of events) {
+          expect(event.totalCatalogCount).toBe(21);
+          expect(event.completedIndex).toBeGreaterThanOrEqual(0);
+          expect(event.completedIndex).toBeLessThan(21);
+        }
+        expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v4');
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
+
+  it(
+    'Phase 2 并发 TOCTOU：用户中途导入同 packId 书包后，事务内守卫跳过且绝不覆盖用户正文',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        // Phase 1：只入库《关键对话》。
+        const phase1 = await bootstrapLocalDatabase(driver);
+        expect(phase1.seededBookCount).toBe(1);
+
+        // Phase 2 慢速让出；第一次 done:false 批次时启动一次用户导入。
+        let userImportStarted = false;
+        let userImportPromise: Promise<unknown> | null = null;
+        const phase2 = await seedRemainingDemoBooks(driver, {
+          yieldBetweenBooks: true,
+          yieldDelayMs: 2,
+          onBatchCommitted: (progress) => {
+            if (!userImportStarted && progress.done === false && progress.seededSoFar >= 4) {
+              userImportStarted = true;
+              const demoPack = loadDemoBookPack('book-21-xiang-tu-zhong-guo') as {
+                chapters: { paragraphs: string[]; [key: string]: unknown }[];
+                [key: string]: unknown;
+              };
+              const userPack: Record<string, unknown> = JSON.parse(JSON.stringify(demoPack));
+              const firstChapter = (userPack.chapters as { paragraphs: string[] }[])[0];
+              if (firstChapter === undefined) {
+                throw new Error('book-21 演示包缺少首章，无法构造用户导入夹具');
+              }
+              firstChapter.paragraphs[0] = `${firstChapter.paragraphs[0]}【用户自导正文】`;
+              userImportPromise = upsertBookPack(driver, userPack, {
+                sourceType: 'book_pack',
+                nowMs: 9000,
+              });
+            }
+          },
+        });
+        expect(userImportStarted).toBe(true);
+        expect(userImportPromise).not.toBeNull();
+        await userImportPromise;
+
+        // book-21 被事务内守卫跳过：seeded 19 本。
+        expect(phase2.seededBookCount).toBe(19);
+        expect(await countRows(driver, 'books')).toBe(21);
+
+        const book21 = await driver.getFirst<{ source_type: string; archived: number }>(
+          'SELECT source_type, archived FROM books WHERE pack_id = ?',
+          ['book-21-xiang-tu-zhong-guo'],
+        );
+        expect(book21).toEqual({ source_type: 'book_pack', archived: 0 });
+
+        // 用户正文未被演示包覆盖。
+        const chapter = await driver.getFirst<{ paragraphs_json: string }>(
+          `SELECT paragraphs_json FROM chapters
+            WHERE book_id = 'book-21-xiang-tu-zhong-guo' AND chapter_index = 0`,
+        );
+        expect(chapter).not.toBeNull();
+        const paragraphs = JSON.parse(chapter!.paragraphs_json) as string[];
+        expect(paragraphs[0]).toContain('【用户自导正文】');
+
+        expect(await countRows(driver, 'questions')).toBeGreaterThan(0);
+        expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v4');
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
+
+  it(
+    '离线恢复资格：归档/活跃用户书绝不进白名单，restore 显式请求也被跳过',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        await runLocalMigrations(driver);
+
+        // 两本「用户导入的同 packId 书」：book-13（后归档）、book-14（保持活跃）。
+        for (const [packId, marker] of [
+          ['book-13-zhang-kong-tan-hua', '【用户书13正文标记】'],
+          ['book-14-fei-bao-li-gou-tong', '【用户书14正文标记】'],
+        ] as const) {
+          const demoPack = loadDemoBookPack(packId) as {
+            chapters: { paragraphs: string[]; [key: string]: unknown }[];
+            [key: string]: unknown;
+          };
+          const userPack: Record<string, unknown> = JSON.parse(JSON.stringify(demoPack));
+          const firstChapter = (userPack.chapters as { paragraphs: string[] }[])[0];
+          if (firstChapter === undefined) {
+            throw new Error(`${packId} 演示包缺少首章，无法构造用户书夹具`);
+          }
+          firstChapter.paragraphs[0] = `${firstChapter.paragraphs[0]}${marker}`;
+          const result = await upsertBookPack(driver, userPack, {
+            sourceType: 'book_pack',
+            nowMs: 1000,
+          });
+          expect(result.action).toBe('inserted');
+        }
+
+        // 归档 book-13（非 demo_pack → 只归档不 dismissed）。
+        const deleted = await deleteBookFromLibrary(driver, {
+          bookId: 'book-13-zhang-kong-tan-hua',
+          localDate: '2026-12-28',
+          nowMs: 5_000,
+        });
+        expect(deleted.deleted).toBe(true);
+
+        // 两者都不进白名单：book-13 是非 demo 归档冲突，book-14 活跃。
+        const dismissedList = await listDismissedBuiltinDemoPacks(driver);
+        const dismissedIds = dismissedList.map((item) => item.packId);
+        expect(dismissedIds).not.toContain('book-13-zhang-kong-tan-hua');
+        expect(dismissedIds).not.toContain('book-14-fei-bao-li-gou-tong');
+
+        // 显式请求恢复活跃用户书 book-14：白名单求交集后为空，绝不写库。
+        const restoredActive = await restoreBuiltinDemoPacks(driver, [
+          'book-14-fei-bao-li-gou-tong',
+        ]);
+        expect(restoredActive.restoredCount).toBe(0);
+        expect(restoredActive.restoredPackIds).toEqual([]);
+        const book14 = await driver.getFirst<{ source_type: string; archived: number }>(
+          'SELECT source_type, archived FROM books WHERE pack_id = ?',
+          ['book-14-fei-bao-li-gou-tong'],
+        );
+        expect(book14).toEqual({ source_type: 'book_pack', archived: 0 });
+        const book14Chapter = await driver.getFirst<{ paragraphs_json: string }>(
+          `SELECT paragraphs_json FROM chapters
+            WHERE book_id = 'book-14-fei-bao-li-gou-tong' AND chapter_index = 0`,
+        );
+        expect((JSON.parse(book14Chapter!.paragraphs_json) as string[])[0]).toContain(
+          '【用户书14正文标记】',
+        );
+
+        // 显式请求恢复归档用户书 book-13：同样被跳过。
+        const restoredArchived = await restoreBuiltinDemoPacks(driver, [
+          'book-13-zhang-kong-tan-hua',
+        ]);
+        expect(restoredArchived.restoredCount).toBe(0);
+        expect(restoredArchived.restoredPackIds).toEqual([]);
+        const book13 = await driver.getFirst<{ source_type: string; archived: number }>(
+          'SELECT source_type, archived FROM books WHERE pack_id = ?',
+          ['book-13-zhang-kong-tan-hua'],
+        );
+        expect(book13).toEqual({ source_type: 'book_pack', archived: 1 });
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
+
+  it(
+    '离线恢复高版本容错：v3 归档 demo 书不可恢复，同批移除的低版本书正常恢复',
+    async () => {
+      const driver = await openNodeSqliteTestDriver();
+      try {
+        // 全量入库 21 本。
+        await bootstrapLocalDatabase(driver);
+        const phase2 = await seedRemainingDemoBooks(driver, { yieldBetweenBooks: false });
+        expect(phase2.seededBookCount).toBe(20);
+        expect(await countRows(driver, 'books')).toBe(21);
+
+        // 把 book-10 手动升到 packVersion 3，然后归档 book-10 与 book-03。
+        const basePack = loadPrimaryDemoBookPack() as Record<string, unknown>;
+        const v3Pack = { ...basePack, packVersion: 3 };
+        const upgraded = await upsertBookPack(driver, v3Pack, {
+          sourceType: 'demo_pack',
+          nowMs: 2000,
+        });
+        expect(upgraded.action).toBe('upgraded');
+        for (const packId of ['book-10-guan-jian-dui-hua', 'book-03-wu-he-zhi-zhong']) {
+          const deleted = await deleteBookFromLibrary(driver, {
+            bookId: packId,
+            localDate: '2026-12-28',
+            nowMs: 5_000,
+          });
+          expect(deleted.deleted).toBe(true);
+        }
+
+        // 白名单：book-10 因高版本归档被排除；book-03 正常可恢复。
+        const dismissedList = await listDismissedBuiltinDemoPacks(driver);
+        expect(dismissedList.map((item) => item.packId)).toEqual(['book-03-wu-he-zhi-zhong']);
+
+        // 恢复：只恢复 book-03，绝不降级 book-10。
+        const restored = await restoreBuiltinDemoPacks(driver);
+        expect(restored.restoredCount).toBe(1);
+        expect(restored.restoredPackIds).toEqual(['book-03-wu-he-zhi-zhong']);
+
+        const book03 = await driver.getFirst<{ archived: number; pack_version: number }>(
+          'SELECT archived, pack_version FROM books WHERE pack_id = ?',
+          ['book-03-wu-he-zhi-zhong'],
+        );
+        expect(book03).toEqual({ archived: 0, pack_version: 1 });
+        const book10 = await driver.getFirst<{
+          archived: number;
+          pack_version: number;
+          source_type: string;
+        }>(
+          'SELECT archived, pack_version, source_type FROM books WHERE pack_id = ?',
+          ['book-10-guan-jian-dui-hua'],
+        );
+        expect(book10).toEqual({ archived: 1, pack_version: 3, source_type: 'demo_pack' });
+
+        // 恢复后白名单为空（book-03 已复活，book-10 仍被高版本条件挡住）。
+        expect(await listDismissedBuiltinDemoPacks(driver)).toEqual([]);
+      } finally {
+        await driver.close();
+      }
+    },
+    30_000,
+  );
 });

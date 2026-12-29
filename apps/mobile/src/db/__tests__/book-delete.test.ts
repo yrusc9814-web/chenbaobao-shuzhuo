@@ -8,7 +8,7 @@ import { importGlintJsonPack, importPastedArticle } from '../book-importer';
 import { upsertBookPack } from '../book-pack-store';
 import { bootstrapLocalDatabase } from '../bootstrap';
 import { writeBookActionCheckin } from '../checkin-store';
-import { DEMO_BOOK_PACK_IDS, DEMO_BOOK_PACKS } from '../demo-packs';
+import { DEMO_BOOK_PACK_IDS, loadPrimaryDemoBookPack } from '../demo-packs';
 import type { SqliteDriver } from '../driver';
 import { listBookFavoriteHighlights, softDeleteHighlight, upsertParagraphHighlight } from '../highlight-store';
 import { listLibraryBooks } from '../library-store';
@@ -327,7 +327,7 @@ it('D10 种子升级跳过移除的示范书，主动重装后恢复', async () 
     expect(await bootstrapLocalDatabase(driver)).toMatchObject({ seedRan: true, seededBookCount: 0 });
     expect(await previewBookRemoval(driver, bookId)).toBeNull();
     expect([...await readDismissedDemoPackIds(driver)]).toEqual([bookId]);
-    await importGlintJsonPack(driver, DEMO_BOOK_PACKS[0], { nowMs });
+    await importGlintJsonPack(driver, loadPrimaryDemoBookPack(), { nowMs });
     expect(await previewBookRemoval(driver, bookId)).toMatchObject({ bookId });
     expect([...await readDismissedDemoPackIds(driver)]).toEqual([]);
   } finally {

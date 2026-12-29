@@ -32,14 +32,31 @@ from pathlib import Path
 from fontTools import subset
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.scaleUpem import scale_upem
+from fontTools.pens.recordingPen import DecomposingRecordingPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.pens.transformPen import TransformPen
+from fontTools.pens.cu2quPen import Cu2QuPen
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FONT_DIR = REPO_ROOT / "apps" / "mobile" / "assets" / "fonts"
 
-# 目标 2.5–3.5 MB，硬上限 4.5 MB
+# 目标 2.5–3.5 MB，硬上限 4.95 MB（严格低于 check-arch.mjs 的 5,000,000 字节门禁）
 SIZE_MIN = 2_500_000
 SIZE_TARGET_MAX = 3_500_000
-SIZE_HARD_MAX = 4_500_000
+SIZE_HARD_MAX = 4_950_000
+
+NOTO_SERIF_SC_PATH = (
+    REPO_ROOT
+    / "node_modules"
+    / "@expo-google-fonts"
+    / "noto-serif-sc"
+    / "400Regular"
+    / "NotoSerifSC_400Regular.ttf"
+)
+NOTO_SERIF_SC_COPYRIGHT = (
+    "Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name "
+    "'Noto R' and 'Noto Serif'. Noto Serif SC 补缺字形按 SIL OFL 1.1 授权嵌入本 Modified Version。"
+)
 
 LXGW_TAG = "v1.530"
 LXGW_URL = f"https://github.com/lxgw/LxgwWenKai/releases/download/{LXGW_TAG}/LXGWWenKai-Regular.ttf"
@@ -57,6 +74,12 @@ ALEGREYA_COPYRIGHT = (
 )
 
 LXGW_RFNS = "霞鹜, 霞鶩, 落霞孤鹜, 落霞孤鶩, LXGW"
+BRIDGED_NOTE_PREFIX = "补字来源声明："
+# 补字 donor 的版权说明（按 x["bridged"] 实际用到的 label 动态拼接，不硬编码未参与者）。
+BRIDGED_DONOR_COPYRIGHTS = {
+    "LXGW WenKai": "Copyright 2021-2026 LXGW",
+    "Noto Serif SC": "Copyright 2014-2021 Adobe",
+}
 # 缩小 glyf 坐标以减少文件体积，保留所有已收录码点。
 # 单次坐标取整的最大误差在 28dp 下分别约为 0.017dp 与 0.047dp。
 TARGET_UPEM = {"kai": 864, "fangsong": 300}
@@ -121,6 +144,58 @@ def build_ascii_latin_codes() -> set[int]:
     return set(range(0x20, 0x7F)) | set(range(0xA0, 0x100))
 
 
+DEMO_BOOK_SCAN_DIRS = [
+    (REPO_ROOT / "apps" / "mobile" / "assets" / "demo-books", {".json", ".txt", ".md", ".ts"}),
+    (REPO_ROOT / "packages" / "core" / "assets" / "demo-books", {".json", ".txt", ".md", ".ts"}),
+    (REPO_ROOT / "packages" / "core" / "src" / "demo-books", {".json", ".txt", ".md", ".ts"}),
+]
+DEMO_BOOK_SKIP_DIR_NAMES = {"node_modules", ".expo", "__typetests__"}
+DEMO_BOOK_SKIP_CODES = {0x09, 0x0A, 0x0D}  # \t \n \r
+
+
+def is_skipped_demo_code(code: int) -> bool:
+    """跳过控制换行符与 PUA 私有区（与 check-serif-glyphs.mjs 的 isSkippedCodePoint 一致）。"""
+    if code in DEMO_BOOK_SKIP_CODES:
+        return True
+    if 0xE000 <= code <= 0xF8FF:
+        return True
+    if 0xF0000 <= code <= 0x10FFFD:
+        return True
+    return False
+
+
+def iter_demo_book_files(root: Path, exts: set[str]):
+    """递归产出目录下指定扩展名的文件，跳过 DEMO_BOOK_SKIP_DIR_NAMES。"""
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.is_dir():
+            if entry.name in DEMO_BOOK_SKIP_DIR_NAMES:
+                continue
+            yield from iter_demo_book_files(entry, exts)
+        elif entry.is_file() and entry.suffix.lower() in exts:
+            yield entry
+
+
+def scan_demo_book_codes() -> tuple[set[int], int, list[Path]]:
+    """扫描内置示范书目录（存在才扫），返回 (码点集合, 文件数, 文件列表)。"""
+    codes: set[int] = set()
+    files: list[Path] = []
+    for root, exts in DEMO_BOOK_SCAN_DIRS:
+        if not root.is_dir():
+            continue
+        for file_path in iter_demo_book_files(root, exts):
+            try:
+                text = file_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                die(f"无法以 UTF-8 读取 {file_path}：{exc}")
+            files.append(file_path)
+            for ch in text:
+                code = ord(ch)
+                if is_skipped_demo_code(code):
+                    continue
+                codes.add(code)
+    return codes, len(files), files
+
+
 def download(url: str, dest: Path) -> None:
     print(f"下载：{url}")
     req = urllib.request.Request(url, headers={"User-Agent": "glint-reader-font-subset/1.0"})
@@ -181,7 +256,197 @@ def subset_font(src: Path, dst: Path, unicodes: list[int]) -> None:
     font.close()
 
 
-def build_one(key: str, meta: dict, requested: set[int], gb2312: set[int], tmp: Path) -> dict:
+def pick_glyph_name(font: TTFont, base: str) -> str:
+    """取一个当前 glyphOrder 中不冲突的 glyph 名。"""
+    order = font.getGlyphOrder()
+    existing = set(order)
+    if base not in existing:
+        return base
+    index = 2
+    while f"{base}.{index}" in existing:
+        index += 1
+    return f"{base}.{index}"
+
+
+def bridge_glyphs(target: TTFont, donor: TTFont, codes: set[int], source_label: str) -> list[int]:
+    """把 donor 字体中 codes 对应的 glyf 轮廓与 hmtx 度量复制进 target，
+    返回实际补入的码点列表。仅处理 donor cmap 实际收录的码点；复合字形先解构
+    （DecomposingRecordingPen）再经 TransformPen 缩放录入 TTGlyphPen。"""
+    target_cmap_codes = set(target.getBestCmap() or {})
+    todo = sorted(c for c in codes if c not in target_cmap_codes)
+    if not todo:
+        return []
+
+    donor_cmap = donor.getBestCmap() or {}
+    donor_glyph_set = donor.getGlyphSet()
+    donor_upem = donor["head"].unitsPerEm
+    target_upem = target["head"].unitsPerEm
+    ratio = target_upem / donor_upem
+
+    order = list(target.getGlyphOrder())
+    glyf = target["glyf"]
+    hmtx = target["hmtx"]
+    brided: list[int] = []
+
+    for code in todo:
+        donor_glyph_name = donor_cmap.get(code)
+        if donor_glyph_name is None:
+            continue
+        new_name = pick_glyph_name(target, f"uni{code:04X}")
+
+        rec = DecomposingRecordingPen(donor_glyph_set)
+        donor_glyph_set[donor_glyph_name].draw(rec)
+        tt_pen = TTGlyphPen(None)
+        rec.replay(TransformPen(tt_pen, (ratio, 0, 0, ratio, 0, 0)))
+        glyph = tt_pen.glyph()
+        glyph.recalcBounds(glyf)
+
+        donor_aw, donor_lsb = donor["hmtx"][donor_glyph_name]
+        aw = max(0, min(0xFFFF, round(donor_aw * ratio)))
+        # lsb（hmtx 左旁距）为 int16，允许负值（如全形标点/括号向左探出），
+        # 仅按有符号 16 位范围钳制，不得把负值夹到 0。
+        lsb = max(-0x8000, min(0x7FFF, round(donor_lsb * ratio)))
+
+        order.append(new_name)
+        glyf.glyphs[new_name] = glyph
+        hmtx.metrics[new_name] = (aw, lsb)
+        for table in target["cmap"].tables:
+            if table.isUnicode() and table.format in (4, 12):
+                if code <= 0xFFFF:
+                    table.cmap[code] = new_name
+                elif table.format == 12:
+                    table.cmap[code] = new_name
+        brided.append(code)
+
+    if brided:
+        target.setGlyphOrder(order)
+        glyf.glyphOrder = order
+        print(f"  补字来源 {source_label}：{len(brided)} 个码点已桥接（UPEM {donor_upem} → {target_upem}）")
+        preview = " ".join(f"U+{c:04X}" for c in brided[:24])
+        more = "" if len(brided) <= 24 else f" …（共 {len(brided)} 个）"
+        print(f"    补入码点：{preview}{more}")
+    return brided
+
+
+def bridge_cff_glyphs(target: TTFont, donor: TTFont, codes: set[int], source_label: str) -> list[int]:
+    """CFF 轮廓 donor（如 Noto Serif SC）：经 Cu2QuPen 转二次贝塞尔后录入 glyf。"""
+    target_cmap_codes = set(target.getBestCmap() or {})
+    todo = sorted(c for c in codes if c not in target_cmap_codes)
+    if not todo:
+        return []
+
+    donor_cmap = donor.getBestCmap() or {}
+    donor_glyph_set = donor.getGlyphSet()
+    donor_upem = donor["head"].unitsPerEm
+    target_upem = target["head"].unitsPerEm
+    ratio = target_upem / donor_upem
+
+    order = list(target.getGlyphOrder())
+    glyf = target["glyf"]
+    hmtx = target["hmtx"]
+    brided: list[int] = []
+
+    for code in todo:
+        donor_glyph_name = donor_cmap.get(code)
+        if donor_glyph_name is None:
+            continue
+        new_name = pick_glyph_name(target, f"uni{code:04X}")
+
+        rec = DecomposingRecordingPen(donor_glyph_set)
+        donor_glyph_set[donor_glyph_name].draw(rec)
+        tt_pen = TTGlyphPen(None)
+        cu2qu = Cu2QuPen(tt_pen, max_err=1.0, reverse_direction=True)
+        rec.replay(TransformPen(cu2qu, (ratio, 0, 0, ratio, 0, 0)))
+        glyph = tt_pen.glyph()
+        glyph.recalcBounds(glyf)
+
+        donor_aw, donor_lsb = donor["hmtx"][donor_glyph_name]
+        aw = max(0, min(0xFFFF, round(donor_aw * ratio)))
+        # 同 bridge_glyphs：lsb 按 int16 有符号范围保留负值。
+        lsb = max(-0x8000, min(0x7FFF, round(donor_lsb * ratio)))
+
+        order.append(new_name)
+        glyf.glyphs[new_name] = glyph
+        hmtx.metrics[new_name] = (aw, lsb)
+        for table in target["cmap"].tables:
+            if table.isUnicode() and table.format in (4, 12):
+                if code <= 0xFFFF:
+                    table.cmap[code] = new_name
+                elif table.format == 12:
+                    table.cmap[code] = new_name
+        brided.append(code)
+
+    if brided:
+        target.setGlyphOrder(order)
+        glyf.glyphOrder = order
+        print(f"  补字来源 {source_label}（CFF→glyf Cu2Qu 转换）：{len(brided)} 个码点已桥接")
+        preview = " ".join(f"U+{c:04X}" for c in brided[:24])
+        more = "" if len(brided) <= 24 else f" …（共 {len(brided)} 个）"
+        print(f"    补入码点：{preview}{more}")
+    return brided
+
+
+def load_donor_font(donor_path: Path) -> TTFont:
+    if not donor_path.is_file():
+        die(f"补字 donor 字体不存在：{donor_path}")
+    return TTFont(str(donor_path))
+
+
+def bridge_missing_demo_codes(
+    font: TTFont,
+    missing_codes: set[int],
+    donors: list[tuple[str, TTFont]],
+) -> dict[str, list[int]]:
+    """依次尝试 donors 补齐 missing_codes，返回 {来源标签: 实际补入码点列表}。"""
+    remaining = set(missing_codes)
+    bridged: dict[str, list[int]] = {}
+    for label, donor in donors:
+        if not remaining:
+            break
+        if "glyf" in donor:
+            done = bridge_glyphs(font, donor, remaining, label)
+        else:
+            done = bridge_cff_glyphs(font, donor, remaining, label)
+        if done:
+            bridged[label] = done
+            remaining -= set(done)
+    return bridged
+
+
+def extract_ofl_header(text: str) -> str:
+    """提取许可证原文中 OFL 1.1 正文之前的完整版权/RFN 头。
+
+    截取第一个独立的 "SIL OPEN FONT LICENSE" 标题行及其上方横线分隔符之前的
+    全部内容（包含版权声明、Reserved Font Name 与 ADDITIONAL PERMISSION 说明），
+    并去除首尾空白。找不到正文标题时返回空字符串。
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if "SIL OPEN FONT LICENSE" not in line:
+            continue
+        cut = index
+        back = index - 1
+        while back >= 0:
+            stripped = lines[back].strip()
+            if stripped and set(stripped) == {"-"}:
+                cut = back
+                back -= 1
+                continue
+            break
+        return "\n".join(lines[:cut]).strip()
+    return ""
+
+
+def build_one(
+    key: str,
+    meta: dict,
+    requested: set[int],
+    gb2312: set[int],
+    demo_codes: set[int],
+    demo_file_count: int,
+    donors: list[tuple[str, Path]],
+    tmp: Path,
+) -> dict:
     print(f"\n===== {meta['family']} =====")
     raw = tmp / meta["orig_name"]
     download(meta["url"], raw)
@@ -199,18 +464,51 @@ def build_one(key: str, meta: dict, requested: set[int], gb2312: set[int], tmp: 
     with TTFont(src_ttf) as source_font:
         source_cmap = set(source_font.getBestCmap() or {})
         source_upem = source_font["head"].unitsPerEm
-    present = requested & source_cmap
-    absent = sorted(requested - source_cmap)
-    print(f"请求码点 {len(requested)}，源字体命中 {len(present)}，缺失 {len(absent)}")
+    full_requested = requested | demo_codes
+    present = full_requested & source_cmap
+    absent = sorted(full_requested - source_cmap)
+    missing_demo = sorted(demo_codes - source_cmap)
+    print(f"请求码点 {len(full_requested)}（含内置书包 {len(demo_codes)}），源字体命中 {len(present)}，缺失 {len(absent)}")
+    if missing_demo:
+        preview = " ".join(f"U+{c:04X}" for c in missing_demo[:20])
+        more = "" if len(missing_demo) <= 20 else f" …（共 {len(missing_demo)} 个）"
+        print(f"内置书包必需且源字体物理缺失：{preview}{more}")
 
     out_path = tmp / "staged" / meta["output"]
     subset_font(src_ttf, out_path, sorted(present))
-    upem = TARGET_UPEM[key]
-    license_text = (tmp / f"license_{key}.txt").read_text(encoding="utf-8").rstrip()
-    if key == "fangsong":
-        license_text = f"{ALEGREYA_COPYRIGHT}\n{license_text}"
+
+    # 子集完成后再桥接「内置书包必需且源字体物理缺失」的码点（此时仍为源 UPEM）。
+    # 打开子集产物时 recalcTimestamp=False，保持产物可复现。
     with TTFont(out_path, recalcTimestamp=False) as font:
+        donor_fonts = [(label, load_donor_font(path)) for label, path in donors]
+        try:
+            bridged_map = bridge_missing_demo_codes(font, set(missing_demo), donor_fonts)
+        finally:
+            for _, donor in donor_fonts:
+                donor.close()
+        upem = TARGET_UPEM[key]
         scale_upem(font, upem)
+        license_text = (tmp / f"license_{key}.txt").read_text(encoding="utf-8").rstrip()
+        if key == "fangsong":
+            license_text = f"{ALEGREYA_COPYRIGHT}\n{license_text}"
+            if "LXGW WenKai" in bridged_map:
+                # 仿宋补字来源为 LXGW WenKai：其 OFL.txt 头部含 LXGW 与 Fontworks Klee
+                # 版权及 RFN/ADDITIONAL PERMISSION 声明，按 OFL 1.1 第 2 条随补字一并保留。
+                kai_header = extract_ofl_header(
+                    (tmp / "license_kai.txt").read_text(encoding="utf-8")
+                )
+                if not kai_header:
+                    die("无法从 license_kai.txt 提取 LXGW/Klee 版权与 RFN 头")
+                license_text = (
+                    f"{license_text}\n\n"
+                    f"LXGW WenKai 版权与 RFN 声明（补字来源）：\n{kai_header}"
+                )
+        for label, codes in bridged_map.items():
+            license_text = (
+                f"{license_text}\n"
+                f"{BRIDGED_NOTE_PREFIX}{label}：共 {len(codes)} 个码点"
+                f"（{' '.join(f'U+{c:04X}' for c in codes)}）。{label} 字形按 SIL OFL 1.1 授权嵌入本 Modified Version，未触发任何 Reserved Font Name。"
+            )
         update_font_names(font, meta["family"], meta["tag"], license_text)
         font.save(out_path)
 
@@ -220,6 +518,10 @@ def build_one(key: str, meta: dict, requested: set[int], gb2312: set[int], tmp: 
         fam_names = {font["name"].getDebugName(i) for i in (1, 4, 6, 16)}
     if not present or not present <= out_cmap:
         die(f"子集丢失已收录目标码点：{meta['output']}")
+    still_missing = sorted(demo_codes - out_cmap)
+    if still_missing:
+        preview = " ".join(f"U+{c:04X}" for c in still_missing[:20])
+        die(f"{meta['output']} 内置书包码点仍未补齐：{preview}")
     if fam_names != {meta['family']}:
         die(f"字体内部名称校验失败：{sorted(fam_names)}")
     if out_bytes > SIZE_HARD_MAX:
@@ -253,10 +555,14 @@ def build_one(key: str, meta: dict, requested: set[int], gb2312: set[int], tmp: 
         "cmap_total": len(out_cmap),
         "upem": upem,
         "absent": absent,
+        "demo_codes": len(demo_codes),
+        "demo_file_count": demo_file_count,
+        "missing_demo": missing_demo,
+        "bridged": bridged_map,
     }
 
 
-def write_licenses(tmp: Path, results: list[dict]) -> None:
+def write_licenses(tmp: Path, results: list[dict], demo_file_count: int) -> None:
     kai_lic = (tmp / "license_kai.txt").read_text(encoding="utf-8")
     zq_lic = (tmp / "license_fangsong.txt").read_text(encoding="utf-8")
     r = {x["key"]: x for x in results}
@@ -269,6 +575,31 @@ def write_licenses(tmp: Path, results: list[dict]) -> None:
             f"{x['src_bytes']:,} | {m['output']} | {x['out_bytes']:,} | "
             f"{x['upem']} |"
         )
+
+    def bridged_section(key: str) -> list[str]:
+        x = r[key]
+        if not x["bridged"]:
+            return []
+        lines = ["", f"#### {x['family']} 补字来源声明", ""]
+        lines.append(
+            f"内置示范书（{demo_file_count} 个文件）必需、但上游源字体物理未收录的"
+            f" {len(x['missing_demo'])} 个码点，已按下列来源补入："
+        )
+        for label, codes in x["bridged"].items():
+            preview = " ".join(f"`U+{c:04X}`" for c in codes)
+            lines.append(f"- 补自 **{label}**，共 {len(codes)} 个码点：{preview}")
+        # 按 x["bridged"] 实际用到的 donor 动态拼接版权说明（R3-M04）：
+        # 仅列出真实参与补字的来源，不硬编码未实际参与的字体。
+        donor_credits = "；".join(
+            f"{label}：{BRIDGED_DONOR_COPYRIGHTS[label]}"
+            for label in x["bridged"]
+            if label in BRIDGED_DONOR_COPYRIGHTS
+        )
+        lines.append(
+            f"以上补缺字形均来自 SIL OFL 1.1 授权字体（{donor_credits}），"
+            "以 Modified Version 形式嵌入，未触发任何 Reserved Font Name。"
+        )
+        return lines
 
     lines = [
         "# Reader Font Licenses",
@@ -285,7 +616,7 @@ def write_licenses(tmp: Path, results: list[dict]) -> None:
         "",
         "为满足资源大小预算，脚本使用 fontTools `scale_upem` 重新量化轮廓坐标。",
         "按 28dp 字号换算，楷体与仿宋的单次坐标取整误差分别不超过 0.017dp 与 0.047dp。",
-        "每份 TTF 的 OpenType `name` 表也保存完整版权声明及 OFL 1.1 文本。",
+        "上述两份阅读正文字体 TTF（楷体与仿宋）的 OpenType `name` 表也保存完整版权声明及 OFL 1.1 文本。",
         "",
         "### 霞鹜文楷（LXGW WenKai）",
         "",
@@ -310,6 +641,8 @@ def write_licenses(tmp: Path, results: list[dict]) -> None:
         "  \"with Reserved Font Name\" 声明，即上游未保留任何 Reserved Font Name。",
         "  本项目子集为 Modified Version，内部 family 重命名为 `GlintReaderFangSongRegular`，",
         "  不涉及任何 RFN 限制；OFL 1.1 第 2、5 条（保留版权与许可证声明、整体同许可分发）照常适用。",
+        *bridged_section("kai"),
+        *bridged_section("fangsong"),
         "",
         "裁剪字表覆盖 ASCII、Latin-1、GB2312 与排版标点中上游已有的码点。",
         "保留阅读正文所需 OpenType layout features（ccmp/locl/mark/mkmk/kern/liga/calt/rlig/vert/vertv2/vrt2）。",
@@ -339,13 +672,27 @@ def write_licenses(tmp: Path, results: list[dict]) -> None:
 def main() -> int:
     gb2312 = build_gb2312_codes()
     requested = build_ascii_latin_codes() | gb2312 | build_typography_codes()
+    demo_codes, demo_file_count, _ = scan_demo_book_codes()
+    print(f"内置示范书扫描：{demo_file_count} 个文件，{len(demo_codes)} 个非跳过码点并入字表")
+    if not NOTO_SERIF_SC_PATH.is_file():
+        die(f"补字回退 donor 字体不存在：{NOTO_SERIF_SC_PATH}")
     results: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="glint-reader-fonts-") as workdir:
         tmp = Path(workdir)
         for key, meta in SOURCES.items():
             download(meta["license_url"], tmp / f"license_{key}.txt")
-            results.append(build_one(key, meta, requested, gb2312, tmp))
-        write_licenses(tmp, results)
+            if key == "kai":
+                # 楷体：自身即 LXGW，物理缺字仅回退 Noto Serif SC 补入。
+                donors: list[tuple[str, Path]] = [("Noto Serif SC", NOTO_SERIF_SC_PATH)]
+            else:
+                # 仿宋：主 donor 为 LXGW WenKai（kai 构建时已下载到 tmp，直接复用），
+                # LXGW 仍缺的码点回退 Noto Serif SC（CFF → Cu2Qu 转 glyf）。
+                donors = [
+                    ("LXGW WenKai", tmp / SOURCES["kai"]["orig_name"]),
+                    ("Noto Serif SC", NOTO_SERIF_SC_PATH),
+                ]
+            results.append(build_one(key, meta, requested, gb2312, demo_codes, demo_file_count, donors, tmp))
+        write_licenses(tmp, results, demo_file_count)
 
         FONT_DIR.mkdir(parents=True, exist_ok=True)
         for name in [*(item["output"] for item in results), "LICENSES.md"]:
@@ -366,6 +713,11 @@ def main() -> int:
             preview = " ".join(f"U+{c:04X}" for c in x["absent"][:20])
             more = "" if len(x["absent"]) <= 20 else f" …（共 {len(x['absent'])} 个）"
             print(f"  源字体缺失码点：{preview}{more}")
+        if x["bridged"]:
+            for label, codes in x["bridged"].items():
+                preview = " ".join(f"U+{c:04X}" for c in codes[:12])
+                more = "" if len(codes) <= 12 else f" …（共 {len(codes)} 个）"
+                print(f"  补字（{label}）：{len(codes)} 个 → {preview}{more}")
     return 0
 
 

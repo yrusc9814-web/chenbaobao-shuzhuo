@@ -39,6 +39,44 @@ function hasPressableAncestor(node: ts.Node): boolean {
   return false;
 }
 
+/** 手写解析 SFNT `name` 表，取 platformID=3 / encodingID=1 / languageID=0x409 的指定 nameID（UTF-16BE）。 */
+function readNameRecord(fontRelativePath: string, wantedNameId: number): string | undefined {
+  const bytes = new Uint8Array(readFileSync(new URL(fontRelativePath, import.meta.url)));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const numTables = view.getUint16(4);
+  let nameTableOffset = -1;
+  for (let i = 0; i < numTables; i += 1) {
+    const record = 12 + i * 16;
+    if (view.getUint32(record) === 0x6e616d65 /* 'name' */) {
+      nameTableOffset = view.getUint32(record + 8);
+      break;
+    }
+  }
+  if (nameTableOffset < 0) return undefined;
+
+  const count = view.getUint16(nameTableOffset + 2);
+  const stringOffset = view.getUint16(nameTableOffset + 4);
+  for (let i = 0; i < count; i += 1) {
+    const record = nameTableOffset + 6 + i * 12;
+    const platformID = view.getUint16(record);
+    const encodingID = view.getUint16(record + 2);
+    const languageID = view.getUint16(record + 4);
+    const nameID = view.getUint16(record + 6);
+    const length = view.getUint16(record + 8);
+    const offset = view.getUint16(record + 10);
+    if (nameID !== wantedNameId || platformID !== 3 || encodingID !== 1 || languageID !== 0x409) {
+      continue;
+    }
+    const start = nameTableOffset + stringOffset + offset;
+    let text = '';
+    for (let j = 0; j < length; j += 2) {
+      text += String.fromCharCode(view.getUint16(start + j));
+    }
+    return text;
+  }
+  return undefined;
+}
+
 describe('阅读器正文字体接线', () => {
   it('只有正文段落接收字体档位，章节标题与 UI 排印仍走原封装', () => {
     expect(overlay.match(/<ReaderBodyText\b/g)).toHaveLength(1);
@@ -81,11 +119,27 @@ describe('阅读器正文字体接线', () => {
   it.each(['GlintReaderKai-Regular.ttf', 'GlintReaderFangSong-Regular.ttf'])('离线资源 %s 存在且只按需加载', (asset) => {
     const size = statSync(new URL(`${assets}${asset}`, import.meta.url)).size;
     expect(size).toBeGreaterThan(0);
-    expect(size).toBeLessThanOrEqual(4_500_000);
+    // 仿宋新产物为 4,506,212 字节（旧上限 4,500,000 已不适用）；
+    // 上限与构建脚本 SIZE_HARD_MAX = 4_950_000 对齐，check-arch 的 5,000,000 上限不放宽。
+    expect(size).toBeLessThanOrEqual(4_950_000);
     expect(fonts).toContain(`require('../../assets/fonts/${asset}')`);
     expect(fonts).toMatch(/async function loadBundledFont[\s\S]*?Font\.loadAsync\(\{ \[family\]: asset \}\)/);
     expect(layout).not.toContain(asset);
     expect(layout).not.toMatch(/GlintReaderKaiRegular|GlintReaderFangSongRegular/);
     expect(layout).toContain('[SERIF_FONT_FAMILY]: GlintSerifSC');
+  });
+
+  it('仿宋 TTF nameID=13 同时携带 LXGW/Klee 版权与 RFN 头、补字声明及 OFL 1.1', () => {
+    const license = readNameRecord(`${assets}GlintReaderFangSong-Regular.ttf`, 13);
+    expect(license).toBeDefined();
+    expect(license).toContain('Copyright 2021-2026 LXGW');
+    expect(license).toContain('Copyright 2020 The Klee Project Authors');
+    expect(license).toContain('Reserved Font Name');
+    expect(license).toContain('LXGW WenKai 版权与 RFN 声明（补字来源）');
+    expect(license).toContain('补字来源声明');
+    expect(license).toContain('LXGW WenKai');
+    expect(license).toContain('共 19 个码点');
+    expect(license).toContain('U+2460');
+    expect(license).toContain('SIL OPEN FONT LICENSE');
   });
 });

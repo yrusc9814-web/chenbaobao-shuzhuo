@@ -20,6 +20,7 @@ vi.mock('../../club', () => ({ describeClubApiError: () => 'club error' }));
 vi.mock('../../db/init', () => ({
   getMobileDatabase: () => null,
   initMobileLocalDatabase: async () => ({ ok: false, error: 'unused' }),
+  subscribeDemoCatalogSeedChanged: () => () => undefined,
 }));
 
 import { runLocalMigrations } from '../../db/migrations';

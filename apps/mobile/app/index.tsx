@@ -632,6 +632,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
   }, []);
   // 真实 SQLite 藏书 + 统一导入编排（非阻塞、可取消）。
   const library = useLibrary({ onCatalogChanged: handleCatalogChanged });
+  /** `library.refresh` 的稳定引用：回调依赖只挂它，避免整个 library 对象重建引发回调失效。 */
+  const refreshLibrary = library.refresh;
   const detailMutationRef = useRef<'binding' | 'removing' | null>(null);
   /**
    * 训练页「直接刷题」进站请求：单书详情页按 bookId 指定作用域；
@@ -651,8 +653,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
     setTodayRefreshToken((previous) => previous + 1);
     setClubRefreshToken((previous) => previous + 1);
     void practiceRef.current?.refreshCatalog();
-    void library.refresh();
-  }, [library]);
+    void refreshLibrary();
+  }, [refreshLibrary]);
   /** 打开周末冲榜赛答题层。 */
   const handleOpenSprintQuiz = useCallback((sprintId: string) => {
     setSprintQuizId(sprintId);
@@ -714,6 +716,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
     },
     [library],
   );
+  /** 抽屉内离线一键恢复已移除的内置示范书。 */
+  const handleRestoreDismissedBuiltinPacks = useCallback(() => {
+    void library.restoreDismissedBuiltinPacks();
+  }, [library]);
   /** 阅读器伴读抽屉「去设置」承接：收起抽屉后顶层打开设置，返回即回到当前页。 */
   const handleOpenSettings = useCallback(() => {
     setSettingsInitialSection(null);
@@ -1679,6 +1685,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
             void library.bindPendingPackTo(bookId);
           }}
           onDismissPendingBinding={library.dismissPendingBinding}
+          dismissedBuiltinPackCount={library.dismissedBuiltinPackCount}
+          restoringBuiltinPacks={library.restoringBuiltinPacks}
+          onRestoreDismissedBuiltinPacks={handleRestoreDismissedBuiltinPacks}
           onSheetIndexChange={(index) => {
             setCreateSheetOpen(index >= 0);
             // 记录关闭时刻：关闭动画期间忽略底栏「+」的穿透点击（高频-3）。

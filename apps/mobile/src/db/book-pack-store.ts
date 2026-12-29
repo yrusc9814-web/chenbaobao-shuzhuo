@@ -24,7 +24,7 @@ import {
 } from '@glint/core';
 
 import { replayDeferredBookStates } from '../sync/pull-projector';
-import { clearDismissedDemoPackId } from './app-meta';
+import { clearDismissedDemoPackId, readDismissedDemoPackIds } from './app-meta';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import { isLocalContentSourceType, type LibraryBookSourceType } from './library-store';
 
@@ -39,6 +39,18 @@ export interface UpsertBookPackOptions {
   readonly nowMs?: number;
   /** 主动安装成功后恢复该书包的预置资格。 */
   readonly clearDemoDismissal?: boolean;
+  /**
+   * 内置包写入模式守卫（仅冷启种子 / 离线恢复路径使用）：
+   * - `auto_seed`：后台种子入库，绝不覆盖用户书、绝不复活已移除书、绝不降级；
+   * - `restore_builtin`：离线恢复，只放行「已移除且存在可恢复版本」的内置书。
+   * 守卫在事务内实时读取 dismissed 清单（防预检与事务之间的 TOCTOU）。
+   */
+  readonly builtinWriteMode?: 'auto_seed' | 'restore_builtin';
+  /**
+   * 与既有行的 `updated_at_ms` 取 max（防止后台种子把用户真实阅读时间戳
+   * 往前拨）；未传时保持原行为（`effectiveNowMs === nowMs`）。
+   */
+  readonly preserveNewerUpdatedAtMs?: boolean;
 }
 
 /** 单次 upsert 的动作类别。 */
@@ -76,6 +88,7 @@ interface ExistingBookRow {
   readonly pack_version: number | null;
   readonly archived: number;
   readonly source_type: LibraryBookSourceType;
+  readonly updated_at_ms: number;
 }
 
 /** 数据库里 chapters 行的升级快照。 */
@@ -422,6 +435,7 @@ async function insertPackContent(
   tx: SqliteTransactionExecutor,
   pack: BookPack,
   bookId: string,
+  nowMs: number,
 ): Promise<void> {
   const chapters = pack.chapters ?? [];
   for (const chapter of chapters) {
@@ -488,7 +502,7 @@ async function insertPackContent(
   await tx.run(
     `INSERT INTO reading_progress (book_id, updated_at_ms) VALUES (?, ?)
        ON CONFLICT(book_id) DO NOTHING`,
-    [bookId, Date.now()],
+    [bookId, nowMs],
   );
 }
 
@@ -1059,12 +1073,9 @@ export async function upsertBookPack(
 
   return driver.withTransaction(async (tx) => {
     const existing = await tx.getFirst<ExistingBookRow>(
-      'SELECT id, pack_id, pack_version, archived, source_type FROM books WHERE pack_id = ?',
+      'SELECT id, pack_id, pack_version, archived, source_type, updated_at_ms FROM books WHERE pack_id = ?',
       [pack.packId],
     );
-    if (options.clearDemoDismissal === true) {
-      await clearDismissedDemoPackId(tx, pack.packId, nowMs);
-    }
     const counts = {
       chapters: pack.chapters?.length ?? 0,
       questions: pack.questions.length,
@@ -1082,11 +1093,71 @@ export async function upsertBookPack(
       detachedHighlights: 0,
     };
 
+    // 事务内最终资格守卫（内置包写入模式）：dismissed 清单在此实时重读，
+    // 防止 Phase 1 / Phase 2 预检与真正落库之间的 TOCTOU（如用户并发导入
+    // 同 packId 书包、或并发移除）。守卫只做「安全跳过」，绝不抛错降级。
+    if (options.builtinWriteMode !== undefined) {
+      const dismissedPackIds = await readDismissedDemoPackIds(tx);
+      const hasNewerVersion =
+        existing !== null &&
+        existing.pack_version !== null &&
+        existing.pack_version > pack.packVersion;
+      const resumableArchivedDemo =
+        existing !== null &&
+        existing.source_type === 'demo_pack' &&
+        existing.archived === 1 &&
+        (existing.pack_version === null || existing.pack_version <= pack.packVersion);
+      if (options.builtinWriteMode === 'auto_seed') {
+        const blocked =
+          dismissedPackIds.has(pack.packId) ||
+          (existing !== null &&
+            (existing.source_type !== 'demo_pack' ||
+              existing.archived === 1 ||
+              hasNewerVersion));
+        if (blocked) {
+          return {
+            bookId: existing?.id ?? pack.packId,
+            packId: pack.packId,
+            packVersion: pack.packVersion,
+            action: 'unchanged' as const,
+            warnings,
+            upgradePlan: null,
+            summary: baseSummary,
+          };
+        }
+      } else {
+        // restore_builtin：仅放行「已移除且存在可恢复版本」的两种情形。
+        const allowed =
+          (existing === null && dismissedPackIds.has(pack.packId)) || resumableArchivedDemo;
+        if (!allowed) {
+          return {
+            bookId: existing?.id ?? pack.packId,
+            packId: pack.packId,
+            packVersion: pack.packVersion,
+            action: 'unchanged' as const,
+            warnings,
+            upgradePlan: null,
+            summary: baseSummary,
+          };
+        }
+      }
+    }
+
+    // 与既有行的时间戳取 max：后台种子绝不把用户真实阅读时间往前拨。
+    const effectiveNowMs =
+      options.preserveNewerUpdatedAtMs === true && existing !== null
+        ? Math.max(existing.updated_at_ms, nowMs)
+        : nowMs;
+
+    if (options.clearDemoDismissal === true) {
+      await clearDismissedDemoPackId(tx, pack.packId, effectiveNowMs);
+    }
+
     if (existing === null) {
       const bookId = pack.packId;
-      await insertBook(tx, pack, bookId, sourceType, nowMs, counts);
-      await insertPackContent(tx, pack, bookId);
-      await replayDeferredBookStates(tx, bookId, pack.packId, nowMs);
+      await insertBook(tx, pack, bookId, sourceType, effectiveNowMs, counts);
+      await insertPackContent(tx, pack, bookId, effectiveNowMs);
+      await replayDeferredBookStates(tx, bookId, pack.packId, effectiveNowMs);
       return {
         bookId,
         packId: pack.packId,
@@ -1155,7 +1226,7 @@ export async function upsertBookPack(
         existingScenarios,
       )
     ) {
-      await replayDeferredBookStates(tx, bookId, pack.packId, nowMs);
+      await replayDeferredBookStates(tx, bookId, pack.packId, effectiveNowMs);
       return {
         bookId,
         packId: pack.packId,
@@ -1223,7 +1294,7 @@ export async function upsertBookPack(
           bookId,
           chapter,
           { chapterIndex: previous.chapter_index, contentHash: previous.content_hash },
-          nowMs,
+          effectiveNowMs,
         );
       }
     }
@@ -1365,7 +1436,7 @@ export async function upsertBookPack(
       previousPackVersion: existing.pack_version,
       packId: pack.packId,
       packVersion: pack.packVersion,
-      nowMs,
+      nowMs: effectiveNowMs,
     });
 
     await tx.run(
@@ -1387,7 +1458,7 @@ export async function upsertBookPack(
         counts.chapters,
         counts.questions,
         counts.cards,
-        nowMs,
+        effectiveNowMs,
         isLocalContentSourceType(existing.source_type) && (counts.chapters > 0 || existing.archived === 1)
           ? 'book_pack'
           : existing.source_type,
@@ -1395,7 +1466,7 @@ export async function upsertBookPack(
       ],
     );
 
-    await replayDeferredBookStates(tx, bookId, pack.packId, nowMs);
+    await replayDeferredBookStates(tx, bookId, pack.packId, effectiveNowMs);
 
     return {
       bookId,

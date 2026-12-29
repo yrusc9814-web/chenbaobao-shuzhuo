@@ -26,7 +26,7 @@ import { runLocalMigrations } from '../migrations';
 import { listBookFavoriteHighlights, listChapterHighlights, upsertParagraphHighlight } from '../highlight-store';
 import { ackSyncOutboxEvents, countPendingSyncOutbox, recordPulledSyncEvents } from '../outbox';
 import { recordActiveReadingTime } from '../reader-store';
-import { DEMO_BOOK_PACKS } from '../demo-packs';
+import { loadPrimaryDemoBookPack } from '../demo-packs';
 import { buildPackFixture } from './fixtures';
 import {
   bumpTodayRotationIndex,
@@ -55,9 +55,10 @@ const AS_OF_NOON_MS = Date.parse('2026-12-14T10:00:00+08:00');
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
-  for (const pack of DEMO_BOOK_PACKS) {
-    await upsertBookPack(driver, pack, { sourceType: 'demo_pack', nowMs: 1_000 });
-  }
+  await upsertBookPack(driver, loadPrimaryDemoBookPack(), {
+    sourceType: 'demo_pack',
+    nowMs: 1_000,
+  });
   return driver;
 }
 

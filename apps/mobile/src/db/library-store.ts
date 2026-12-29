@@ -561,7 +561,14 @@ const BOOK_COLUMNS = `id, pack_id, pack_version, source_type, kind, title, autho
 const CHAPTER_COLUMNS = `book_id, id, chapter_index, title, paragraphs_json,
   paragraph_count, char_count, content_hash`;
 
-/** 读取聚合输入；`scope` 为 null 时读全库，否则只读单本。 */
+/**
+ * 读取聚合输入；`scope` 为 null 时读全库，否则只读单本。
+ *
+ * 章节查询使用窗口函数 `ROW_NUMBER() OVER (PARTITION BY book_id ORDER BY chapter_index ASC)`：
+ * 先在轻量列上计算每本书的首章序号，再仅对首章回表读取 `paragraphs_json`，
+ * 其余章直接返回 `'[]'`。这样书架节选（只读每本首章前两段）既不必跨桥拉取
+ * 全库正文 JSON，也不会在窗口排序阶段把全库正文读入 SQLite 临时缓冲。
+ */
 async function readAggregateInputs(
   executor: SqliteTransactionExecutor,
   scope: { readonly bookId: string } | null,
@@ -570,9 +577,26 @@ async function readAggregateInputs(
     scope === null ? base : `${base} AND book_id = ?`;
   const params: readonly string[] = scope === null ? [] : [scope.bookId];
   const chapters = await executor.getAll<ChapterRow>(
-    `SELECT ${CHAPTER_COLUMNS} FROM chapters
-      WHERE archived = 0${scope === null ? '' : ' AND book_id = ?'}
-      ORDER BY book_id ASC, chapter_index ASC`,
+    `WITH ranked_chapters AS (
+       SELECT book_id, id, chapter_index, title, paragraph_count, char_count, content_hash,
+              ROW_NUMBER() OVER (PARTITION BY book_id ORDER BY chapter_index ASC) AS row_num
+         FROM chapters
+        WHERE archived = 0${scope === null ? '' : ' AND book_id = ?'}
+     )
+     SELECT r.book_id,
+            r.id,
+            r.chapter_index,
+            r.title,
+            CASE WHEN r.row_num = 1 THEN c.paragraphs_json ELSE '[]' END AS paragraphs_json,
+            r.paragraph_count,
+            r.char_count,
+            r.content_hash
+       FROM ranked_chapters AS r
+       LEFT JOIN chapters AS c
+         ON r.row_num = 1
+        AND c.book_id = r.book_id
+        AND c.id = r.id
+      ORDER BY r.book_id ASC, r.chapter_index ASC`,
     params,
   );
   const questions = await executor.getAll<QuestionRow>(

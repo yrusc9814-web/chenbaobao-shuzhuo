@@ -4,6 +4,8 @@
  * `app_meta` 是键值表，只存本机配置：
  * - `client_install_id`：首次冷启生成并永久复用（同步协议里的设备身份基础）；
  * - `demo_books_seed_version`：示范书包预置版本（由 bootstrap 写入）；
+ * - `demo_books_catalog_seed_version` / `demo_books_seed_base_ms`：V4 全库 21 本
+ *   示范书的 Phase 2 核验版本与种子基准时间戳（纯元数据键，无 Schema 迁移）；
  * - `reader_paper_theme` / `reader_font_size`：阅读器三档纸色与字号
  *   （VAN-241 直接调用；字号钳制为 14..28 的整数，默认 17）；
  * - `reader_font_family` / `reader_custom_fonts`：阅读器字体偏好与自定义字体
@@ -31,6 +33,9 @@ export const APP_META_KEYS = {
   appThemeMode: 'app_theme_mode',
   clientInstallId: 'client_install_id',
   demoBooksSeedVersion: 'demo_books_seed_version',
+  // ---- 示范书全库核验（V4 / Phase 2）----
+  demoBooksCatalogSeedVersion: 'demo_books_catalog_seed_version',
+  demoBooksSeedBaseMs: 'demo_books_seed_base_ms',
   dismissedDemoPackIds: 'dismissed_demo_pack_ids',
   readerPaperTheme: 'reader_paper_theme',
   readerPaperThemeMode: 'reader_paper_theme_mode',

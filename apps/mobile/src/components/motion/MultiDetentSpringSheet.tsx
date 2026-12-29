@@ -168,6 +168,12 @@ export interface MultiDetentSpringSheetProps {
   readonly onBindPendingPackTo?: (bookId: string) => void;
   /** 放弃这次绑定选择。 */
   readonly onDismissPendingBinding?: () => void;
+  /** 本机已移除、可离线恢复的内置示范书数量（>0 才显示恢复入口）。 */
+  readonly dismissedBuiltinPackCount?: number;
+  /** 是否正在恢复内置示范书。 */
+  readonly restoringBuiltinPacks?: boolean;
+  /** 点击离线一键恢复已移除内置书。 */
+  readonly onRestoreDismissedBuiltinPacks?: () => void;
   readonly onSheetIndexChange?: (index: number) => void;
   readonly style?: StyleProp<ViewStyle>;
 }
@@ -313,6 +319,9 @@ export const MultiDetentSpringSheet = forwardRef<
     pendingBinding,
     onBindPendingPackTo,
     onDismissPendingBinding,
+    dismissedBuiltinPackCount,
+    restoringBuiltinPacks,
+    onRestoreDismissedBuiltinPacks,
     onSheetIndexChange,
     style,
   },
@@ -1069,6 +1078,26 @@ export const MultiDetentSpringSheet = forwardRef<
                     );
                   })
                 : null}
+              {(dismissedBuiltinPackCount ?? 0) > 0 ? (
+                <View style={{ marginTop: 10 }}>
+                  <StateRow
+                    title="恢复已移除的内置书包"
+                    meta={`可离线恢复 ${dismissedBuiltinPackCount} 本内置书`}
+                    leading={
+                      <GlyphTile icon={BookOpen} accessibilityLabel="恢复已移除的内置书包" />
+                    }
+                    showDivider={false}
+                    onPress={
+                      restoringBuiltinPacks ? undefined : onRestoreDismissedBuiltinPacks
+                    }
+                    trailing={
+                      <SansText variant="caption" style={{ color: colors.ink3 }}>
+                        {restoringBuiltinPacks ? '恢复中…' : '离线恢复'}
+                      </SansText>
+                    }
+                  />
+                </View>
+              ) : null}
             </View>
           )}
         </BottomSheetScrollView>
