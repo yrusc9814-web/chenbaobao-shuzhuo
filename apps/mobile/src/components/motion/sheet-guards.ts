@@ -47,6 +47,40 @@ export function resolveAutoGrowHeight(
 }
 
 /**
+ * 抽屉会话代次是否应递增（N02）：
+ * - 抽屉关闭（`nextIndex < 0`）→ 旧会话结束；
+ * - 从关闭态重新打开（`previousIndex < 0`）→ 新会话开始；
+ * - 同一会话内档位切换（0 → 1 → 2）不递增，避免无谓重置卡片内部态。
+ */
+export function shouldAdvanceSheetSession(
+  previousIndex: number,
+  nextIndex: number,
+): boolean {
+  return nextIndex < 0 || previousIndex < 0;
+}
+
+/** 抽屉内发起的内置书恢复，是否应在全部找回后自动收起当前会话的抽屉。 */
+export function shouldAutoCloseSheetAfterRestore(input: {
+  readonly triggeredFromSheet: boolean;
+  readonly restoreSessionId: number | null;
+  readonly sheetSessionId: number;
+  readonly sheetIndex: number;
+  readonly isCheckin: boolean;
+  readonly pasteOpen: boolean;
+  readonly dismissedBuiltinPackCount: number;
+}): boolean {
+  return (
+    input.triggeredFromSheet &&
+    input.restoreSessionId !== null &&
+    input.restoreSessionId === input.sheetSessionId &&
+    input.sheetIndex >= 0 &&
+    !input.isCheckin &&
+    !input.pasteOpen &&
+    input.dismissedBuiltinPackCount === 0
+  );
+}
+
+/**
  * 滚动内容底部内边距：键盘弹起时至少给到键盘高度，保证最底下的按钮能滚到键盘上方。
  * 额外的 `extra` 只在键盘弹起时叠加，避免无键盘时白白拉长列表。
  */

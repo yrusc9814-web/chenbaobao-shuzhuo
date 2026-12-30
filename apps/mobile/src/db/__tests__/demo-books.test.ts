@@ -7,6 +7,7 @@
  *
  * 目的：任何一句「编造的引文」都会让测试失败，而不是悄悄进库。
  */
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -16,6 +17,7 @@ import {
   type BookPackQuestion,
 } from '@glint/core';
 
+import { parseDemoBookSeedVersion } from '../bootstrap';
 import {
   DEMO_BOOK_CATALOG,
   DEMO_BOOK_PACK_IDS,
@@ -54,6 +56,24 @@ describe('内置示范书包目录（V4 全库 21 本）', () => {
     expect(DEMO_BOOK_PACK_IDS).toHaveLength(21);
     expect(DEMO_BOOK_PACK_IDS[0]).toBe(GUAN_JIAN_DUI_HUA_PACK_ID);
     expect(DEMO_BOOK_CATALOG.map((entry) => entry.packId)).toEqual([...DEMO_BOOK_PACK_IDS]);
+  });
+
+  it('目录 21 项的静态 title 与 author 与真实 .glint.json 严格一致', () => {
+    expect(DEMO_BOOK_CATALOG).toHaveLength(21);
+    for (const entry of DEMO_BOOK_CATALOG) {
+      const url = new URL(
+        `../../../assets/demo-books/${entry.packId}.glint.json`,
+        import.meta.url,
+      );
+      const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+      const raw = JSON.parse(readFileSync(filePath, 'utf8')) as {
+        readonly book: { readonly title: string; readonly author: string };
+      };
+      expect(entry.title, `${entry.packId} 的 title 必须与真实书一致`).toBe(raw.book.title);
+      expect(entry.author, `${entry.packId} 的 author 必须与真实书一致`).toBe(raw.book.author);
+      expect(entry.title.trim().length).toBeGreaterThan(0);
+      expect(entry.author.trim().length).toBeGreaterThan(0);
+    }
   });
 
   it(
@@ -256,5 +276,18 @@ describe('内置示范书包（《关键对话》）：结构与内容质量', (
     expect(pack.packId).toBe(GUAN_JIAN_DUI_HUA_PACK_ID);
     expect(pack.packVersion).toBe(2);
     expect(loadDemoBookPack('book-does-not-exist')).toBeNull();
+  });
+});
+
+describe('N03-R2 目录种子版本解析（v<n>）', () => {
+  it('合法版本号解析为正整数，非法 / 缺失返回 null', () => {
+    expect(parseDemoBookSeedVersion('v4')).toBe(4);
+    expect(parseDemoBookSeedVersion('v10')).toBe(10);
+    expect(parseDemoBookSeedVersion(' v5 ')).toBe(5);
+    expect(parseDemoBookSeedVersion(null)).toBeNull();
+    expect(parseDemoBookSeedVersion('v0')).toBeNull();
+    expect(parseDemoBookSeedVersion('v')).toBeNull();
+    expect(parseDemoBookSeedVersion('4')).toBeNull();
+    expect(parseDemoBookSeedVersion('v4-beta')).toBeNull();
   });
 });

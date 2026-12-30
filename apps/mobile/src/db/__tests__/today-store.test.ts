@@ -32,6 +32,7 @@ import {
   bumpTodayRotationIndex,
   countStreakDays,
   daysSinceEpoch,
+  isReadingLibraryBook,
   readLocalSyncStatus,
   readTodayRotationIndex,
   readTodaySnapshot,
@@ -1197,4 +1198,71 @@ describe('VAN-247 / 主线推荐与本机同步状态', () => {
       await driver.close();
     }
   });
+});
+
+describe('M03 共享在读判断：纯题包不计入首页在读', () => {
+  it('纯函数口径：必须有正文且进度在 0..1 之间', () => {
+    expect(isReadingLibraryBook({ chapterCount: 0, progress: 0.5 })).toBe(false);
+    expect(isReadingLibraryBook({ chapterCount: 2, progress: 0 })).toBe(false);
+    expect(isReadingLibraryBook({ chapterCount: 2, progress: 1 })).toBe(false);
+    expect(isReadingLibraryBook({ chapterCount: 2, progress: 0.4 })).toBe(true);
+  });
+
+  it('21 本未开读正文书 + 1 本无正文纯题包答对部分题目时，readingBookCount 为 0', async () => {
+    const driver = await openNodeSqliteTestDriver(':memory:');
+    await runLocalMigrations(driver);
+    try {
+      // 21 本有正文但未开读的藏书（进度 0）。
+      for (let index = 0; index < 21; index += 1) {
+        const packId = `reading-${String(index).padStart(2, '0')}`;
+        await upsertBookPack(driver, buildPackFixture(packId), {
+          sourceType: 'book_pack',
+          nowMs: 1_000 + index,
+        });
+      }
+      // 1 本无正文纯题包：3 题答对 1 题 → 进度兜底 1/3（0 < progress < 1）但 chapterCount = 0。
+      await driver.run(
+        `INSERT INTO books (
+           id, pack_id, pack_version, source_type, kind, title, author, subtitle, summary,
+           cover_hue, cover_motif, chapter_count, question_count, card_count,
+           archived, imported_at_ms, updated_at_ms
+         ) VALUES ('practice-only-m03', 'practice-only-m03', 1, 'book_pack', 'methodology',
+           '只有题包', '作者', NULL, NULL, 'leaf', 'stacked_bars', 0, 3, 0, 0, 100, 100)`,
+      );
+      for (const questionId of ['q-1', 'q-2', 'q-3']) {
+        await driver.run(
+          `INSERT INTO questions (
+             book_id, id, sort_order, type, prompt, reference_answer, explanation, evidence_quote,
+             content_hash, stale, archived, alignment_status
+           ) VALUES ('practice-only-m03', ?, 0, 'subjective', '题干', '参考', '解析', '引文', 'hash', 0, 0, 'unaligned')`,
+          [questionId],
+        );
+      }
+      await driver.run(
+        `INSERT INTO quiz_attempts (
+           client_event_id, local_seq, server_seq, book_id, question_id, question_type, status,
+           is_correct, self_rated_mastered, answered_local_date, created_at_ms
+         ) VALUES ('m03-attempt-1', 1, NULL, 'practice-only-m03', 'q-1', 'subjective', 'graded',
+           NULL, 1, ?, 1)`,
+        [AS_OF],
+      );
+
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.activeBookCount).toBe(22);
+      expect(snapshot.readingBookCount).toBe(0);
+
+      // 反向验证：其中一本正文书出现真实进度后，在读口径立即 +1。
+      await driver.run(
+        `UPDATE reading_progress
+            SET furthest_chapter_index = 1, furthest_paragraph_index = 0,
+                resume_chapter_index = 1, resume_paragraph_index = 0,
+                updated_at_ms = 5000
+          WHERE book_id = 'reading-00'`,
+      );
+      const withReading = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(withReading.readingBookCount).toBe(1);
+    } finally {
+      await driver.close();
+    }
+  }, 30_000);
 });

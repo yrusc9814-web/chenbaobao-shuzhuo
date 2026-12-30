@@ -11,7 +11,9 @@ import type {
   ShelfMorphBook,
   VinylShelfBook,
 } from '../components';
+import { PRIMARY_DEMO_BOOK_PACK_ID } from '../db/demo-packs';
 import type { LibraryBookDetail, LibraryBookSummary } from '../db/library-store';
+import { isReadingLibraryBook } from '../db/today-store';
 import {
   diffCloudPacksWithLibrary,
   formatCloudPackMeta,
@@ -20,6 +22,82 @@ import {
   type CloudPackManifestEntry,
 } from '../sync';
 import type { CloudPackViewItem } from './types';
+
+/**
+ * 详情页移除 / 删除成功后的 Toast 文案（B01 三路分流）：
+ * - 纯本地永久删除 → 明确告知已永久删除；
+ * - 内置书且实际被删行具备离线找回资格 → 告知已收起并可在书房底部找回；
+ * - 其它（含已升级的高版本内置书）→ 如实告知已从本机移除，不承诺一键离线找回。
+ */
+export function buildBookRemovalToastMessage(input: {
+  readonly mode: 'permanent' | 'remove_local';
+  readonly packId: string | null;
+  readonly canRestoreBuiltinOffline: boolean;
+}): string {
+  if (input.mode === 'permanent') {
+    return '已永久删除这本书';
+  }
+  if (input.canRestoreBuiltinOffline && input.packId !== null) {
+    return '已先收起这本书，随时可在书房底部找回';
+  }
+  return '已从本机移除这本书';
+}
+
+/** 顶部书架模式：有在读正文书走「最近在读」，否则走「推荐先读」。 */
+export type RecentShelfMode = 'reading' | 'recommended';
+
+/** 顶部书架选区。 */
+export interface RecentShelfSelection {
+  readonly mode: RecentShelfMode;
+  readonly title: '最近在读' | '推荐先读';
+  readonly books: readonly LibraryBookSummary[];
+}
+
+/**
+ * 顶部 3D 书架去重选区：
+ * - 有正文且正在读（进度 0..1 之间）的书存在时，原顺序返回全部在读书；
+ * - 否则从有正文的藏书取最多 5 本；全无正文时兜底全部藏书；
+ * - 若主推内置书《关键对话》在池中，始终置顶第 0 位，其余保持原顺序。
+ */
+export function selectRecentShelfBooks(
+  books: readonly LibraryBookSummary[],
+): RecentShelfSelection {
+  const reading = books.filter(isReadingLibraryBook);
+  if (reading.length > 0) {
+    return { mode: 'reading', title: '最近在读', books: reading };
+  }
+  const readable = books.filter((book) => book.chapterCount > 0);
+  const pool = readable.length > 0 ? readable : books;
+  const primaryIndex = pool.findIndex((book) => book.packId === PRIMARY_DEMO_BOOK_PACK_ID);
+  if (primaryIndex >= 0) {
+    const primary = pool[primaryIndex];
+    if (primary !== undefined) {
+      const rest = pool.filter((_, index) => index !== primaryIndex).slice(0, 4);
+      return { mode: 'recommended', title: '推荐先读', books: [primary, ...rest] };
+    }
+  }
+  return { mode: 'recommended', title: '推荐先读', books: pool.slice(0, 5) };
+}
+
+/**
+ * 按书名或作者实时过滤藏书：
+ * - 去首尾空白且大小写不敏感；
+ * - 空白查询原样返回输入引用 `books`，避免无谓的新数组引用。
+ */
+export function filterLibraryBooks<
+  T extends { readonly title: string; readonly author?: string | null },
+>(books: readonly T[], query: string): readonly T[] {
+  const trimmed = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (trimmed.length === 0) {
+    return books;
+  }
+  return books.filter((book) => {
+    if (book.title.toLowerCase().includes(trimmed)) {
+      return true;
+    }
+    return typeof book.author === 'string' && book.author.toLowerCase().includes(trimmed);
+  });
+}
 
 /** 阅读进度百分比（0..100）：未达 100% 完读（`progress < 1`）绝不四舍五入为 100。 */
 export function formatReadingProgressPercent(progress: number): number {
@@ -134,6 +212,7 @@ export function toShelfMorphBook(book: LibraryBookSummary): ShelfMorphBook {
   return {
     bookId: book.id,
     title: book.title,
+    author: book.author,
     progress: book.progress,
     caption: captionFor(book),
     ...(compactCaption === undefined ? {} : { compactCaption }),

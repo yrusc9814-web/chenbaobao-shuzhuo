@@ -49,6 +49,10 @@ export type DemoBookPackId =
 /** 单个内置示范书包目录项。 */
 export interface DemoBookCatalogEntry {
   readonly packId: DemoBookPackId;
+  /** 书名：与对应 `.glint.json` 的 `book.title` 静态一致（冷启零 JSON 解析）。 */
+  readonly title: string;
+  /** 作者：与对应 `.glint.json` 的 `book.author` 静态一致。 */
+  readonly author: string;
   readonly expectedPackVersion: number;
   /** 按需懒加载单本原始 JSON（避免冷启首帧一次性解析 12.27 MB）。 */
   readonly load: () => unknown;
@@ -66,106 +70,148 @@ export const PRIMARY_DEMO_BOOK_PACK_ID = 'book-10-guan-jian-dui-hua';
 export const DEMO_BOOK_CATALOG = [
   {
     packId: 'book-10-guan-jian-dui-hua',
+    title: '关键对话：如何高效能沟通（原书第2版）',
+    author: '科里·帕特森、约瑟夫·格雷尼、罗恩·麦克米兰、艾尔·史威茨勒',
     expectedPackVersion: 2,
     load: (): unknown => require('../../assets/demo-books/book-10-guan-jian-dui-hua.glint.json'),
   },
   {
     packId: 'book-13-zhang-kong-tan-hua',
+    title: '掌控谈话',
+    author: '克里斯·沃斯、塔尔·拉兹 著；赵坤 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-13-zhang-kong-tan-hua.glint.json'),
   },
   {
     packId: 'book-15-gao-nan-du-tan-hua',
+    title: '高难度谈话',
+    author: '道格拉斯·斯通、布鲁斯·佩顿、希拉·汉 著',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-15-gao-nan-du-tan-hua.glint.json'),
   },
   {
     packId: 'book-09-tan-pan-li',
+    title: '谈判力',
+    author: '罗杰·费希尔、威廉·尤里 著',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-09-tan-pan-li.glint.json'),
   },
   {
     packId: 'book-08-heng-xiang-ling-dao-li',
+    title: '横向领导力',
+    author: '罗杰·费希尔、艾伦·夏普 著；刘清山 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-08-heng-xiang-ling-dao-li.glint.json'),
   },
   {
     packId: 'book-12-suo-wei-qing-shang-gao',
+    title: '所谓情商高，就是会说话',
+    author: '[日] 佐佐木圭一 著；程亮 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-12-suo-wei-qing-shang-gao.glint.json'),
   },
   {
     packId: 'book-07-cai-kang-yong-shuo-hua',
+    title: '蔡康永的说话之道',
+    author: '蔡康永 著',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-07-cai-kang-yong-shuo-hua.glint.json'),
   },
   {
     packId: 'book-14-fei-bao-li-gou-tong',
+    title: '非暴力沟通',
+    author: '[美] 马歇尔·卢森堡 著；阮胤华 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-14-fei-bao-li-gou-tong.glint.json'),
   },
   {
     packId: 'book-16-21-tian-shuo-fu-li',
+    title: '21天说服力养成',
+    author: '[美] 诺瓦·戈尔茨坦、史蒂夫·马丁、罗伯特·西奥迪尼 著；郭胜阳 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-16-21-tian-shuo-fu-li.glint.json'),
   },
   {
     packId: 'book-01-ren-xing-de-ruo-dian',
+    title: '人性的弱点',
+    author: '[美] 戴尔·卡耐基 著；韩文桥 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-01-ren-xing-de-ruo-dian.glint.json'),
   },
   {
     packId: 'book-11-gou-tong-de-yi-shu',
+    title: '沟通的艺术：看入人里，看出人外',
+    author: '[美] 罗纳德·B·阿德勒、拉塞尔·F·普罗科特 著；黄素菲、李恩 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-11-gou-tong-de-yi-shu.glint.json'),
   },
   {
     packId: 'book-19-quan-li',
+    title: '权力：为什么只为某些人所拥有',
+    author: '[美] 杰弗瑞·菲佛 著；杨洋 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-19-quan-li.glint.json'),
   },
   {
     packId: 'book-02-ying-xiang-li',
+    title: '影响力',
+    author: '[美] 罗伯特·西奥迪尼',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-02-ying-xiang-li.glint.json'),
   },
   {
     packId: 'book-04-si-kao-kuai-yu-man',
+    title: '思考，快与慢',
+    author: '[美] 丹尼尔·卡尼曼 著；胡晓姣、李爱民、何梦莹 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-04-si-kao-kuai-yu-man.glint.json'),
   },
   {
     packId: 'book-06-gao-xiao-neng-qi-xi-guan',
+    title: '高效能人士的七个习惯',
+    author: '[美] 史蒂芬·柯维 著；高新勇、王亦兵、葛雪蕾 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-06-gao-xiao-neng-qi-xi-guan.glint.json'),
   },
   {
     packId: 'book-05-jiu-xing-ren-ge',
+    title: '九型人格',
+    author: '[美] 海伦·帕尔默 著；徐扬 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-05-jiu-xing-ren-ge.glint.json'),
   },
   {
     packId: 'book-17-xin-li-xue-yu-sheng-huo',
+    title: '心理学与生活',
+    author: '[美] 理查德·格里格 / 菲利普·津巴多',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-17-xin-li-xue-yu-sheng-huo.glint.json'),
   },
   {
     packId: 'book-18-she-hui-xin-li-xue',
+    title: '社会心理学（第8版）',
+    author: '[美] 戴维·迈尔斯',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-18-she-hui-xin-li-xue.glint.json'),
   },
   {
     packId: 'book-03-wu-he-zhi-zhong',
+    title: '乌合之众：大众心理研究',
+    author: '[法] 古斯塔夫·勒庞 著；冯克利 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-03-wu-he-zhi-zhong.glint.json'),
   },
   {
     packId: 'book-20-ping-tai-ge-ming',
+    title: '平台革命：改变世界的商业模式',
+    author: '[美] 杰奥夫雷·帕克 / 马歇尔·范·埃尔斯泰恩 / 桑基特·保罗·邱达利 著；志鹏 译',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-20-ping-tai-ge-ming.glint.json'),
   },
   {
     packId: 'book-21-xiang-tu-zhong-guo',
+    title: '乡土中国',
+    author: '费孝通',
     expectedPackVersion: 1,
     load: (): unknown => require('../../assets/demo-books/book-21-xiang-tu-zhong-guo.glint.json'),
   },

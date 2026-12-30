@@ -37,9 +37,21 @@ import {
 } from '../db/book-importer';
 import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
 import { deleteBookFromLibrary, previewBookRemoval as previewBookRemovalFromDb } from '../db/book-delete';
-import { listDismissedBuiltinDemoPacks, restoreBuiltinDemoPacks } from '../db/bootstrap';
+import {
+  listDismissedBuiltinDemoPacks,
+  restoreBuiltinDemoPacks,
+  type DismissedBuiltinDemoPack,
+} from '../db/bootstrap';
+import { DEMO_BOOK_CATALOG } from '../db/demo-packs';
 import type { SqliteDriver } from '../db/driver';
-import { getMobileDatabase, initMobileLocalDatabase, subscribeDemoCatalogSeedChanged } from '../db/init';
+import {
+  getBackgroundDemoSeedState,
+  getMobileDatabase,
+  initMobileLocalDatabase,
+  retryMobileLocalDatabaseInit,
+  subscribeBackgroundDemoSeedState,
+  subscribeDemoCatalogSeedChanged,
+} from '../db/init';
 import {
   getBookDetail,
   listLibraryBooks,
@@ -211,11 +223,17 @@ export interface LibraryController {
     bookId: string,
     options?: DeleteBookOptions,
   ) => Promise<DeleteBookResult>;
-  /** 本机已被移除、可离线恢复的内置示范书数量。 */
+  /** 本机已被移除、可离线恢复的内置书数量。 */
   readonly dismissedBuiltinPackCount: number;
-  /** 是否正在恢复内置示范书。 */
+  /** 本机已被移除、可离线恢复的内置书清单（含书名与作者，供按本勾选）。 */
+  readonly dismissedBuiltinPacks: readonly DismissedBuiltinDemoPack[];
+  /** 后台分批补种是否仍在进行（独立于目录变更通知）。 */
+  readonly backgroundSeedActive: boolean;
+  /** 内置书目录总数（= DEMO_BOOK_CATALOG.length），补种进度分子用真实活跃 demo_pack 书目数。 */
+  readonly builtinCatalogTotalCount: number;
+  /** 是否正在恢复内置书。 */
   readonly restoringBuiltinPacks: boolean;
-  /** 纯离线恢复已移除的内置示范书（缺省恢复全部）。 */
+  /** 纯离线恢复已移除的内置书（缺省恢复全部）。 */
   readonly restoreDismissedBuiltinPacks: (packIds?: readonly string[]) => Promise<void>;
 }
 
@@ -308,6 +326,13 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   /** 云端清单条目镜像：删除成功后离线立即重算，不依赖网络。 */
   const cloudPacksRef = useRef<readonly CloudPackViewItem[]>(cloudPacks);
   const [dismissedBuiltinPackCount, setDismissedBuiltinPackCount] = useState(0);
+  const [dismissedBuiltinPacks, setDismissedBuiltinPacks] = useState<
+    readonly DismissedBuiltinDemoPack[]
+  >([]);
+  const [backgroundSeedActive, setBackgroundSeedActive] = useState<boolean>(
+    () => getBackgroundDemoSeedState().active,
+  );
+  const builtinCatalogTotalCount = DEMO_BOOK_CATALOG.length;
   const [restoringBuiltinPacks, setRestoringBuiltinPacks] = useState(false);
   const restoringBuiltinPacksRef = useRef(false);
 
@@ -337,7 +362,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     setCloudPacks(next);
   }, []);
 
-  /** 重算「本机已移除、可离线恢复的内置示范书」数量（失败保留上一帧，不打断书架）。 */
+  /** 重算「本机已移除、可离线恢复的内置书」数量与清单（失败保留上一帧，不打断书架）。 */
   const refreshDismissedBuiltinPackCount = useCallback(
     async (driverOverride?: SqliteDriver | null): Promise<void> => {
       dismissedCountRequestIdRef.current += 1;
@@ -357,6 +382,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         const list = await listDismissedBuiltinDemoPacks(driver);
         if (mountedRef.current && dismissedCountRequestIdRef.current === requestId) {
           setDismissedBuiltinPackCount(list.length);
+          setDismissedBuiltinPacks(list);
         }
       } catch {
         // 重算失败保留上一帧，不打断书架加载。
@@ -369,18 +395,26 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   const loadBooks = useCallback(async (): Promise<void> => {
     booksRequestIdRef.current += 1;
     const requestId = booksRequestIdRef.current;
-    const init = await initMobileLocalDatabase();
+    let driver = driverRef.current ?? getMobileDatabase();
+    if (driver === null) {
+      // M01：首次打开失败后重试必须通过显式重试接口重新初始化，不能命中失败缓存。
+      const init = await retryMobileLocalDatabaseInit();
+      if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (!init.ok) {
+        setStatus('error');
+        setErrorMessage('本地书房暂时打不开，重启后会再试一次。');
+        return;
+      }
+      driver = init.driver;
+    }
     if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
       return;
     }
-    if (!init.ok) {
-      setStatus('error');
-      setErrorMessage('本地书房暂时打不开，重启后会再试一次。');
-      return;
-    }
-    driverRef.current = init.driver;
+    driverRef.current = driver;
     try {
-      const list = await listLibraryBooks(init.driver);
+      const list = await listLibraryBooks(driver);
       if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
         return;
       }
@@ -388,8 +422,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       setBooks(list);
       setStatus('ready');
       setErrorMessage(null);
-      // 首屏就绪后重算可离线恢复的内置示范书数量（失败静默，不打断书架）。
-      await refreshDismissedBuiltinPackCount(init.driver);
+      // 首屏就绪后重算可离线恢复的内置书数量与清单（失败静默，不打断书架）。
+      await refreshDismissedBuiltinPackCount(driver);
     } catch {
       if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
         return;
@@ -477,6 +511,10 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       if (isCurrent() && booksRequestIdRef.current === booksRequestId) {
         booksRef.current = list;
         setBooks(list);
+        if (list.length > 0) {
+          setStatus('ready');
+          setErrorMessage(null);
+        }
       }
     } catch {
       localBooks = booksRef.current.map(toCloudPackLocalBook);
@@ -548,12 +586,27 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   );
 
   const refresh = useCallback(async (): Promise<void> => {
-    const driver = driverRef.current ?? getMobileDatabase();
+    // 错误态重试且书架为空：先回到加载态并清掉旧错误；已有书则不闪白、不重置状态。
+    if (booksRef.current.length === 0 && status === 'error') {
+      setStatus('loading');
+      setErrorMessage(null);
+    }
+    let driver = driverRef.current ?? getMobileDatabase();
     if (driver === null) {
-      await loadBooks();
-      // 云书包三态跟随本地书架：数据库刚就绪时也补一次静默探测。
-      void refreshCloudPacks();
-      return;
+      // M01：驱动为空的「重试」路径走显式重试接口，清掉首次打开失败的缓存并重新初始化。
+      const init = await retryMobileLocalDatabaseInit();
+      if (!mountedRef.current) {
+        return;
+      }
+      if (!init.ok) {
+        if (booksRef.current.length === 0) {
+          setStatus('error');
+          setErrorMessage('本地书房暂时打不开，重启后会再试一次。');
+        }
+        return;
+      }
+      driver = init.driver;
+      driverRef.current = driver;
     }
     booksRequestIdRef.current += 1;
     const requestId = booksRequestIdRef.current;
@@ -563,12 +616,22 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         booksRef.current = list;
         setBooks(list);
         setStatus('ready');
+        setErrorMessage(null);
         // R3-M02：写回本地书架时同步用最新书架离线重算云清单三态；即使后续
         // 独立的 refreshCloudPacks 因网络失败停留在 error，缓存三态也已同步。
         recomputeCloudPacksForBooks(list);
       }
     } catch {
-      // 刷新失败不清空已有列表：宁可展示上一帧真实数据，也不闪白。
+      // 刷新失败：有书时保留上一帧不闪白；无书且仍是最新请求时回错误态，
+      // 防止错误态重试再次失败后一直停在加载态。
+      if (
+        mountedRef.current &&
+        booksRequestIdRef.current === requestId &&
+        booksRef.current.length === 0
+      ) {
+        setStatus('error');
+        setErrorMessage('本地书房读取失败，请稍后再试。');
+      }
     }
     // 读取期间即使 booksRequestId 被推进（如后台种子批次回调触发 refreshLocalLibrary），
     // 也只跳过本地过时写入与缺失数重算，绝不能跳过云清单对比（否则云端更新会滞后）。
@@ -580,7 +643,12 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     if (mountedRef.current) {
       void refreshCloudPacks();
     }
-  }, [loadBooks, recomputeCloudPacksForBooks, refreshCloudPacks, refreshDismissedBuiltinPackCount]);
+  }, [
+    recomputeCloudPacksForBooks,
+    refreshCloudPacks,
+    refreshDismissedBuiltinPackCount,
+    status,
+  ]);
 
   /** 更新任务快照（卸载后丢弃）。 */
   const updateJob = useCallback((patch: Partial<ImportJob> & { readonly id: number }): void => {
@@ -970,7 +1038,16 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
           recomputeCloudPacksForBooks(list);
         }
       } catch {
-        // 读取失败保留上一帧：不清空已有列表，也不覆盖错误态。
+        // M02：读取失败时已有书保留上一帧不闪白；空书架且仍是最新请求时写回错误态，
+        // 防止并发刷新 / 后台种子交错后一直卡在 loading。
+        if (
+          mountedRef.current &&
+          booksRequestIdRef.current === requestId &&
+          booksRef.current.length === 0
+        ) {
+          setStatus('error');
+          setErrorMessage('本地书房读取失败，请稍后再试。');
+        }
       }
       if (booksRequestIdRef.current === requestId) {
         await refreshDismissedBuiltinPackCount(driver);
@@ -985,10 +1062,22 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
    * 走 `refreshLocalLibrary`（纯本地），避免每批种子触发多余联网请求。
    */
   useEffect(() => {
-    return subscribeDemoCatalogSeedChanged(() => {
+    const syncBackgroundSeedActive = (): void => {
+      setBackgroundSeedActive(getBackgroundDemoSeedState().active);
+    };
+    syncBackgroundSeedActive();
+    const unsubscribeCatalog = subscribeDemoCatalogSeedChanged(() => {
       void refreshLocalLibrary();
       notifyCatalogChanged();
+      syncBackgroundSeedActive();
     });
+    const unsubscribeBackgroundSeed = subscribeBackgroundDemoSeedState((state) => {
+      setBackgroundSeedActive(state.active);
+    });
+    return () => {
+      unsubscribeCatalog();
+      unsubscribeBackgroundSeed();
+    };
   }, [notifyCatalogChanged, refreshLocalLibrary]);
 
   /** 解析恢复流程可用的数据库驱动；未就绪时尝试初始化一次。 */
@@ -1007,12 +1096,16 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   }, []);
 
   /**
-   * 纯离线恢复已移除的内置示范书（T-VAN-373 Step 5）：
+   * 纯离线恢复已移除的内置书（T-VAN-373 Step 5）：
    * 单飞防重入；成功后走 `refreshLocalLibrary`（零网络）同步书架 / 缺失数 / 云书包三态并温和提示；
    * 中途失败也会在 catch 中同步一次本地书架与缺失数（部分提交后 UI 仍与 DB 一致），随后温和提示。
    */
   const restoreDismissedBuiltinPacks = useCallback(
     async (packIds?: readonly string[]): Promise<void> => {
+      // 显式传入空数组：无事可做，直接返回，不写库也不弹错。
+      if (packIds !== undefined && packIds.length === 0) {
+        return;
+      }
       if (restoringBuiltinPacksRef.current) {
         return;
       }
@@ -1053,8 +1146,18 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         }
         if (result.restoredCount > 0 && mountedRef.current) {
           showPillToast({
-            message: `已恢复 ${result.restoredCount} 本内置书`,
+            message: `已找回 ${result.restoredCount} 本内置书，已放回书房`,
             kind: 'checkin',
+          });
+        } else if (
+          packIds !== undefined &&
+          packIds.length > 0 &&
+          result.restoredCount === 0 &&
+          mountedRef.current
+        ) {
+          showPillToast({
+            message: '所选内置书暂无可找回的内容',
+            kind: 'poke',
           });
         }
       } catch {
@@ -1139,11 +1242,17 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         const result = await deleteBookFromLibrary(driver, {
           bookId: normalized,
           ...(options?.unshareClubHighlights === true ? { unshareClubHighlights: true } : {}),
+          ...(options?.expectedMode !== undefined
+            ? { expectedMode: options.expectedMode }
+            : {}),
+          ...(options?.expectedCanRestoreBuiltinOffline !== undefined
+            ? { expectedCanRestoreBuiltinOffline: options.expectedCanRestoreBuiltinOffline }
+            : {}),
           localDate: localDateOf(),
           nowMs: Date.now(),
         });
         if (!result.deleted) {
-          return { deleted: false };
+          return result.stale === true ? { deleted: false, stale: true } : { deleted: false };
         }
         if (options?.unshareClubHighlights === true) {
           void syncClubNow(driver, expoSecureSecretStore).catch(() => undefined);
@@ -1175,7 +1284,10 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         void refreshCloudPacks();
         notifyCatalogChanged();
         await refreshDismissedBuiltinPackCount(driver);
-        return { deleted: true };
+        return {
+          deleted: true,
+          canRestoreBuiltinOffline: result.canRestoreBuiltinOffline,
+        };
       } finally {
         activeRemovalRef.current = null;
       }
@@ -1462,6 +1574,9 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       previewBookRemoval,
       deleteBook,
       dismissedBuiltinPackCount,
+      dismissedBuiltinPacks,
+      backgroundSeedActive,
+      builtinCatalogTotalCount,
       restoringBuiltinPacks,
       restoreDismissedBuiltinPacks,
     }),
@@ -1472,8 +1587,11 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       cloudPacks,
       cloudPacksError,
       cloudPacksStatus,
+      backgroundSeedActive,
+      builtinCatalogTotalCount,
       deleteBook,
       dismissedBuiltinPackCount,
+      dismissedBuiltinPacks,
       dismissPendingBinding,
       downloadCloudPack,
       downloadingPackId,

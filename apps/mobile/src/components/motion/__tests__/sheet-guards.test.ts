@@ -1,6 +1,7 @@
 /**
  * 抽屉守卫纯函数与同步单飞锁（阻断-4 连点被吞、高频-3 关闭穿透、高频-2 自动长高 / 键盘内边距）。
  */
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { createSingleFlight } from '../single-flight';
@@ -9,8 +10,16 @@ import {
   PASTE_ERROR_COPY,
   resolveAutoGrowHeight,
   resolveKeyboardBottomPadding,
+  shouldAdvanceSheetSession,
+  shouldAutoCloseSheetAfterRestore,
   shouldIgnoreCreatePress,
 } from '../sheet-guards';
+
+function readSource(relativePath: string): string {
+  const url = new URL(relativePath, import.meta.url);
+  const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+  return readFileSync(filePath, 'utf8');
+}
 
 function deferred<T>(): {
   readonly promise: Promise<T>;
@@ -113,6 +122,48 @@ describe('shouldIgnoreCreatePress', () => {
     expect(shouldIgnoreCreatePress({ nowMs: closedAt - 50, lastSheetClosedAtMs: closedAt })).toBe(
       false,
     );
+  });
+});
+
+describe('N02 抽屉会话代次与恢复来源隔离', () => {
+  it('关闭或从关闭态重新打开时递增会话代次；同一会话内切换档位不递增', () => {
+    expect(shouldAdvanceSheetSession(-1, 1)).toBe(true);
+    expect(shouldAdvanceSheetSession(1, -1)).toBe(true);
+    expect(shouldAdvanceSheetSession(0, 1)).toBe(false);
+    expect(shouldAdvanceSheetSession(1, 2)).toBe(false);
+    expect(shouldAdvanceSheetSession(-1, -1)).toBe(true);
+  });
+
+  it('只有同一会话仍打开、停在导入列表且全部找回时才自动收起', () => {
+    const base = {
+      triggeredFromSheet: true,
+      restoreSessionId: 3,
+      sheetSessionId: 3,
+      sheetIndex: 1,
+      isCheckin: false,
+      pasteOpen: false,
+      dismissedBuiltinPackCount: 0,
+    };
+    expect(shouldAutoCloseSheetAfterRestore(base)).toBe(true);
+    // 关闭重开后已是新会话：旧恢复来源立即失效（不自动关掉新会话）。
+    expect(shouldAutoCloseSheetAfterRestore({ ...base, sheetSessionId: 4 })).toBe(false);
+    // 非抽屉内触发（书房底部卡片）绝不自动关抽屉。
+    expect(shouldAutoCloseSheetAfterRestore({ ...base, triggeredFromSheet: false })).toBe(false);
+    // 其余条件任一不满足都不收起。
+    expect(shouldAutoCloseSheetAfterRestore({ ...base, sheetIndex: -1 })).toBe(false);
+    expect(shouldAutoCloseSheetAfterRestore({ ...base, isCheckin: true })).toBe(false);
+    expect(shouldAutoCloseSheetAfterRestore({ ...base, pasteOpen: true })).toBe(false);
+    expect(
+      shouldAutoCloseSheetAfterRestore({ ...base, dismissedBuiltinPackCount: 1 }),
+    ).toBe(false);
+  });
+
+  it('MultiDetentSpringSheet 接入会话 key 与恢复来源代次守卫', () => {
+    const sheetSource = readSource('../MultiDetentSpringSheet.tsx');
+    expect(sheetSource).toContain('const [sheetSessionId, setSheetSessionId] = useState(0);');
+    expect(sheetSource).toContain('key={sheetSessionId}');
+    expect(sheetSource).toContain('restoreSheetSessionRef.current = sheetSessionId;');
+    expect(sheetSource).toContain('shouldAutoCloseSheetAfterRestore({');
   });
 });
 

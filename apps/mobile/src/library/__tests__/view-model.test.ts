@@ -5,7 +5,9 @@ import { describe, expect, it } from 'vitest';
 
 import type { LibraryBookSummary } from '../../db/library-store';
 import {
+  filterLibraryBooks,
   formatReadingProgressPercent,
+  selectRecentShelfBooks,
   toBookDetailItem,
   toShelfMorphBook,
 } from '../view-model';
@@ -62,5 +64,91 @@ describe('formatReadingProgressPercent 与 captionFor（B-02）', () => {
     const book = makeBook({ progress: 0 });
     expect(toBookDetailItem(book).caption).toBe('共 1 章 · 尚未开读');
     expect(toShelfMorphBook(book).compactCaption).toBe('1 章 · 未读');
+  });
+});
+
+describe('selectRecentShelfBooks 顶部书架去重与推荐先读', () => {
+  it('有正文且正在读的书存在时，保持原顺序返回「最近在读」全部在读书', () => {
+    const readingA = makeBook({ id: 'a', chapterCount: 3, progress: 0.25 });
+    const finished = makeBook({ id: 'f', chapterCount: 4, progress: 1 });
+    const unread = makeBook({ id: 'u', chapterCount: 2, progress: 0 });
+    const readingB = makeBook({ id: 'b', chapterCount: 5, progress: 0.6 });
+    const practiceOnly = makeBook({ id: 'p', chapterCount: 0, progress: 0.5 });
+
+    const shelf = selectRecentShelfBooks([readingA, finished, unread, readingB, practiceOnly]);
+    expect(shelf.mode).toBe('reading');
+    expect(shelf.title).toBe('最近在读');
+    expect(shelf.books.map((book) => book.id)).toEqual(['a', 'b']);
+  });
+
+  it('没有在读书时推荐先读：有正文优先，最多 5 本且《关键对话》置顶第 0 位', () => {
+    const primary = makeBook({
+      id: 'primary',
+      packId: 'book-10-guan-jian-dui-hua',
+      chapterCount: 2,
+      progress: 0,
+    });
+    const others = Array.from({ length: 7 }, (_, index) =>
+      makeBook({ id: `readable-${index}`, chapterCount: 2, progress: index === 2 ? 1 : 0 }),
+    );
+    const practiceOnly = makeBook({ id: 'practice', chapterCount: 0, progress: 0 });
+
+    // 无在读书，primary 即使排在池子后部也必须置顶第 0 位，其余保持原顺序最多 4 本。
+    const shelf = selectRecentShelfBooks([...others, primary, practiceOnly]);
+    expect(shelf.mode).toBe('recommended');
+    expect(shelf.title).toBe('推荐先读');
+    expect(shelf.books).toHaveLength(5);
+    expect(shelf.books[0]?.id).toBe('primary');
+    expect(shelf.books.map((book) => book.id)).toEqual([
+      'primary',
+      'readable-0',
+      'readable-1',
+      'readable-2',
+      'readable-3',
+    ]);
+  });
+
+  it('全无正文时兜底全部藏书，最多 5 本且不包含纯题包以外遗漏', () => {
+    const books = Array.from({ length: 6 }, (_, index) =>
+      makeBook({ id: `practice-${index}`, chapterCount: 0, progress: 0 }),
+    );
+    const shelf = selectRecentShelfBooks(books);
+    expect(shelf.mode).toBe('recommended');
+    expect(shelf.title).toBe('推荐先读');
+    expect(shelf.books.map((book) => book.id)).toEqual([
+      'practice-0',
+      'practice-1',
+      'practice-2',
+      'practice-3',
+      'practice-4',
+    ]);
+  });
+});
+
+describe('filterLibraryBooks 实时搜索', () => {
+  const books = [
+    makeBook({ id: '1', title: '关键对话', author: '科里·帕特森' }),
+    makeBook({ id: '2', title: '非暴力沟通', author: '马歇尔·卢森堡' }),
+    makeBook({ id: '3', title: 'Power Reading', author: 'Alice Zhang' }),
+  ];
+
+  it('去首尾空白且大小写不敏感匹配书名或作者', () => {
+    expect(filterLibraryBooks(books, '  关键  ').map((book) => book.id)).toEqual(['1']);
+    expect(filterLibraryBooks(books, '卢森堡').map((book) => book.id)).toEqual(['2']);
+    expect(filterLibraryBooks(books, 'POWER').map((book) => book.id)).toEqual(['3']);
+    expect(filterLibraryBooks(books, 'alice').map((book) => book.id)).toEqual(['3']);
+  });
+
+  it('空白查询原样返回输入引用，无匹配返回空数组', () => {
+    expect(filterLibraryBooks(books, '')).toBe(books);
+    expect(filterLibraryBooks(books, '   ')).toBe(books);
+    expect(filterLibraryBooks(books, '不存在的作者')).toEqual([]);
+  });
+});
+
+describe('toShelfMorphBook 透传作者', () => {
+  it('输出 author 供详单模式拼接进度与作者', () => {
+    const book = makeBook({ author: '测试作者' });
+    expect(toShelfMorphBook(book).author).toBe('测试作者');
   });
 });

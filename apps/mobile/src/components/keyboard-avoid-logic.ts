@@ -129,6 +129,31 @@ export function resolveEffectiveKeyboardHeight(
   return 0;
 }
 
+/**
+ * 计算 Modal 抽屉内原生尚未覆盖、仍需 JS 侧补足的剩余键盘遮挡高度（N05）：
+ * - iOS：Modal 根视图仍占满 windowHeight → `nativeCovered = 0` → 剩余 = 键盘高度（正常避让）；
+ * - Android 原生已 `ADJUST_RESIZE` 缩高 Modal 根视图：`windowHeight - modalViewportHeight`
+ *   已包含被键盘压缩的高度 → 剩余为 0，绝不双重上移。
+ */
+export function resolveRemainingKeyboardInset(input: {
+  readonly keyboardHeight: number;
+  readonly windowHeight: number;
+  readonly modalViewportHeight: number;
+}): number {
+  const keyboard = normalizeKeyboardHeight(input.keyboardHeight);
+  if (keyboard === 0) {
+    return 0;
+  }
+  const window =
+    isFiniteNumber(input.windowHeight) && input.windowHeight > 0 ? input.windowHeight : 0;
+  const viewport =
+    isFiniteNumber(input.modalViewportHeight) && input.modalViewportHeight > 0
+      ? input.modalViewportHeight
+      : window;
+  const nativeCovered = Math.max(0, window - viewport);
+  return Math.max(0, Math.round(keyboard - nativeCovered));
+}
+
 /** 键盘避让偏移计算入参。坐标为同一窗口坐标系下的 dp。 */
 export interface KeyboardAvoidScrollInput {
   /** 锚点（提交按钮）底边当前在窗口中的 y 坐标。 */

@@ -143,3 +143,6 @@ export type {
 
 export { ImportProgressCard } from './ImportProgressCard';
 export type { ImportProgressCardProps } from './ImportProgressCard';
+
+export { DismissedBuiltinBooksCard } from './DismissedBuiltinBooksCard';
+export type { DismissedBuiltinBooksCardProps } from './DismissedBuiltinBooksCard';

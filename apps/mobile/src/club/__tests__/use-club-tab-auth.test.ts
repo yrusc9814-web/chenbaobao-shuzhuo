@@ -78,6 +78,8 @@ vi.mock('../../components', () => ({
 vi.mock('../../db/init', () => ({
   getMobileDatabase: () => harness.mockDriver,
   initMobileLocalDatabase: async () => ({ ok: true, driver: harness.mockDriver }),
+  getBackgroundDemoSeedState: () => ({ active: false, totalCount: 21 }),
+  subscribeBackgroundDemoSeedState: () => () => undefined,
 }));
 
 vi.mock('../../db/outbox', () => ({

@@ -13,12 +13,19 @@
  * 直接跑在真实内存 SQLite（openNodeSqliteTestDriver）上；仅保留对 react、
  * 网络 / sync、原生存储、toast 和 ../../db/init 的最小 mock。
  */
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SqliteDriver } from '../../db/driver';
 import type { CloudPackManifestEntry } from '../../sync';
 
 type StateEntry = { value: unknown };
+
+function readSource(relativePath: string): string {
+  const url = new URL(relativePath, import.meta.url);
+  const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+  return readFileSync(filePath, 'utf8');
+}
 
 const BOOK_10_PACK_ID = 'book-10-guan-jian-dui-hua';
 const BOOK_13_PACK_ID = 'book-13-zhang-kong-tan-hua';
@@ -120,6 +127,9 @@ vi.mock('../../club', () => ({
 vi.mock('../../db/init', () => ({
   getMobileDatabase: () => harness.driver,
   initMobileLocalDatabase: async () => ({ ok: true, driver: harness.driver, snapshot: {} }),
+  retryMobileLocalDatabaseInit: async () => ({ ok: true, driver: harness.driver, snapshot: {} }),
+  getBackgroundDemoSeedState: () => ({ active: false, totalCount: 21 }),
+  subscribeBackgroundDemoSeedState: () => () => undefined,
   subscribeDemoCatalogSeedChanged: (listener: () => void) => {
     harness.seedListeners.push(listener);
     return () => {
@@ -186,7 +196,7 @@ async function seedTwoActiveBooksThenRemoveBook13(driver: SqliteDriver): Promise
     localDate: '2026-12-28',
     nowMs: Date.now(),
   });
-  expect(removed).toEqual({ deleted: true });
+  expect(removed).toEqual({ deleted: true, canRestoreBuiltinOffline: true });
   expect(await listLibraryBooks(driver)).toHaveLength(1);
 }
 
@@ -354,7 +364,7 @@ describe('T-VAN-373-R4 纯离线恢复、真实部分失败与书院刷新并发
       expect(harness.readClubServerUrlMock).toHaveBeenCalledTimes(0);
       expect(harness.readClubSessionTokenMock).toHaveBeenCalledTimes(0);
       expect(harness.syncClubNowMock).toHaveBeenCalledTimes(0);
-      expect(harness.toasts).toEqual([{ message: '已恢复 1 本内置书', kind: 'checkin' }]);
+      expect(harness.toasts).toEqual([{ message: '已找回 1 本内置书，已放回书房', kind: 'checkin' }]);
 
       const c2 = renderHook();
       expect(c2.books).toHaveLength(2);
@@ -372,7 +382,7 @@ describe('T-VAN-373-R4 纯离线恢复、真实部分失败与书院刷新并发
         localDate: '2026-12-28',
         nowMs: Date.now(),
       });
-      expect(removedAgain).toEqual({ deleted: true });
+      expect(removedAgain).toEqual({ deleted: true, canRestoreBuiltinOffline: true });
       clearNetworkAndCallbackMocks();
 
       renderHook();
@@ -404,13 +414,13 @@ describe('T-VAN-373-R4 纯离线恢复、真实部分失败与书院刷新并发
         localDate: '2026-12-28',
         nowMs: Date.now(),
       });
-      expect(removed13).toEqual({ deleted: true });
+      expect(removed13).toEqual({ deleted: true, canRestoreBuiltinOffline: true });
       const removed14 = await deleteBookFromLibrary(driver, {
         bookId: BOOK_14_PACK_ID,
         localDate: '2026-12-28',
         nowMs: Date.now(),
       });
-      expect(removed14).toEqual({ deleted: true });
+      expect(removed14).toEqual({ deleted: true, canRestoreBuiltinOffline: true });
       expect(await listLibraryBooks(driver)).toHaveLength(1);
 
       // 真实 SQLite 触发器：精准让 book-14 恢复事务里的 `UPDATE books ... archived = 0`
@@ -697,6 +707,111 @@ describe('T-VAN-373-R4 纯离线恢复、真实部分失败与书院刷新并发
     } finally {
       await driver.close();
     }
+  });
+
+  it('按本勾选护栏：空数组不写库不弹错，显式无变化 packIds 温和提示，指定单本只恢复一本', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await seedTwoActiveBooksThenRemoveBook13(driver);
+      harness.driver = driver;
+
+      const hook = renderHook();
+      runLoadBooksEffect();
+      await waitForCondition(() => renderHook().dismissedBuiltinPackCount === 1);
+      const loaded = renderHook();
+      expect(loaded.dismissedBuiltinPacks.map((item) => item.packId)).toEqual([BOOK_13_PACK_ID]);
+      expect(loaded.dismissedBuiltinPacks[0]?.title).toBe('掌控谈话');
+      expect(loaded.dismissedBuiltinPacks[0]?.author).toContain('克里斯·沃斯');
+
+      clearNetworkAndCallbackMocks();
+      await hook.restoreDismissedBuiltinPacks([]);
+      expect(harness.toasts).toEqual([]);
+      expect(renderHook().books).toHaveLength(1);
+      expect(renderHook().dismissedBuiltinPackCount).toBe(1);
+
+      await hook.restoreDismissedBuiltinPacks([BOOK_14_PACK_ID]);
+      expect(harness.toasts).toEqual([
+        { message: '所选内置书暂无可找回的内容', kind: 'poke' },
+      ]);
+      expect(renderHook().books).toHaveLength(1);
+      expect(renderHook().dismissedBuiltinPackCount).toBe(1);
+
+      clearNetworkAndCallbackMocks();
+      await hook.restoreDismissedBuiltinPacks([BOOK_13_PACK_ID]);
+      expect(harness.toasts).toEqual([
+        { message: '已找回 1 本内置书，已放回书房', kind: 'checkin' },
+      ]);
+      expect(renderHook().books).toHaveLength(2);
+      expect(renderHook().dismissedBuiltinPackCount).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('T-VAN-387-B1 P0-1 恢复入口、三路移除提示与抽屉接线', () => {
+  const useLibrarySource = readSource('../use-library.ts');
+  const appSource = readSource('../../../app/index.tsx');
+  const sheetSource = readSource('../../components/motion/MultiDetentSpringSheet.tsx');
+
+  it('恢复成功 Toast 改为「已找回 N 本内置书，已放回书房」', () => {
+    expect(useLibrarySource).toContain(
+      '已找回 ${result.restoredCount} 本内置书，已放回书房',
+    );
+    expect(useLibrarySource).not.toContain('已恢复 ${result.restoredCount} 本内置书');
+  });
+
+  it('handleDeleteBook 删除成功 Toast 按实际删除资格三路分流（永久删除 / 收起内置书 / 本机移除）', () => {
+    const viewModelSource = readSource('../view-model.ts');
+    expect(viewModelSource).toContain('已永久删除这本书');
+    expect(viewModelSource).toContain('已先收起这本书，随时可在书房底部找回');
+    expect(viewModelSource).toContain('已从本机移除这本书');
+    expect(appSource).toContain('buildBookRemovalToastMessage({');
+    expect(appSource).toContain('result.canRestoreBuiltinOffline ?? preview.canRestoreBuiltinOffline');
+  });
+
+  it('LibraryTab 接收加载 / 错误态与恢复 props，并在全部藏书下方按缺失数渲染找回卡片', () => {
+    expect(appSource).toContain('readonly status: LibraryStatus;');
+    expect(appSource).toContain('readonly errorMessage: string | null;');
+    expect(appSource).toContain('readonly onRefresh: () => void;');
+    expect(appSource).toContain('readonly dismissedBuiltinPackCount: number;');
+    expect(appSource).toContain('readonly restoringBuiltinPacks: boolean;');
+    expect(appSource).toContain(
+      'readonly onRestoreDismissedBuiltinPacks: (packIds?: readonly string[]) => void;',
+    );
+    expect(appSource).toContain('status={library.status}');
+    expect(appSource).toContain('errorMessage={library.errorMessage}');
+    expect(appSource).toContain('onRefresh={handleRefreshLibrary}');
+    expect(appSource).toContain('dismissedBuiltinPackCount={library.dismissedBuiltinPackCount}');
+    expect(appSource).toContain('restoringBuiltinPacks={library.restoringBuiltinPacks}');
+    expect(appSource).toContain(
+      'onRestoreDismissedBuiltinPacks={handleRestoreDismissedBuiltinPacks}',
+    );
+    expect(appSource).toContain('dismissedBuiltinPackCount > 0');
+    expect(appSource).toContain('<DismissedBuiltinBooksCard');
+    expect(appSource).toContain('count={dismissedBuiltinPackCount}');
+    expect(appSource).toContain('restoring={restoringBuiltinPacks}');
+    expect(appSource).toContain('onRestore={onRestoreDismissedBuiltinPacks}');
+  });
+
+  it('抽屉把找回卡片挪到导入列表顶部，旧入口不再出现，且自动收起带完整条件', () => {
+    const cardIndex = sheetSource.indexOf('<DismissedBuiltinBooksCard');
+    const importMapIndex = sheetSource.indexOf('IMPORT_ITEMS.map');
+    expect(cardIndex).toBeGreaterThan(-1);
+    expect(importMapIndex).toBeGreaterThan(-1);
+    expect(cardIndex).toBeLessThan(importMapIndex);
+    expect(sheetSource).not.toContain('恢复已移除的内置书包');
+    expect(sheetSource).toContain(
+      'readonly onRestoreDismissedBuiltinPacks?: (packIds?: readonly string[]) => void;',
+    );
+    expect(sheetSource).toContain('triggeredFromSheet');
+    expect(sheetSource).toContain('restoreSheetSessionRef');
+    expect(sheetSource).toContain('restoreSessionId');
+    expect(sheetSource).toContain('key={sheetSessionId}');
+    expect(sheetSource).toContain('shouldAutoCloseSheetAfterRestore({');
+    expect(sheetSource).toContain('close();');
+    expect(sheetSource).toContain('meta="完整书包升级、绑定本地书等进阶功能"');
   });
 });
 

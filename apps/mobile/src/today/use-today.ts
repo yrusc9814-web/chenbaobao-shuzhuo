@@ -25,8 +25,17 @@ import {
   writeBookActionCheckin,
   type CheckinHistoryRecord,
 } from '../db/checkin-store';
+import {
+  readTodayInspirationPin,
+  writeTodayInspirationPin,
+  type TodayInspirationPin,
+} from '../db/app-meta';
 import type { SqliteDriver } from '../db/driver';
-import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
+import {
+  getMobileDatabase,
+  initMobileLocalDatabase,
+  retryMobileLocalDatabaseInit,
+} from '../db/init';
 import { countPendingSyncOutbox } from '../db/outbox';
 import { hasJoinedClub } from '../library/use-library';
 import {
@@ -84,6 +93,29 @@ const ERROR_UNAVAILABLE = '本地书房还没有准备好，稍后再试一次�
 /** 写库失败。 */
 const ERROR_WRITE = '这一步没有存上，稍后再试一次。';
 
+/** 仅在按日固定记录缺失或变化时幂等落库；失败由调用方静默吞掉，绝不阻塞 UI。 */
+async function syncTodayInspirationPin(
+  driver: SqliteDriver,
+  pin: TodayInspirationPin,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const current = await readTodayInspirationPin(driver);
+  // 读取后、写入前复核请求代次：旧异步请求绝不乱序覆盖新快照已固定的记录。
+  if (!isCurrent()) {
+    return;
+  }
+  if (
+    current !== null &&
+    current.localDate === pin.localDate &&
+    current.rotationIndex === pin.rotationIndex &&
+    current.bookId === pin.bookId &&
+    current.inspirationId === pin.inspirationId
+  ) {
+    return;
+  }
+  await writeTodayInspirationPin(driver, pin, Date.now());
+}
+
 /** 今日页控制器。 */
 export function useToday(options: UseTodayOptions = {}): TodayController {
   const mountedRef = useRef(true);
@@ -91,6 +123,8 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
   const tokenRef = useRef(0);
   const busyRef = useRef(false);
   const rotationRef = useRef(0);
+  /** 仅在 `readTodayRotationIndex(driver)` 成功后置 true；开库恢复后的 refresh 据此补读，防默认 0 覆盖固定灵感。 */
+  const rotationHydratedRef = useRef(false);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [snapshot, setSnapshot] = useState<TodaySnapshot | null>(null);
   /** 快照镜像：AppState 回调里要读最新快照，不能依赖闭包陈旧值。 */
@@ -119,14 +153,18 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
     };
   }, []);
 
-  const resolveDriver = useCallback(async (): Promise<SqliteDriver | null> => {
+  const resolveDriver = useCallback(async (allowRetry = false): Promise<SqliteDriver | null> => {
     const existing = driverRef.current ?? getMobileDatabase();
     if (existing !== null) {
       driverRef.current = existing;
       return existing;
     }
     try {
-      const init = await initMobileLocalDatabase();
+      // M08：初始 boot 走 initMobileLocalDatabase；refresh 显式重试走
+      // retryMobileLocalDatabaseInit，清掉首次开库失败缓存并重新初始化。
+      const init = allowRetry
+        ? await retryMobileLocalDatabaseInit()
+        : await initMobileLocalDatabase();
       if (!init.ok) {
         return null;
       }
@@ -165,6 +203,19 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
         setHasPendingSync(pendingCount > 0);
         setStatus('ready');
         setErrorMessage(null);
+        // 今日金句按日 + 轮换下标固定：仅轮换游标已真实水合时异步落库，失败静默，绝不阻塞 UI。
+        // 游标未水合（boot / refresh 读游标失败降级 0）时绝不写入，防止默认 0 覆盖已有固定记录。
+        if (rotationHydratedRef.current && next.inspiration !== null) {
+          const inspiration = next.inspiration;
+          void syncTodayInspirationPin(driver, {
+            localDate: next.asOfLocalDate,
+            rotationIndex: inspiration.rotationIndex,
+            bookId: inspiration.bookId,
+            inspirationId: inspiration.inspirationId,
+          }, () => mountedRef.current && token === tokenRef.current).catch(() => {
+            // 固定记录写入失败不打断今日页展示。
+          });
+        }
         // 是否已加入书院：与书院页同口径（服务地址 + 成员资料 + 会话 Token）。
         // 读取失败一律按「未加入」处理，绝不误把打卡默认公开；不阻塞快照先展示。
         let joined = false;
@@ -204,6 +255,7 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
       let rotation = 0;
       try {
         rotation = await readTodayRotationIndex(driver);
+        rotationHydratedRef.current = true;
       } catch {
         rotation = 0;
       }
@@ -221,7 +273,8 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
 
   /** 手动重取（下拉 / 重试 / 落库后）。 */
   const refresh = useCallback(async (): Promise<void> => {
-    const driver = await resolveDriver();
+    // M08：显式刷新走重试通道，开库失败恢复后能拿到健康驱动。
+    const driver = await resolveDriver(true);
     if (!mountedRef.current) {
       return;
     }
@@ -229,6 +282,20 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
       setStatus('error');
       setErrorMessage(ERROR_UNAVAILABLE);
       return;
+    }
+    if (!rotationHydratedRef.current) {
+      // 初始冷启未能读到轮换游标（开库失败等）：先补读真实游标再取快照，
+      // 绝不用默认 0 覆盖当天已固定的今日金句。
+      try {
+        const rotation = await readTodayRotationIndex(driver);
+        rotationHydratedRef.current = true;
+        rotationRef.current = rotation;
+      } catch {
+        // 补读失败保持现有游标，不阻塞快照刷新。
+      }
+      if (!mountedRef.current) {
+        return;
+      }
     }
     await load(driver, rotationRef.current);
   }, [load, resolveDriver]);
@@ -341,6 +408,7 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
         if (!mountedRef.current) {
           return;
         }
+        rotationHydratedRef.current = true;
         rotationRef.current = next;
         await load(driver, next);
       } catch {

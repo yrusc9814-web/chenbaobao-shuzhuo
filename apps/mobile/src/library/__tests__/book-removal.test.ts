@@ -7,8 +7,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
+import { buildBookRemovalConfirmCopy } from '../../components/book-removal-copy';
 import type { CloudPackLocalBook, CloudPackManifestEntry } from '../../sync';
-import { buildCloudPackViewItems } from '../view-model';
+import { buildBookRemovalToastMessage, buildCloudPackViewItems } from '../view-model';
 
 function readSource(relativePath: string): string {
   const url = new URL(relativePath, import.meta.url);
@@ -45,13 +46,19 @@ function makeEntry(overrides: Partial<CloudPackManifestEntry> = {}): CloudPackMa
   };
 }
 
-describe('AC5 二次确认文案（BookDetailContent 内的 buildBookRemovalConfirmCopy）', () => {
-  const source = readSource('../../components/BookDetailContent.tsx');
+describe('AC5 二次确认文案（buildBookRemovalConfirmCopy 纯函数）', () => {
+  const source = readSource('../../components/book-removal-copy.ts');
+  const detailSource = readSource('../../components/BookDetailContent.tsx');
   const copyBlock = sliceBetween(
     source,
     'export function buildBookRemovalConfirmCopy(',
-    '/**\n * 书籍详情内容主体。',
+    '\n}\n',
   );
+
+  it('BookDetailContent 从零依赖纯模块再导出确认文案生成器', () => {
+    expect(detailSource).toContain("from './book-removal-copy'");
+    expect(detailSource).toContain('buildBookRemovalConfirmCopy(removalPreview)');
+  });
 
   it('永久删除：标题与正文逐字匹配，带真实划线数', () => {
     expect(copyBlock).toContain('title: `永久删除《${preview.title}》？`');
@@ -65,7 +72,7 @@ describe('AC5 二次确认文案（BookDetailContent 内的 buildBookRemovalConf
     expect(copyBlock).toContain('title: `从本机移除《${preview.title}》？`');
     expect(copyBlock).toContain('清空本机正文');
     expect(copyBlock).toContain('释放可复用空间');
-    expect(copyBlock).toContain('书架、训练场与金句本');
+    expect(copyBlock).toContain('书架、练习与金句本');
     expect(copyBlock).toContain('已同步的阅读进度、划线与书院共享会保留');
     expect(copyBlock).toContain('重新下载即可恢复');
     expect(copyBlock).toContain("confirmLabel: '从本机移除'");
@@ -78,6 +85,140 @@ describe('AC5 二次确认文案（BookDetailContent 内的 buildBookRemovalConf
       '`同时取消书院共享（共 ${sharedCount} 条，保留个人私人批注）`',
     );
     expect(copyBlock).toContain(': null;');
+  });
+
+  it('demo_pack 分支：按 canRestoreBuiltinOffline 先收起而非删除，位于 permanent 之后', () => {
+    const demoAnchor = 'if (preview.canRestoreBuiltinOffline) {';
+    const permanentIndex = copyBlock.indexOf('if (permanent) {');
+    const demoIndex = copyBlock.indexOf(demoAnchor);
+    const removeLocalIndex = copyBlock.indexOf('从本机移除');
+    expect(permanentIndex).toBeGreaterThan(-1);
+    expect(demoIndex).toBeGreaterThan(permanentIndex);
+    expect(demoIndex).toBeGreaterThan(-1);
+    expect(removeLocalIndex).toBeGreaterThan(demoIndex);
+
+    const demoBlock = copyBlock.slice(
+      demoIndex,
+      copyBlock.indexOf('从本机移除', demoIndex),
+    );
+    expect(demoBlock).toContain('title: `先收起《${preview.title}》？`');
+    expect(demoBlock).toContain(
+      'body: \'这本书是手机自带的内置书，收起后会暂从书架、练习与金句本隐藏。历史打卡、练习记录与已获积分都会保留，随时可在书房底部或底栏「+」里一键离线找回，不消耗流量。\'',
+    );
+    expect(demoBlock).toContain("confirmLabel: '先收起'");
+    expect(demoBlock).toContain('sharedToggleLabel,');
+  });
+
+  it('B01 行为：仅 canRestoreBuiltinOffline 为 true 才承诺一键离线找回；高版本升级内置书走从本机移除', () => {
+    const restorableDemo = {
+      bookId: 'book-10-guan-jian-dui-hua',
+      title: '关键对话',
+      sourceType: 'demo_pack' as const,
+      packId: 'book-10-guan-jian-dui-hua',
+      mode: 'remove_local' as const,
+      highlightCount: 1,
+      sharedHighlightCount: 0,
+      canRestoreBuiltinOffline: true,
+    };
+    expect(buildBookRemovalConfirmCopy(restorableDemo)).toMatchObject({
+      title: '先收起《关键对话》？',
+      confirmLabel: '先收起',
+    });
+    expect(buildBookRemovalConfirmCopy(restorableDemo).body).toContain('一键离线找回');
+
+    const upgradedDemo = { ...restorableDemo, canRestoreBuiltinOffline: false };
+    const upgradedCopy = buildBookRemovalConfirmCopy(upgradedDemo);
+    expect(upgradedCopy).toMatchObject({
+      title: '从本机移除《关键对话》？',
+      confirmLabel: '从本机移除',
+    });
+    expect(upgradedCopy.body).not.toContain('一键离线找回');
+    expect(upgradedCopy.body).toContain('重新下载即可恢复');
+
+    const permanent = { ...restorableDemo, mode: 'permanent' as const, packId: null, canRestoreBuiltinOffline: false };
+    expect(buildBookRemovalConfirmCopy(permanent).confirmLabel).toBe('永久删除');
+  });
+
+  it('B01 行为：Toast 三路文案按删除结果资格分流，升级内置书不承诺书房底部找回', () => {
+    expect(
+      buildBookRemovalToastMessage({
+        mode: 'permanent',
+        packId: null,
+        canRestoreBuiltinOffline: false,
+      }),
+    ).toBe('已永久删除这本书');
+    expect(
+      buildBookRemovalToastMessage({
+        mode: 'remove_local',
+        packId: 'book-10-guan-jian-dui-hua',
+        canRestoreBuiltinOffline: true,
+      }),
+    ).toBe('已先收起这本书，随时可在书房底部找回');
+    expect(
+      buildBookRemovalToastMessage({
+        mode: 'remove_local',
+        packId: 'book-10-guan-jian-dui-hua',
+        canRestoreBuiltinOffline: false,
+      }),
+    ).toBe('已从本机移除这本书');
+  });
+});
+
+describe('T-VAN-387 DismissedBuiltinBooksCard：共享找回卡静态约束', () => {
+  const cardSource = readSource('../../components/DismissedBuiltinBooksCard.tsx');
+  const indexSource = readSource('../../components/index.ts');
+
+  it('导出组件与 props 类型，并预留 Batch 2 按本勾选签名', () => {
+    expect(cardSource).toContain('export interface DismissedBuiltinBooksCardProps');
+    expect(cardSource).toContain('export function DismissedBuiltinBooksCard(');
+    expect(cardSource).toContain('readonly count: number;');
+    expect(cardSource).toContain('readonly restoring?: boolean;');
+    expect(cardSource).toContain('selectedPackIds?: readonly string[]');
+    expect(cardSource).toContain('onRestore?: (packIds?: readonly string[]) => void');
+  });
+
+  it('文案：标题、副文与忙碌态逐字匹配', () => {
+    expect(cardSource).toContain('找回已收起的内置书');
+    expect(cardSource).toContain('本可离线找回，不消耗流量');
+    expect(cardSource).toContain("'一键找回'");
+    expect(cardSource).toContain("'正在找回…'");
+    expect(cardSource).toContain('safeTotal = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0');
+  });
+
+  it('48dp 白底描边胶囊（wellCapsule 风格叠加 minHeight）', () => {
+    expect(cardSource).toContain('wellCapsule: {');
+    expect(cardSource).toContain('backgroundColor: colors.sheet,');
+    expect(cardSource).toContain('borderWidth: 1,');
+    expect(cardSource).toContain('borderColor: colors.hairline,');
+    expect(cardSource).toContain('minHeight: 48,');
+    expect(cardSource).toContain("restoring || safeTotal === 0 || onRestore === undefined");
+    expect(cardSource).toContain("restoring ? '正在找回内置书' : '一键找回已收起的内置书'");
+    expect(cardSource).toContain('onRestore?.(selectedPackIds)');
+  });
+
+  it('工艺红线：零阴影 / 渐变、无 emoji、无 Pressable、SerifText 不设字重', () => {
+    expect(cardSource).not.toContain('shadowColor');
+    expect(cardSource).not.toContain('shadowOpacity');
+    expect(cardSource).not.toContain('LinearGradient');
+    expect(cardSource).not.toContain('gradient');
+    expect(cardSource).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+    expect(cardSource.match(/<Pressable/g)).toBeNull();
+    const serifUsage = sliceBetween(
+      cardSource,
+      '<SerifText variant="sectionHead" style={styles.title}>',
+      '</SerifText>',
+    );
+    expect(serifUsage).not.toContain('fontWeight');
+    expect(cardSource).not.toMatch(/fontWeight/);
+  });
+
+  it('components/index.ts 显式导出卡片与 props 类型', () => {
+    expect(indexSource).toContain(
+      "export { DismissedBuiltinBooksCard } from './DismissedBuiltinBooksCard';",
+    );
+    expect(indexSource).toContain(
+      "export type { DismissedBuiltinBooksCardProps } from './DismissedBuiltinBooksCard';",
+    );
   });
 });
 
@@ -174,7 +315,15 @@ describe('AC4 useLibrary 钩子互斥与离线重算接线', () => {
   });
 
   it('成功后作废旧刷新 → 刷新 books → 离线重算已有清单 → 异步 refreshCloudPacks → onCatalogChanged', () => {
-    expect(deleteBookBlock).toContain('if (!result.deleted) {\n          return { deleted: false };\n        }');
+    expect(deleteBookBlock).toContain('if (!result.deleted) {\n          return result.stale === true ? { deleted: false, stale: true } : { deleted: false };\n        }');
+    expect(deleteBookBlock).toContain('...(options?.expectedMode !== undefined');
+    expect(deleteBookBlock).toContain('{ expectedMode: options.expectedMode }');
+    expect(deleteBookBlock).toContain(
+      '...(options?.expectedCanRestoreBuiltinOffline !== undefined',
+    );
+    expect(deleteBookBlock).toContain(
+      '{ expectedCanRestoreBuiltinOffline: options.expectedCanRestoreBuiltinOffline }',
+    );
     expect(deleteBookBlock).toContain('cloudPacksRequestIdRef.current += 1;');
     expect(deleteBookBlock).toContain('booksRequestIdRef.current += 1;');
     expect(deleteBookBlock).toContain('latestBooks = await listLibraryBooks(driver);');
@@ -183,7 +332,8 @@ describe('AC4 useLibrary 钩子互斥与离线重算接线', () => {
     expect(deleteBookBlock).toContain('recomputeCloudPacksForBooks(resolvedBooks);');
     expect(deleteBookBlock).toContain('void refreshCloudPacks();');
     expect(deleteBookBlock).toContain('notifyCatalogChanged();');
-    expect(deleteBookBlock).toContain('return { deleted: true };');
+    expect(deleteBookBlock).toContain('deleted: true,');
+    expect(deleteBookBlock).toContain('canRestoreBuiltinOffline: result.canRestoreBuiltinOffline');
 
     const invalidatedAt = deleteBookBlock.indexOf('cloudPacksRequestIdRef.current += 1;');
     const refreshedAt = deleteBookBlock.indexOf('latestBooks = await listLibraryBooks(driver);');
@@ -198,7 +348,7 @@ describe('AC4 useLibrary 钩子互斥与离线重算接线', () => {
 
   it('仅成功移除且勾选取消书院共享时触发非阻塞同步', () => {
     expect(deleteBookBlock).toMatch(
-      /if \(!result\.deleted\)\s*\{\s*return \{ deleted: false \};\s*\}\s*if \(options\?\.unshareClubHighlights === true\)\s*\{\s*void syncClubNow\(driver, expoSecureSecretStore\)\.catch\(\(\) => undefined\);\s*\}/,
+      /if \(!result\.deleted\)\s*\{\s*return result\.stale === true \? \{ deleted: false, stale: true \} : \{ deleted: false \};\s*\}\s*if \(options\?\.unshareClubHighlights === true\)\s*\{\s*void syncClubNow\(driver, expoSecureSecretStore\)\.catch\(\(\) => undefined\);\s*\}/,
     );
     expect(deleteBookBlock.match(/syncClubNow\(/g)).toHaveLength(1);
   });
@@ -226,7 +376,7 @@ describe('AC5/AC6 BookDetailContent：入口、二次确认与交互约束', () 
       'readonly onPreviewBookRemoval?: () => Promise<BookRemovalPreview | null>;',
     );
     expect(source).toContain(
-      'readonly onDeleteBook?: (options: { unshareClubHighlights?: boolean }) => Promise<boolean>;',
+      "readonly onDeleteBook?: (\n    options: { unshareClubHighlights?: boolean },\n  ) => Promise<boolean | 'stale'>;",
     );
     expect(packCardIndex).toBeGreaterThan(-1);
     expect(removalSectionIndex).toBeGreaterThan(packCardIndex);
@@ -307,7 +457,9 @@ describe('AC5/AC6 BookDetailContent：入口、二次确认与交互约束', () 
   });
 
   it('二次确认接线：预览 → 文案 → 默认关闭共享开关 → onDeleteBook；失败留详情', () => {
-    expect(source).toContain('export function buildBookRemovalConfirmCopy(');
+    const copySource = readSource('../../components/book-removal-copy.ts');
+    expect(copySource).toContain('export function buildBookRemovalConfirmCopy(');
+    expect(source).toContain("from './book-removal-copy';");
     expect(source).toContain('const preview = await onPreviewBookRemoval();');
     expect(source).toContain('const removalCopy =');
     expect(source).toContain('buildBookRemovalConfirmCopy(removalPreview)');
@@ -318,9 +470,86 @@ describe('AC5/AC6 BookDetailContent：入口、二次确认与交互约束', () 
     expect(source).toContain('if (removingRef.current || removalPreview === null) {');
     expect(source).toContain('if (preview === null || preview.bookId !== book.bookId) {');
     expect(source).toContain('setRemovalMessage(\'这本书没有移除成功，请稍后再试\');');
-    expect(source).toContain('if (deleted) {');
+    expect(source).toContain('if (deleted === true) {');
+    expect(source).toContain("if (deleted === 'stale') {");
+    // 成功路径收起确认区。
+    const trueStart = source.indexOf('if (deleted === true) {');
+    const staleStart = source.indexOf("if (deleted === 'stale') {");
+    expect(trueStart).toBeGreaterThan(-1);
+    expect(staleStart).toBeGreaterThan(trueStart);
+    const trueBlock = source.slice(trueStart, staleStart);
+    expect(trueBlock).toContain('setRemovalPreview(null);');
+    expect(trueBlock).toContain('setUnshareClubHighlights(false);');
+    // stale 路径立即清空旧预览与勾选，并提示重新确认，防止对同一旧预览重复提交。
+    const staleBlock = source.slice(
+      staleStart,
+      source.indexOf("setRemovalMessage('这本书没有移除成功，请稍后再试');", staleStart),
+    );
+    expect(staleBlock).toContain('setRemovalPreview(null);');
+    expect(staleBlock).toContain('setUnshareClubHighlights(false);');
+    expect(staleBlock).toContain("setRemovalMessage('书籍状态已变化，请重新确认');");
+    expect(staleBlock).toContain('return;');
     // 文案只在 buildBookRemovalConfirmCopy 中定义一次，JSX 只消费 removalCopy。
-    expect(source.match(/永久删除《/g)?.length ?? 0).toBe(1);
-    expect(source.match(/同时取消书院共享（共/g)?.length ?? 0).toBe(1);
+    expect(copySource.match(/永久删除《/g)?.length ?? 0).toBe(1);
+    expect(copySource.match(/同时取消书院共享（共/g)?.length ?? 0).toBe(1);
+  });
+
+  it('B01-R2：详情确认前后都比对 canRestoreBuiltinOffline，删除透传预览期望并拦截 stale', () => {
+    const indexSource = readSource('../../../app/index.tsx');
+    const deleteHandler = sliceBetween(
+      indexSource,
+      'const handleDeleteBook = useCallback(',
+      'const handleToggleUnread = useCallback(',
+    );
+    expect(deleteHandler).toContain("Promise<boolean | 'stale'>");
+    expect(deleteHandler).toContain(
+      'current.canRestoreBuiltinOffline !== preview.canRestoreBuiltinOffline',
+    );
+    expect(deleteHandler).toContain('expectedMode: preview.mode,');
+    expect(deleteHandler).toContain(
+      'expectedCanRestoreBuiltinOffline: preview.canRestoreBuiltinOffline,',
+    );
+    expect(deleteHandler).toContain('if (result.stale === true) {');
+    expect(deleteHandler).toContain("showPillToast({ message: '书籍状态已变化，请重新确认', kind: 'poke' });");
+    // 预览复核不匹配：保留详情页、弹状态变化提示并返回 'stale'。
+    const mismatchIndex = deleteHandler.indexOf(
+      'current.canRestoreBuiltinOffline !== preview.canRestoreBuiltinOffline) {',
+    );
+    expect(mismatchIndex).toBeGreaterThan(-1);
+    const mismatchBlock = deleteHandler.slice(
+      mismatchIndex,
+      deleteHandler.indexOf('const result = await library.deleteBook(', mismatchIndex),
+    );
+    expect(mismatchBlock).toContain(
+      "showPillToast({ message: '书籍状态已变化，请重新确认', kind: 'poke' });",
+    );
+    expect(mismatchBlock).toContain("return 'stale';");
+    // stale 分支在关闭详情之前直接返回 'stale'，保留详情页。
+    const staleIndex = deleteHandler.indexOf('if (result.stale === true) {');
+    const clearDetailIndex = deleteHandler.indexOf('detailBookRef.current = null;');
+    expect(staleIndex).toBeGreaterThan(-1);
+    expect(clearDetailIndex).toBeGreaterThan(staleIndex);
+    const staleHandlerBlock = deleteHandler.slice(
+      staleIndex,
+      deleteHandler.indexOf('if (!result.deleted) {', staleIndex),
+    );
+    expect(staleHandlerBlock).toContain(
+      "showPillToast({ message: '书籍状态已变化，请重新确认', kind: 'poke' });",
+    );
+    expect(staleHandlerBlock).toContain("return 'stale';");
+
+    // 同页更新题包后复位移除确认态，避免旧确认卡残留。
+    expect(source).toContain(
+      '}, [book.bookId, book.pack?.packId, book.pack?.packVersion]);',
+    );
+
+    // 题包更新刷新 detail 后同步更新 detailBookRef，供后续操作读取最新详情快照。
+    const requestPackStart = indexSource.indexOf('const handleRequestPack = useCallback(');
+    const requestPackEnd = indexSource.indexOf('useEffect(() => {', requestPackStart);
+    expect(requestPackStart).toBeGreaterThan(-1);
+    expect(requestPackEnd).toBeGreaterThan(requestPackStart);
+    expect(indexSource.slice(requestPackStart, requestPackEnd)).toContain(
+      'detailBookRef.current = next;',
+    );
   });
 });

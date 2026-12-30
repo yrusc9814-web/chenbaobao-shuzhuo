@@ -283,6 +283,7 @@ export function TodayTab({
     return buildTodaySubtitle({
       asOfLocalDate: snapshot.asOfLocalDate,
       activeBookCount: snapshot.activeBookCount,
+      readingBookCount: snapshot.readingBookCount,
       cumulative: snapshot.cumulative,
     });
   }, [snapshot]);

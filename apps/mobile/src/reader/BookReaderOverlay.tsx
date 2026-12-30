@@ -33,12 +33,14 @@ import type { ReactElement, ReactNode } from 'react';
 import {
   AppState,
   FlatList,
+  InteractionManager,
   Pressable,
   ScrollView,
   StyleSheet,
   View,
   type AppStateStatus,
   type ListRenderItemInfo,
+  type TextStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, ChevronLeft, ChevronRight, X } from 'lucide-react-native';
@@ -85,10 +87,21 @@ import {
   type PagedReaderPageInfo,
 } from './PagedReaderView';
 import {
+  canShowPagedGuide,
+  resolvePagedGuideAfterSeenCheck,
+  resolvePagedGuideDismiss,
+  resolvePagedGuideVisibility,
+  type PagedGuideState,
+} from './paged-guide-state';
+import {
   createReaderFontsController,
   customReaderFontId,
   INITIAL_READER_FONTS,
+  isBundledReaderFontLoaded,
+  preloadBundledReaderFont,
   READER_FONT_OPTIONS,
+  readerBodyFontStyle,
+  type ReaderFontApplyResult,
   type ReaderFontsState,
 } from './reader-fonts';
 import {
@@ -96,6 +109,11 @@ import {
   useEffectiveReducedMotion,
 } from '../components/motion/ReducedMotionContext';
 import { getMobileDatabase } from '../db/init';
+import {
+  getReaderPagedGuideSeen,
+  markReaderPagedGuideSeen,
+  type ReaderFontFamily,
+} from '../db/app-meta';
 import { isPagedTurnMode, type ReaderTurnMode } from '../db/app-meta';
 import {
   formatDeviceLocalDate,
@@ -180,6 +198,8 @@ const CROSSFADE_MS = 200;
 /** 滚动偏移落盘节流。 */
 const SCROLL_FLUSH_MS = 900;
 const PAGED_BOUNDARY_COOLDOWN_MS = 1200;
+/** 翻页阅读器首次操作指引自动消退时长（3.5 秒，后台 / 遮挡时暂停计时）。 */
+const PAGED_GUIDE_DURATION_MS = 3500;
 /** 顶栏高度（不含状态栏）。 */
 const BAR_HEIGHT = 52;
 /** 最小触控热区。 */
@@ -191,6 +211,8 @@ export interface BookReaderOverlayHandle {
   requestExit: () => void;
   /** 收起内部面板（目录 / 外观 / 段落操作 / 批注汇总）；返回 true 表示确实收起了东西。 */
   closePanel: () => boolean;
+  /** 设置页热同步正文字体：只加载必要字体并更新内存态，不重建控制器、不闪回系统字；返回显式三态结果。 */
+  syncBodyFont: (family: ReaderFontFamily) => Promise<ReaderFontApplyResult>;
 }
 
 /** 阅读器 props。 */
@@ -327,12 +349,14 @@ function ReaderFontPill({
   selected = false,
   busy = false,
   theme,
+  previewFontStyle,
   onPress,
 }: {
   readonly label: string;
   readonly selected?: boolean;
   readonly busy?: boolean;
   readonly theme: ReaderPaperTheme;
+  readonly previewFontStyle?: TextStyle;
   readonly onPress: () => void;
 }): ReactElement {
   return (
@@ -353,7 +377,10 @@ function ReaderFontPill({
     >
       <SansText
         numberOfLines={1}
-        style={{ fontSize: 13, lineHeight: 18, color: selected ? theme.paper : theme.ink }}
+        style={[
+          { fontSize: 13, lineHeight: 18, color: selected ? theme.paper : theme.ink },
+          previewFontStyle,
+        ]}
       >
         {label}
       </SansText>
@@ -365,10 +392,15 @@ function ReaderFontControls({
   state,
   theme,
   controller,
+  loadedBuiltinFonts,
 }: {
   readonly state: ReaderFontsState;
   readonly theme: ReaderPaperTheme;
   readonly controller: ReturnType<typeof createReaderFontsController> | null;
+  readonly loadedBuiltinFonts: {
+    readonly kai: boolean;
+    readonly fangsong: boolean;
+  };
 }): ReactElement {
   return (
     <View style={styles.bodyFontControls}>
@@ -383,18 +415,29 @@ function ReaderFontControls({
         ) : null}
       </View>
       <View style={styles.bodyFontOptions}>
-        {READER_FONT_OPTIONS.map((option) => (
-          <ReaderFontPill
-            key={option.id}
-            label={option.label}
-            selected={state.selected === option.id}
-            busy={state.pending === option.id}
-            theme={theme}
-            onPress={() => {
-              void controller?.select(option.id);
-            }}
-          />
-        ))}
+        {READER_FONT_OPTIONS.map((option) => {
+          const previewFontStyle =
+            option.id === 'song'
+              ? readerBodyFontStyle('song')
+              : option.id === 'kai' && loadedBuiltinFonts.kai
+                ? readerBodyFontStyle('kai')
+                : option.id === 'fangsong' && loadedBuiltinFonts.fangsong
+                  ? readerBodyFontStyle('fangsong')
+                  : undefined;
+          return (
+            <ReaderFontPill
+              key={option.id}
+              label={option.label}
+              selected={state.selected === option.id}
+              busy={state.pending === option.id}
+              theme={theme}
+              previewFontStyle={previewFontStyle}
+              onPress={() => {
+                void controller?.select(option.id);
+              }}
+            />
+          );
+        })}
         {state.fonts.map((font) => {
           const id = customReaderFontId(font.id);
           const deleting = state.deleting.includes(font.id);
@@ -674,6 +717,182 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [departingPaper, setDepartingPaper] = useState<ReaderPaperTheme | null>(null);
     /** 当前是否处于前台；只有前台才累计有效阅读秒数（'unknown' / 'inactive' 不阻塞启动）。 */
     const [appActive, setAppActive] = useState(() => AppState.currentState !== 'background');
+    /**
+     * 翻页阅读器首次操作指引四态（M04）：
+     * unknown 不渲染；pending 正文被遮挡（面板 / 设置页 / 后台）不渲染、不计时、不写标记；
+     * visible 展示并计时；hidden 已看过 / 已消退。
+     */
+    const [pagedGuideState, setPagedGuideState] = useState<PagedGuideState>('unknown');
+    const pagedGuideStateRef = useRef<PagedGuideState>('unknown');
+    const pagedGuideDismissedRef = useRef(false);
+    const pagedGuideRemainingRef = useRef(PAGED_GUIDE_DURATION_MS);
+    /** 分页视口是否已有可见排版快照；「正在排版…」期间为 false（不展示不计时）。 */
+    const [pagedViewportReady, setPagedViewportReady] = useState(false);
+    const pagedViewportReadyRef = useRef(false);
+    pagedViewportReadyRef.current = pagedViewportReady;
+    /** 读取最新遮挡状态用的镜像 refs（已看标记 effect 内不强依赖遮挡变化重查库）。 */
+    const panelRef = useRef(panel);
+    panelRef.current = panel;
+    const pausedRef = useRef(paused);
+    pausedRef.current = paused;
+    const appActiveRef = useRef(appActive);
+    appActiveRef.current = appActive;
+    /** 当前正文是否无遮挡可见（pending → visible 的唯一条件；排版未就绪视同不可见）。 */
+    const canShowPagedGuideNow = canShowPagedGuide({
+      isPreview,
+      isPaged: isPagedTurnMode(effectiveTurnMode),
+      panelOpen: panel !== 'none',
+      paused,
+      appActive,
+      pagedReady: pagedViewportReady,
+    });
+    /** Aa 面板内置楷体 / 仿宋原生加载就绪态（用于按钮字体真预览）。 */
+    const [loadedBuiltinFonts, setLoadedBuiltinFonts] = useState<{
+      readonly kai: boolean;
+      readonly fangsong: boolean;
+    }>(() => ({
+      kai: isBundledReaderFontLoaded('kai'),
+      fangsong: isBundledReaderFontLoaded('fangsong'),
+    }));
+
+    const updatePagedGuideState = useCallback((next: PagedGuideState): void => {
+      pagedGuideStateRef.current = next;
+      setPagedGuideState(next);
+    }, []);
+
+    /**
+     * 立即收起翻页指引并写入已看标记（仅当指引正处于可见态才生效）。
+     * M04：pending / unknown / hidden 绝不写已看标记。
+     */
+    const dismissPagedGuide = useCallback((): void => {
+      const transition = resolvePagedGuideDismiss(pagedGuideStateRef.current);
+      if (!transition.markSeen) {
+        return;
+      }
+      pagedGuideDismissedRef.current = true;
+      updatePagedGuideState(transition.state);
+      const driver = getMobileDatabase();
+      if (driver !== null) {
+        void markReaderPagedGuideSeen(driver).catch(() => {
+          // 标记写入失败不打断阅读。
+        });
+      }
+    }, [updatePagedGuideState]);
+
+    // 仅分页且非查阅模式检查首次指引：未看过才展示；老用户已看过绝不首帧闪现。
+    useEffect(() => {
+      if (isPreview || !isPagedTurnMode(effectiveTurnMode)) {
+        updatePagedGuideState('hidden');
+        return undefined;
+      }
+      const driver = getMobileDatabase();
+      if (driver === null) {
+        updatePagedGuideState('hidden');
+        return undefined;
+      }
+      let cancelled = false;
+      void getReaderPagedGuideSeen(driver)
+        .then((seen) => {
+          if (cancelled) {
+            return;
+          }
+          const canShow = canShowPagedGuide({
+            isPreview: false,
+            isPaged: true,
+            panelOpen: panelRef.current !== 'none',
+            paused: pausedRef.current,
+            appActive: appActiveRef.current,
+            pagedReady: pagedViewportReadyRef.current,
+          });
+          const next = resolvePagedGuideAfterSeenCheck({
+            seen,
+            dismissed: pagedGuideDismissedRef.current,
+            canShow,
+          });
+          if (next === 'visible') {
+            pagedGuideRemainingRef.current = PAGED_GUIDE_DURATION_MS;
+          }
+          updatePagedGuideState(next);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            updatePagedGuideState('hidden');
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [effectiveTurnMode, isPreview, session.bookId, updatePagedGuideState]);
+
+    // M04：pending 在正文重新完全可见时转 visible 并重置 3.5s 计时（遮挡期间不计时不写标记）。
+    useEffect(() => {
+      if (pagedGuideState !== 'pending' || !canShowPagedGuideNow) {
+        return;
+      }
+      const next = resolvePagedGuideVisibility({
+        state: pagedGuideState,
+        canShow: canShowPagedGuideNow,
+      });
+      if (next === 'visible') {
+        pagedGuideRemainingRef.current = PAGED_GUIDE_DURATION_MS;
+        updatePagedGuideState(next);
+      }
+    }, [canShowPagedGuideNow, pagedGuideState, updatePagedGuideState]);
+
+    // 3.5 秒自动消退；被设置页 / 新建抽屉遮住、切后台或排版未就绪时暂停计时，恢复后接着走剩余时长。
+    useEffect(() => {
+      if (pagedGuideState !== 'visible' || paused || !appActive || !pagedViewportReady) {
+        return undefined;
+      }
+      const remainingAtStart = pagedGuideRemainingRef.current;
+      const startedAt = Date.now();
+      const timer = setTimeout(() => {
+        pagedGuideRemainingRef.current = 0;
+        dismissPagedGuide();
+      }, remainingAtStart);
+      return () => {
+        clearTimeout(timer);
+        const elapsed = Date.now() - startedAt;
+        pagedGuideRemainingRef.current = Math.max(0, remainingAtStart - elapsed);
+      };
+    }, [appActive, dismissPagedGuide, pagedGuideState, paused, pagedViewportReady]);
+
+    // Aa 面板打开后串行预载内置楷体 / 仿宋，供字体按钮真预览；关面板或卸载时取消。
+    useEffect(() => {
+      if (panel !== 'appearance') {
+        return undefined;
+      }
+      let cancelled = false;
+      const task = InteractionManager.runAfterInteractions(() => {
+        void (async () => {
+          for (const id of ['kai', 'fangsong'] as const) {
+            if (cancelled) {
+              return;
+            }
+            if (isBundledReaderFontLoaded(id)) {
+              setLoadedBuiltinFonts((previous) =>
+                previous[id] ? previous : { ...previous, [id]: true },
+              );
+              continue;
+            }
+            try {
+              await preloadBundledReaderFont(id);
+              if (!cancelled) {
+                setLoadedBuiltinFonts((previous) =>
+                  previous[id] ? previous : { ...previous, [id]: true },
+                );
+              }
+            } catch {
+              // 预览字体预载失败静默，不影响切字体与阅读。
+            }
+          }
+        })();
+      });
+      return () => {
+        cancelled = true;
+        task.cancel();
+      };
+    }, [panel]);
     /** 本章划线分桶（精确挂载 / 历史批注汇总）。 */
     const [chapterNotes, setChapterNotes] = useState<ChapterHighlightsResult | null>(null);
     /**
@@ -1046,11 +1265,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     /* ---------------- 面板开合（段落 / 批注面板同属一个状态机） ---------------- */
     const updatePanel = useCallback(
       (next: ReaderPanel) => {
+        if (next !== 'none') {
+          dismissPagedGuide();
+        }
         setPanel(next);
         setConfirmReset(false);
         onPanelChange?.(next !== 'none');
       },
-      [onPanelChange],
+      [dismissPagedGuide, onPanelChange],
     );
 
     const togglePanel = useCallback(
@@ -1768,10 +1990,17 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         setTopBarVisible(true);
       }
     }, [panel]);
+    // 打开任意面板时，翻页首次指引立即消退并写入已看标记。
+    useEffect(() => {
+      if (panel !== 'none') {
+        dismissPagedGuide();
+      }
+    }, [dismissPagedGuide, panel]);
     /** 分页轻点中间 40%：切换浮层顶栏显隐。 */
     const handlePagedToggleChrome = useCallback((): void => {
       setTopBarVisible((previous) => !previous);
-    }, []);
+      dismissPagedGuide();
+    }, [dismissPagedGuide]);
 
     const lastPagedBoundaryFeedbackAtRef = useRef<number | null>(null);
     const handlePagedBoundaryFeedback = useCallback((edge: 'start' | 'end'): void => {
@@ -1880,6 +2109,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     /** 分页上报页信息 → 同步 refs/state → 汇入进度漏斗。 */
     const handlePagedPageChanged = useCallback(
       (info: PagedReaderPageInfo): void => {
+        // M04-R2：页信息变化只做进度与状态同步（测量重排 / 页高退行 / 程序切章都会触发），
+        // 真实用户翻页消费指引统一由 PagedReaderView 的显式 onUserTurn 驱动，绝不在此误消。
         pagedPageInfoRef.current = info;
         reachedEndRef.current = info.reachedBookEnd;
         chapterSlotRef.current = info.chapterSlot;
@@ -2073,6 +2304,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           anchorContentHash: chapter?.contentHash ?? null,
         };
         pagedPageInfoRef.current = null;
+        // 切模式锚点对齐产生的页信息变化不触发 onUserTurn，绝不误消指引。
         setPagedNavigation(navigation);
         localCharOffsetRef.current = localCharOffset;
         localAnchorContentHashRef.current = chapter?.contentHash ?? null;
@@ -2096,6 +2328,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         const wasPaged = isPagedTurnMode(previous);
         if (!wasPaged && isPagedTurnMode(next)) {
           // scroll → 分页：复用 R03 长段可视比例重映射；slide / curl 共用同一落页路径。
+          setPagedViewportReady(false);
           switchToSlideFromScroll(next);
         } else if (wasPaged && !isPagedTurnMode(next)) {
           // 分页 → scroll：冻结当前页首切片并按该段落锚回滚动列表。
@@ -2408,7 +2641,24 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       return true;
     }, [closeCompanion, panel, updatePanel]);
 
-    useImperativeHandle(ref, () => ({ requestExit, closePanel }), [closePanel, requestExit]);
+    /** 设置页热同步正文字体：只经现有控制器加载并更新内存态，避免重建控制器闪回系统字。 */
+    const syncBodyFont = useCallback(
+      (family: ReaderFontFamily): Promise<ReaderFontApplyResult> => {
+        const controller = bodyFontController.current;
+        if (controller === null) {
+          // 关闭瞬间已无活跃字体控制器：不算加载失败，绝不回滚已保存偏好。
+          return Promise.resolve('applied');
+        }
+        return controller.applyExternalFamily(family);
+      },
+      [],
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({ requestExit, closePanel, syncBodyFont }),
+      [closePanel, requestExit, syncBodyFont],
+    );
 
     /* ---------------- 章节切换（按数组槽位） ---------------- */
     const goToChapter = useCallback(
@@ -3280,6 +3530,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             onPageChanged={handlePagedPageChanged}
             onToggleChrome={handlePagedToggleChrome}
             onBoundaryFeedback={handlePagedBoundaryFeedback}
+            onUserTurn={dismissPagedGuide}
+            onPagedReadyChange={setPagedViewportReady}
           />
         ) : (
         <FlatList
@@ -3325,6 +3577,26 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         />
         )}
+
+        {/* 翻页首次操作指引：绝对定位、不拦截触摸的兄弟浮层；老用户首帧绝不闪现。 */}
+        {pagedGuideState === 'visible' &&
+        pagedViewportReady &&
+        isPagedTurnMode(effectiveTurnMode) &&
+        !isPreview ? (
+          <View
+            pointerEvents="none"
+            style={[styles.pagedGuideWrap, { bottom: insets.bottom + 76 }]}
+          >
+            <View style={[styles.pagedGuideBubble, { backgroundColor: paperTheme.ink }]}>
+              <SansText
+                style={[styles.pagedGuideText, { color: paperTheme.paper }]}
+                maxFontSizeMultiplier={1}
+              >
+                左滑或点右侧翻页 · 轻点中间呼出菜单
+              </SansText>
+            </View>
+          </View>
+        ) : null}
 
         {/* 纸色切换覆盖层：仅一层旧纸色纯色，pointerEvents none，绝不复制正文。 */}
         {departingPaper === null ? null : (
@@ -3549,6 +3821,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   state={bodyFonts}
                   theme={paperTheme}
                   controller={bodyFontController.current}
+                  loadedBuiltinFonts={loadedBuiltinFonts}
                 />
                 {/* 翻页方式三档（VAN-320 阶段 3B）：hairline 分隔，查阅模式不展示。 */}
                 {isPreview ? null : (
@@ -3679,6 +3952,22 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
+  },
+  pagedGuideWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
+  pagedGuideBubble: {
+    borderRadius: radii.full,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  pagedGuideText: {
+    fontSize: 13,
+    lineHeight: 18,
   },
   topBarRow: {
     height: BAR_HEIGHT,

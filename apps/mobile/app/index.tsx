@@ -17,14 +17,16 @@ import type { ReactNode } from 'react';
 import {
   BackHandler,
   InteractionManager,
+  Keyboard,
   Pressable,
   ScrollView,
   StyleSheet,
+  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Compass } from 'lucide-react-native';
+import { Compass, Search, X } from 'lucide-react-native';
 import Animated, {
   runOnJS,
   useSharedValue,
@@ -35,7 +37,11 @@ import { lockBootTiming, type BootTiming } from '../src/probe/boot-timing';
 import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
 import { pickImportFile } from '../src/library/file-picker';
-import { useLibrary, type SaveCheckinShareChoice } from '../src/library/use-library';
+import {
+  useLibrary,
+  type LibraryStatus,
+  type SaveCheckinShareChoice,
+} from '../src/library/use-library';
 import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
@@ -70,6 +76,9 @@ import { syncClubNow } from '../src/sync';
 import type { CloudPackViewItem, CloudPacksStatus } from '../src/library/types';
 import { useBackPriority } from '../src/navigation/back-priority';
 import {
+  buildBookRemovalToastMessage,
+  filterLibraryBooks,
+  selectRecentShelfBooks,
   toBookDetailItem,
   toShelfMorphBook,
   toVinylShelfBook,
@@ -80,6 +89,7 @@ import type { BookRemovalPreview, LibraryBookSummary } from '../src/db';
 import {
   BaizeTabBar,
   BookDetailContent,
+  DismissedBuiltinBooksCard,
   DynamicPillToast,
   FullBaizeScreen,
   GridToListLayoutMorph,
@@ -89,6 +99,7 @@ import {
   InsetCover,
   KeyCapsule,
   MultiDetentSpringSheet,
+  QuietCapsule,
   ReducedMotionOverrideProvider,
   RoundKey,
   SectionHead,
@@ -104,11 +115,13 @@ import type {
   BaizeTabSlotKey,
   BookDetailItem,
   MultiDetentSpringSheetHandle,
+  ShelfMorphMode,
   SheetImportJob,
   SheetImportKind,
   VinylShelfBook,
 } from '../src/components';
 import {
+  radii,
   readerPaperThemes,
   resolveResponsiveTypography,
   SansText,
@@ -155,6 +168,9 @@ function LibraryTab({
   onOpenBook,
   importJob,
   onCancelImport,
+  status,
+  errorMessage,
+  onRefresh,
   cloudPacks,
   cloudPacksStatus,
   cloudPacksError,
@@ -162,12 +178,21 @@ function LibraryTab({
   downloadingPackId,
   onRefreshCloudPacks,
   onDownloadCloudPack,
+  dismissedBuiltinPackCount,
+  dismissedBuiltinPacks,
+  backgroundSeedActive,
+  builtinCatalogTotalCount,
+  restoringBuiltinPacks,
+  onRestoreDismissedBuiltinPacks,
   styles,
 }: {
   readonly books: readonly LibraryBookSummary[];
   readonly onOpenBook: (bookId: string) => void;
   readonly importJob: SheetImportJob | null;
   readonly onCancelImport: () => void;
+  readonly status: LibraryStatus;
+  readonly errorMessage: string | null;
+  readonly onRefresh: () => void;
   readonly cloudPacks: readonly CloudPackViewItem[];
   readonly cloudPacksStatus: CloudPacksStatus;
   readonly cloudPacksError: string | null;
@@ -175,24 +200,56 @@ function LibraryTab({
   readonly downloadingPackId: string | null;
   readonly onRefreshCloudPacks: () => void;
   readonly onDownloadCloudPack: (packId: string) => void;
+  readonly dismissedBuiltinPackCount: number;
+  readonly dismissedBuiltinPacks: readonly {
+    readonly packId: string;
+    readonly title: string;
+    readonly author?: string;
+  }[];
+  readonly backgroundSeedActive: boolean;
+  readonly builtinCatalogTotalCount: number;
+  readonly restoringBuiltinPacks: boolean;
+  readonly onRestoreDismissedBuiltinPacks: (packIds?: readonly string[]) => void;
   readonly styles: AppStyles;
 }): React.JSX.Element {
-  const [focusedId, setFocusedId] = useState<string>(() => books[0]?.id ?? '');
-  const focusedBook = books.find((b) => b.id === focusedId) ?? books[0];
+  const { colors } = useTheme();
+  const recentShelf = useMemo(() => selectRecentShelfBooks(books), [books]);
+  const [focusedId, setFocusedId] = useState<string>(() => recentShelf.books[0]?.id ?? '');
+  const focusedBook =
+    recentShelf.books.find((b) => b.id === focusedId) ?? recentShelf.books[0];
 
-  // 藏书动态增删时把焦点钳制回真实存在的书，避免 3D 书架越界。
+  // 顶部书架选区变化时把焦点钳制回选区里真实存在的书，避免 3D 书架越界。
   useEffect(() => {
-    if (books.length === 0) {
+    const shelfBooks = recentShelf.books;
+    if (shelfBooks.length === 0) {
       setFocusedId('');
       return;
     }
-    if (!books.some((book) => book.id === focusedId)) {
-      setFocusedId(books[0]?.id ?? '');
+    if (!shelfBooks.some((book) => book.id === focusedId)) {
+      setFocusedId(shelfBooks[0]?.id ?? '');
     }
-  }, [books, focusedId]);
+  }, [recentShelf.books, focusedId]);
 
-  const vinylBooks = useMemo(() => books.map(toVinylShelfBook), [books]);
-  const morphBooks = useMemo(() => books.map(toShelfMorphBook), [books]);
+  const vinylBooks = useMemo(
+    () => recentShelf.books.map(toVinylShelfBook),
+    [recentShelf.books],
+  );
+  const [searchQuery, setSearchQuery] = useState('');
+  // N04：书架「海报架 / 详单」模式提升到 LibraryTab，搜索无结果临时卸载再恢复也不丢原模式。
+  const [shelfMode, setShelfMode] = useState<ShelfMorphMode>('grid');
+  const trimmedSearchQuery = searchQuery.trim();
+  const isSearching = trimmedSearchQuery.length > 0;
+  const filteredBooks = useMemo(
+    () => filterLibraryBooks(books, searchQuery),
+    [books, searchQuery],
+  );
+  const morphBooks = useMemo(
+    () => filteredBooks.map(toShelfMorphBook),
+    [filteredBooks],
+  );
+  const handleClearSearch = useCallback(() => {
+    setSearchQuery('');
+  }, []);
 
   /** 3D 书架焦点跨册：只记录当前居中书目，供 SheetBar 的详情入口使用。 */
   const handleVinylFocus = useCallback((book: VinylShelfBook) => {
@@ -233,6 +290,17 @@ function LibraryTab({
     [downloadingPackId, onDownloadCloudPack],
   );
 
+  const showLoadingOnly = status === 'loading' && books.length === 0;
+  const showErrorOnly = status === 'error' && books.length === 0;
+  const activeBuiltinBookCount = useMemo(
+    () => books.filter((book) => book.sourceType === 'demo_pack').length,
+    [books],
+  );
+  const showSeedProgress =
+    status === 'ready' &&
+    backgroundSeedActive &&
+    activeBuiltinBookCount < builtinCatalogTotalCount;
+
   return (
     <SheetLedScreen
       bottomGap={0}
@@ -251,132 +319,230 @@ function LibraryTab({
         />
       }
     >
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.scrollBody}
+        keyboardShouldPersistTaps="handled"
+      >
+        {/* 后台分批补种期间：顶部单行轻提示，分子用真实活跃 demo_pack 书目数，全部就绪自动隐藏。 */}
+        {showSeedProgress ? (
+          <View style={styles.seedProgressBanner}>
+            <SansText variant="meta" style={styles.seedProgressText}>
+              {`正在准备内置书（${activeBuiltinBookCount} / ${builtinCatalogTotalCount}）`}
+            </SansText>
+          </View>
+        ) : null}
         {/* 导入 / 题包对齐期间：书房顶部常驻紧凑进度卡，可自由滚动、可一键取消。 */}
         {importJob === null ? null : (
           <View style={styles.importBanner}>
             <ImportProgressCard job={importJob} onCancel={onCancelImport} />
           </View>
         )}
-        <SectionHead title="最近在读" count={`${books.length} 册`} />
-        <View style={styles.shelfSectionGap}>
-          {books.length === 0 ? (
+        {showLoadingOnly ? (
+          <View style={styles.libraryStateBlock}>
             <SansText variant="meta" style={styles.shelfEmpty}>
-              书架还空着。点底栏中间的「+」，导入一本电子书或粘贴一段长文。
+              正在整理书架，内置书马上就绪…
             </SansText>
-          ) : (
-            <Vinyl3dPerspectiveShelf
-              books={vinylBooks}
-              initialIndex={0}
-              onFocusChange={handleVinylFocus}
-              onSelectBook={handleVinylSelect}
+          </View>
+        ) : showErrorOnly ? (
+          <View style={styles.libraryStateBlock}>
+            <SansText variant="meta" style={styles.shelfEmpty}>
+              {errorMessage ?? '本地书房暂时打不开，请稍后再试。'}
+            </SansText>
+            <QuietCapsule
+              size="small"
+              label="重试"
+              accessibilityLabel="重试读取本地书房"
+              onPress={onRefresh}
+              style={styles.libraryRetryKey}
             />
-          )}
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        {hasClubSession ? (
+          </View>
+        ) : (
           <>
-            {/* 已绑定书院：云端书包清单（未绑定时不渲染，书房保持原样）。 */}
             <SectionHead
-              title="书院云端书包"
-              count={cloudPacksStatus === 'ready' ? `${cloudPacks.length} 本` : undefined}
-              action={<Chip label="刷新" onPress={onRefreshCloudPacks} />}
+              title={recentShelf.title}
+              count={`${recentShelf.books.length} 册`}
             />
-            <View style={styles.cloudPacksSection}>
-              {cloudPacksStatus === 'error' ? (
-                <SansText variant="meta" style={styles.cloudPackError}>
-                  {cloudPacksError ?? '暂时没连上书院云端，稍后点刷新试试'}
+            <View style={styles.shelfSectionGap}>
+              {recentShelf.books.length === 0 ? (
+                <SansText variant="meta" style={styles.shelfEmpty}>
+                  书架还空着。点底栏中间的「+」，导入一本电子书或粘贴一段长文。
                 </SansText>
-              ) : null}
-              {cloudPacksStatus === 'loading' && cloudPacks.length === 0 ? (
-                <SansText variant="meta" style={styles.cloudPackNotice}>
-                  正在获取书院云端书包清单…
-                </SansText>
-              ) : null}
-              {cloudPacksStatus === 'ready' && cloudPacks.length === 0 ? (
-                <SansText variant="meta" style={styles.cloudPackNotice}>
-                  书院云端还没有发布书包
-                </SansText>
-              ) : null}
-              {cloudPacks.map((item) => {
-                const packId = item.entry.packId;
-                const isDownloading = downloadingPackId === packId;
-                const metaParts = [item.entry.author, item.metaLabel];
-                if (
-                  item.status === 'update_available' &&
-                  item.versionTransitionLabel !== null &&
-                  item.versionTransitionLabel.length > 0
-                ) {
-                  metaParts.push(item.versionTransitionLabel);
-                }
-                const meta = metaParts.filter((part) => part.length > 0).join(' · ');
-                const cover = (
-                  <InsetCover bookId={packId} width={38} title={item.entry.title} />
-                );
-                const localBookId = item.localBookId;
-                if (item.status === 'installed') {
-                  return (
-                    <StateRow
-                      key={packId}
-                      title={item.entry.title}
-                      meta={meta}
-                      leading={cover}
-                      trailing={
-                        <Chip label={`已装 v${item.entry.packVersion}`} />
-                      }
-                      onPress={
-                        localBookId === null
-                          ? undefined
-                          : () => {
-                              onOpenBook(localBookId);
-                            }
-                      }
-                    />
-                  );
-                }
-                const isUpdate = item.status === 'update_available';
-                const actionLabel = isUpdate
-                  ? isDownloading
-                    ? '升级中…'
-                    : `升级 v${item.entry.packVersion}`
-                  : isDownloading
-                    ? '下载中…'
-                    : '下载';
-                return (
-                  <StateRow
-                    key={packId}
-                    title={item.entry.title}
-                    meta={meta}
-                    leading={cover}
-                    trailing={
-                      <Chip
-                        label={actionLabel}
-                        selected={isUpdate}
-                        onPress={() => {
-                          handleCloudPackAction(packId);
-                        }}
-                      />
-                    }
-                  />
-                );
-              })}
+              ) : (
+                <Vinyl3dPerspectiveShelf
+                  books={vinylBooks}
+                  initialIndex={0}
+                  onFocusChange={handleVinylFocus}
+                  onSelectBook={handleVinylSelect}
+                />
+              )}
             </View>
             <Hairline style={styles.sectionDivider} />
-          </>
-        ) : null}
-        <SectionHead title="全部藏书" count={`${books.length} 册`} />
-        <View style={styles.sectionGap}>
-          {books.length === 0 ? (
-            <SansText variant="meta" style={styles.shelfEmpty}>
-              导入后会在这里按海报架或详单两种方式排开。
-            </SansText>
-          ) : (
-            <GridToListLayoutMorph
-              books={morphBooks}
-              onSelectBook={handleSelectMorphBook}
+            {hasClubSession ? (
+              <>
+                {/* 已绑定书院：云端书包清单（未绑定时不渲染，书房保持原样）。 */}
+                <SectionHead
+                  title="书院云端书包"
+                  count={cloudPacksStatus === 'ready' ? `${cloudPacks.length} 本` : undefined}
+                  action={<Chip label="刷新" onPress={onRefreshCloudPacks} />}
+                />
+                <View style={styles.cloudPacksSection}>
+                  {cloudPacksStatus === 'error' ? (
+                    <SansText variant="meta" style={styles.cloudPackError}>
+                      {cloudPacksError ?? '暂时没连上书院云端，稍后点刷新试试'}
+                    </SansText>
+                  ) : null}
+                  {cloudPacksStatus === 'loading' && cloudPacks.length === 0 ? (
+                    <SansText variant="meta" style={styles.cloudPackNotice}>
+                      正在获取书院云端书包清单…
+                    </SansText>
+                  ) : null}
+                  {cloudPacksStatus === 'ready' && cloudPacks.length === 0 ? (
+                    <SansText variant="meta" style={styles.cloudPackNotice}>
+                      书院云端还没有发布书包
+                    </SansText>
+                  ) : null}
+                  {cloudPacks.map((item) => {
+                    const packId = item.entry.packId;
+                    const isDownloading = downloadingPackId === packId;
+                    const metaParts = [item.entry.author, item.metaLabel];
+                    if (
+                      item.status === 'update_available' &&
+                      item.versionTransitionLabel !== null &&
+                      item.versionTransitionLabel.length > 0
+                    ) {
+                      metaParts.push(item.versionTransitionLabel);
+                    }
+                    const meta = metaParts.filter((part) => part.length > 0).join(' · ');
+                    const cover = (
+                      <InsetCover bookId={packId} width={38} title={item.entry.title} />
+                    );
+                    const localBookId = item.localBookId;
+                    if (item.status === 'installed') {
+                      return (
+                        <StateRow
+                          key={packId}
+                          title={item.entry.title}
+                          meta={meta}
+                          leading={cover}
+                          trailing={
+                            <Chip label={`已装 v${item.entry.packVersion}`} />
+                          }
+                          onPress={
+                            localBookId === null
+                              ? undefined
+                              : () => {
+                                  onOpenBook(localBookId);
+                                }
+                          }
+                        />
+                      );
+                    }
+                    const isUpdate = item.status === 'update_available';
+                    const actionLabel = isUpdate
+                      ? isDownloading
+                        ? '升级中…'
+                        : `升级 v${item.entry.packVersion}`
+                      : isDownloading
+                        ? '下载中…'
+                        : '下载';
+                    return (
+                      <StateRow
+                        key={packId}
+                        title={item.entry.title}
+                        meta={meta}
+                        leading={cover}
+                        trailing={
+                          <Chip
+                            label={actionLabel}
+                            selected={isUpdate}
+                            onPress={() => {
+                              handleCloudPackAction(packId);
+                            }}
+                          />
+                        }
+                      />
+                    );
+                  })}
+                </View>
+                <Hairline style={styles.sectionDivider} />
+              </>
+            ) : null}
+            <SectionHead
+              title="全部藏书"
+              count={isSearching ? `${filteredBooks.length} / ${books.length} 册` : `${books.length} 册`}
             />
-          )}
-        </View>
+            {books.length > 0 ? (
+              <View style={styles.librarySearchRow}>
+                <Search size={16} strokeWidth={1.8} color={colors.ink3} />
+                <TextInput
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  placeholder="搜索书名或作者"
+                  placeholderTextColor={colors.ink3}
+                  accessibilityLabel="搜索书名或作者"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="search"
+                  maxFontSizeMultiplier={1}
+                  style={styles.librarySearchInput}
+                />
+                {searchQuery.length > 0 ? (
+                  <Pressable
+                    onPress={handleClearSearch}
+                    accessibilityRole="button"
+                    accessibilityLabel="清空搜索"
+                    hitSlop={8}
+                    style={({ pressed }) => [
+                      styles.librarySearchClearKey,
+                      pressed ? styles.pressed : null,
+                    ]}
+                  >
+                    <X size={16} strokeWidth={1.8} color={colors.ink3} />
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+            <View style={styles.sectionGap}>
+              {books.length === 0 ? (
+                <SansText variant="meta" style={styles.shelfEmpty}>
+                  导入后会在这里按海报架或详单两种方式排开。
+                </SansText>
+              ) : filteredBooks.length === 0 ? (
+                <View style={styles.librarySearchEmptyWrap}>
+                  <SansText variant="meta" style={styles.shelfEmpty}>
+                    没有找到匹配的藏书，换个书名或作者试试
+                  </SansText>
+                  <QuietCapsule
+                    size="small"
+                    label="清空搜索"
+                    accessibilityLabel="清空搜索"
+                    onPress={handleClearSearch}
+                    style={styles.librarySearchClearCapsule}
+                  />
+                </View>
+              ) : (
+                <GridToListLayoutMorph
+                  books={morphBooks}
+                  initialMode={shelfMode}
+                  onModeChange={setShelfMode}
+                  onSelectBook={handleSelectMorphBook}
+                />
+              )}
+            </View>
+            {dismissedBuiltinPackCount > 0 ? (
+              <>
+                <Hairline style={styles.sectionDivider} />
+                <DismissedBuiltinBooksCard
+                  count={dismissedBuiltinPackCount}
+                  restoring={restoringBuiltinPacks}
+                  onRestore={onRestoreDismissedBuiltinPacks}
+                  items={dismissedBuiltinPacks}
+                />
+              </>
+            ) : null}
+          </>
+        )}
       </ScrollView>
     </SheetLedScreen>
   );
@@ -506,7 +672,7 @@ function BookDetailOverlay({
   readonly onSelectChapter?: (book: BookDetailItem, chapterIndex: number) => void;
   readonly onRequestPack?: (book: BookDetailItem) => void;
   readonly onPreviewBookRemoval: (bookId: string) => Promise<BookRemovalPreview | null>;
-  readonly onDeleteBook: (preview: BookRemovalPreview, options: { unshareClubHighlights?: boolean }) => Promise<boolean>;
+  readonly onDeleteBook: (preview: BookRemovalPreview, options: { unshareClubHighlights?: boolean }) => Promise<boolean | 'stale'>;
   readonly styles: AppStyles;
 }): React.JSX.Element {
   const opacity = useSharedValue(0);
@@ -716,9 +882,16 @@ export default function ShowcaseScreen(): React.JSX.Element {
     },
     [library],
   );
-  /** 抽屉内离线一键恢复已移除的内置示范书。 */
-  const handleRestoreDismissedBuiltinPacks = useCallback(() => {
-    void library.restoreDismissedBuiltinPacks();
+  /** 抽屉内 / 书房底部离线一键恢复已移除的内置书（可指定只恢复部分书目）。 */
+  const handleRestoreDismissedBuiltinPacks = useCallback(
+    (packIds?: readonly string[]) => {
+      void library.restoreDismissedBuiltinPacks(packIds);
+    },
+    [library],
+  );
+  /** 书房错误态「重试」：重新读取本地书架（先回加载态并清掉旧错误）。 */
+  const handleRefreshLibrary = useCallback(() => {
+    void library.refresh();
   }, [library]);
   /** 阅读器伴读抽屉「去设置」承接：收起抽屉后顶层打开设置，返回即回到当前页。 */
   const handleOpenSettings = useCallback(() => {
@@ -888,6 +1061,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
   /** 点开单书：先用汇总数据即时打开，再在后台补齐章节与题包状态。 */
   const handleOpenBook = useCallback(
     (bookId: string) => {
+      // N09：先收起书架搜索态键盘，避免遮挡单书详情底栏操作键。
+      Keyboard.dismiss();
       const summary = library.books.find((candidate) => candidate.id === bookId);
       if (summary === undefined) {
         return;
@@ -950,9 +1125,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
           });
           const detail = await library.readBookDetail(book.bookId);
           if (detail !== null) {
-            setDetailBook((previous) =>
-              previous !== null && previous.bookId === detail.id ? withBookDetail(detail) : previous,
-            );
+            setDetailBook((previous) => {
+              if (previous === null || previous.bookId !== detail.id) {
+                return previous;
+              }
+              const next = withBookDetail(detail);
+              detailBookRef.current = next;
+              return next;
+            });
           }
         } catch {
           showPillToast({ message: '题包暂时无法导入，请稍后再试', kind: 'poke' });
@@ -1123,7 +1303,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const handleDeleteBook = useCallback(async (
     preview: BookRemovalPreview,
     options: { unshareClubHighlights?: boolean },
-  ): Promise<boolean> => {
+  ): Promise<boolean | 'stale'> => {
     if (detailBookRef.current?.bookId !== preview.bookId || detailMutationRef.current !== null) {
       showPillToast({ message: '书籍操作正在进行，请稍后再试', kind: 'poke' });
       return false;
@@ -1133,20 +1313,38 @@ export default function ShowcaseScreen(): React.JSX.Element {
       const current = await library.previewBookRemoval(preview.bookId);
       if (current === null || current.mode !== preview.mode || current.packId !== preview.packId ||
           current.highlightCount !== preview.highlightCount ||
-          current.sharedHighlightCount !== preview.sharedHighlightCount) {
+          current.sharedHighlightCount !== preview.sharedHighlightCount ||
+          current.canRestoreBuiltinOffline !== preview.canRestoreBuiltinOffline) {
         showPillToast({ message: '书籍状态已变化，请重新确认', kind: 'poke' });
-        return false;
+        return 'stale';
       }
-      const { deleted } = await library.deleteBook(preview.bookId, options);
-      if (!deleted) {
+      const result = await library.deleteBook(preview.bookId, {
+        ...options,
+        expectedMode: preview.mode,
+        expectedCanRestoreBuiltinOffline: preview.canRestoreBuiltinOffline,
+      });
+      if (result.stale === true) {
+        showPillToast({ message: '书籍状态已变化，请重新确认', kind: 'poke' });
+        return 'stale';
+      }
+      if (!result.deleted) {
         showPillToast({ message: '这本书已不在书架上', kind: 'poke' });
         return false;
       }
       detailBookRef.current = null;
       setDetailBook(null);
       handleSelectTab('library');
+      // B01：以删除事务内重新校验的结果为准，缺失时兜底预览资格；
+      // 已升级的高版本内置书不再承诺可一键离线找回。
+      const canRestoreBuiltinOffline =
+        result.canRestoreBuiltinOffline ?? preview.canRestoreBuiltinOffline;
+      const toastMessage = buildBookRemovalToastMessage({
+        mode: preview.mode,
+        packId: preview.packId,
+        canRestoreBuiltinOffline,
+      });
       showPillToast({
-        message: preview.mode === 'permanent' ? '已永久删除这本书' : '已从本机移除这本书',
+        message: toastMessage,
         kind: 'checkin',
       });
       return true;
@@ -1499,6 +1697,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 onOpenBook={handleOpenBook}
                 importJob={library.importJob}
                 onCancelImport={library.cancelImport}
+                status={library.status}
+                errorMessage={library.errorMessage}
+                onRefresh={handleRefreshLibrary}
                 cloudPacks={library.cloudPacks}
                 cloudPacksStatus={library.cloudPacksStatus}
                 cloudPacksError={library.cloudPacksError}
@@ -1506,6 +1707,12 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 downloadingPackId={library.downloadingPackId}
                 onRefreshCloudPacks={handleRefreshCloudPacks}
                 onDownloadCloudPack={handleDownloadCloudPack}
+                dismissedBuiltinPackCount={library.dismissedBuiltinPackCount}
+                dismissedBuiltinPacks={library.dismissedBuiltinPacks}
+                backgroundSeedActive={library.backgroundSeedActive}
+                builtinCatalogTotalCount={library.builtinCatalogTotalCount}
+                restoringBuiltinPacks={library.restoringBuiltinPacks}
+                onRestoreDismissedBuiltinPacks={handleRestoreDismissedBuiltinPacks}
                 styles={styles}
               />
             </TabPane>
@@ -1646,6 +1853,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
               onOpenClubAdmin={handleOpenClubAdmin}
               onClubStateChanged={handleClubStateChanged}
               clubAdminVersion={clubAdminVersion}
+              onReaderFontFamilyChanged={(family) => {
+                if (readerRef.current === null) {
+                  // 阅读器未打开时无需热同步，字体偏好已由设置页串行落库。
+                  return Promise.resolve('applied');
+                }
+                return readerRef.current.syncBodyFont(family);
+              }}
             />
           </View>
         ) : null}
@@ -1686,6 +1900,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
           }}
           onDismissPendingBinding={library.dismissPendingBinding}
           dismissedBuiltinPackCount={library.dismissedBuiltinPackCount}
+          dismissedBuiltinPacks={library.dismissedBuiltinPacks}
           restoringBuiltinPacks={library.restoringBuiltinPacks}
           onRestoreDismissedBuiltinPacks={handleRestoreDismissedBuiltinPacks}
           onSheetIndexChange={(index) => {
@@ -1751,10 +1966,60 @@ function createStyles(colors: ThemeColors) {
   importBanner: {
     marginBottom: 12,
   },
+  seedProgressBanner: {
+    marginBottom: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radii.well,
+    backgroundColor: colors.wash,
+  },
+  seedProgressText: {
+    color: colors.ink2,
+  },
   shelfEmpty: {
     paddingHorizontal: 4,
     paddingVertical: 10,
     color: colors.ink3,
+  },
+  librarySearchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
+    minHeight: 48,
+    marginTop: 10,
+    paddingLeft: 12,
+    borderRadius: radii.full,
+    backgroundColor: colors.wash,
+  },
+  librarySearchInput: {
+    flex: 1,
+    minHeight: 48,
+    paddingVertical: 0,
+    fontSize: 14,
+    lineHeight: 19,
+    color: colors.ink,
+  },
+  librarySearchClearKey: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  librarySearchEmptyWrap: {
+    paddingTop: 4,
+    alignItems: 'flex-start',
+    rowGap: 8,
+  },
+  librarySearchClearCapsule: {
+    minHeight: 48,
+    alignSelf: 'flex-start',
+  },
+  libraryStateBlock: {
+    marginTop: 24,
+  },
+  libraryRetryKey: {
+    marginTop: 12,
+    alignSelf: 'flex-start',
   },
   sectionGap: {
     paddingTop: 10,

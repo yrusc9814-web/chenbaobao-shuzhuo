@@ -11,6 +11,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
+import { resolveRemainingKeyboardInset } from '../../components/keyboard-avoid-logic';
+
 function readSource(relativePath: string): string {
   const url = new URL(relativePath, import.meta.url);
   const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
@@ -195,5 +197,50 @@ describe('VAN-324 PracticeBookPickerDrawer 居中纸面小抽屉', () => {
     expect(source).toContain('accessibilityState={{ selected }}');
     expect(source).toContain('<CheckRing checked accessibilityLabel="已选中" />');
     expect(source).toContain('void Haptics.selectionAsync().catch(() => {});');
+  });
+});
+
+describe('N05 训练选书抽屉消除 Android 双重键盘避让与隐藏期监听', () => {
+  const source = readSource('../PracticeBookPickerDrawer.tsx');
+
+  it('剩余遮挡公式：iOS 正常避让，Android 原生已缩高后剩余为 0', () => {
+    expect(
+      resolveRemainingKeyboardInset({
+        keyboardHeight: 300,
+        windowHeight: 800,
+        modalViewportHeight: 800,
+      }),
+    ).toBe(300);
+    expect(
+      resolveRemainingKeyboardInset({
+        keyboardHeight: 300,
+        windowHeight: 800,
+        modalViewportHeight: 500,
+      }),
+    ).toBe(0);
+    expect(
+      resolveRemainingKeyboardInset({
+        keyboardHeight: 300,
+        windowHeight: 800,
+        modalViewportHeight: 650,
+      }),
+    ).toBe(150);
+    expect(
+      resolveRemainingKeyboardInset({
+        keyboardHeight: 0,
+        windowHeight: 800,
+        modalViewportHeight: 500,
+      }),
+    ).toBe(0);
+  });
+
+  it('仅 modalVisible 时注册 Keyboard 监听，隐藏期清零；modalRoot 实测视口高度喂给剩余遮挡计算', () => {
+    expect(source).toContain('if (!modalVisible) {');
+    expect(source).toContain('setKeyboardHeight((previous) => (previous === 0 ? previous : 0));');
+    expect(source).toContain('}, [modalVisible]);');
+    expect(source).toContain('onLayout={(event) => {');
+    expect(source).toContain('setModalViewportHeight');
+    expect(source).toContain('resolveRemainingKeyboardInset({');
+    expect(source).toContain('remainingKeyboardInset');
   });
 });

@@ -519,6 +519,10 @@ export interface PagedReaderViewProps {
   readonly onPageChanged: (info: PagedReaderPageInfo) => void;
   readonly onToggleChrome: () => void;
   readonly onBoundaryFeedback?: (edge: 'start' | 'end') => void;
+  /** 仅真实用户翻页成功（同章 / 跨章）时回调；测量重排 / 页高退行 / 程序切章绝不触发。 */
+  readonly onUserTurn?: () => void;
+  /** 分页视口是否有可见排版快照（正在排版期间为 false，避免提前启动指引倒计时）。 */
+  readonly onPagedReadyChange?: (ready: boolean) => void;
 }
 
 /* ------------------------------------------------------------------ */
@@ -601,6 +605,7 @@ interface LiveValues {
     fullParagraphText: string,
   ) => void;
   readonly onBoundaryFeedback?: (edge: 'start' | 'end') => void;
+  readonly onUserTurn?: () => void;
 }
 
 const EMPTY_MEASURED_LINES: readonly MeasuredReaderLine[] = [];
@@ -862,6 +867,8 @@ export function PagedReaderView({
   onPageChanged,
   onToggleChrome,
   onBoundaryFeedback,
+  onUserTurn,
+  onPagedReadyChange,
 }: PagedReaderViewProps): ReactElement {
   const window = useWindowDimensions();
   const fontScale = Number.isFinite(window.fontScale) && window.fontScale > 0 ? window.fontScale : 1;
@@ -960,6 +967,7 @@ export function PagedReaderView({
     onToggleChrome,
     onOpenParagraph,
     onBoundaryFeedback,
+    onUserTurn,
   });
   liveRef.current = {
     bookId,
@@ -985,6 +993,7 @@ export function PagedReaderView({
     onToggleChrome,
     onOpenParagraph,
     onBoundaryFeedback,
+    onUserTurn,
   };
 
   const translationX = useSharedValue(0);
@@ -1042,6 +1051,12 @@ export function PagedReaderView({
   const currentPageIndex = visibleSnapshot?.pageIndex;
   const hasNoVisibleSnapshot = visibleSnapshot === null;
   const isBusy = visibleSnapshot === null || turning || appState === 'background';
+
+  // 仅按「可见排版快照是否就绪」通知宿主，与测量 / 页高退行解耦：
+  // 正在排版…期间保持未就绪，就绪后才允许父级启动首次指引 3.5s 倒计时。
+  useEffect(() => {
+    onPagedReadyChange?.(!hasNoVisibleSnapshot);
+  }, [hasNoVisibleSnapshot, onPagedReadyChange]);
 
   const atBookStart = activeSlot === 0 && currentPageIndex === 0;
   const atBookEnd =
@@ -1231,6 +1246,8 @@ export function PagedReaderView({
           turnDirection: direction,
         });
         emitWithBookEndLayoutGate(next, chapter, reachedBookEnd);
+        // M04-R2：真实用户翻页成功（同章）才上报，测量重排绝不触发。
+        live.onUserTurn?.();
         return true;
       }
       // 跨章：清空当前快照，显示“正在排版…”占位，测完落到目标章 first / last 页。
@@ -1244,6 +1261,8 @@ export function PagedReaderView({
       applySnapshot(null);
       setActiveSlot(nextSlot);
       live.onChapterSlotChange(nextSlot);
+      // M04-R2：真实用户翻页成功（跨章）同样上报。
+      live.onUserTurn?.();
       return true;
     },
     [applySnapshot, commitBookEndAtBoundary, emitWithBookEndLayoutGate],

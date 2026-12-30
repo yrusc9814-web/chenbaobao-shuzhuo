@@ -42,14 +42,22 @@ export type CloudPacksStatus = 'unbound' | 'loading' | 'ready' | 'error';
 /** 详情页移除 / 删除预览：类型真源在 DB 服务（`../db/book-delete`）。 */
 export type { BookRemovalPreview } from '../db/book-delete';
 
-/** 详情页确认移除时的可选项：是否同时取消该书划线在书院的共享。 */
+/** 详情页确认移除时的可选项：是否同时取消该书划线在书院的共享，以及预览期望校验。 */
 export interface DeleteBookOptions {
   readonly unshareClubHighlights?: boolean;
+  /** 预览时的移除模式；传入则事务内比对，不匹配时返回 stale 且不改动正文 / 归档态。 */
+  readonly expectedMode?: 'permanent' | 'remove_local';
+  /** 预览时的离线找回资格；传入则事务内比对，不匹配时返回 stale。 */
+  readonly expectedCanRestoreBuiltinOffline?: boolean;
 }
 
 /** 详情页「移除 / 删除」二次确认后的结果。 */
 export interface DeleteBookResult {
   readonly deleted: boolean;
+  /** 实际被删行是否仍可纯离线找回（删除事务内重新校验；未删除时缺省）。 */
+  readonly canRestoreBuiltinOffline?: boolean;
+  /** 事务内发现书籍状态与预览期望不符，已中止且未改动正文 / 归档态。 */
+  readonly stale?: boolean;
 }
 
 /**

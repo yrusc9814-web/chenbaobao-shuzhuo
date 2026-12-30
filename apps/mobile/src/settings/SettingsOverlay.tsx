@@ -45,10 +45,16 @@ import { useEffectiveReducedMotion } from '../components/motion';
 import { layout, radii, SansText, SerifText, spacing, useTheme } from '../theme';
 import type { ThemeColors } from '../theme';
 import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
+import { getReaderPreferences, type ReaderFontFamily } from '../db/app-meta';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { readLocalSyncStatus } from '../db/today-store';
 import type { LocalSyncStatus } from '../db/today-store';
+import {
+  commitReaderFontSelection,
+  READER_FONT_OPTIONS,
+  type ReaderFontApplyResult,
+} from '../reader/reader-fonts';
 import {
   CLUB_LOGOUT_ALL_OPTION_LABEL,
   CLUB_LOGOUT_BUTTON_LABEL,
@@ -91,6 +97,7 @@ import {
 } from './reminder-service';
 import {
   APP_THEME_MODE_OPTIONS,
+  READER_FONT_AA_HINT,
   REMINDER_TIME_PRESETS,
   JOIN_NAME_MAX_CODE_POINTS,
   buildAiProviderChips,
@@ -102,6 +109,7 @@ import {
   describeClubSectionSummary,
   describeClubSyncStatusLine,
   describeAiSectionSummary,
+  describeReaderFontFamily,
   describeReminderSectionSummary,
   describeUnboundClubSyncLine,
   formatReminderTime,
@@ -134,6 +142,14 @@ export interface SettingsOverlayProps {
   readonly clubAdminVersion?: number;
   /** 新增（T-M5-UX3 round1）：打开时直达的区块；`'club'` 滚动到「书院与同步」。 */
   readonly initialSection?: SettingsInitialSection | null;
+  /** 设置页直切内置正文字体后回调宿主，热同步已打开的阅读器；原生加载明确失败可返回 `false`。 */
+  readonly onReaderFontFamilyChanged?: (
+    family: ReaderFontFamily,
+  ) =>
+    | void
+    | boolean
+    | ReaderFontApplyResult
+    | Promise<void | boolean | ReaderFontApplyResult>;
 }
 
 /** 取得本机驱动：已有单例直接用，否则触发一次初始化并等待结果。 */
@@ -283,6 +299,7 @@ export function SettingsOverlay({
   onClubStateChanged,
   clubAdminVersion,
   initialSection = null,
+  onReaderFontFamilyChanged,
 }: SettingsOverlayProps): ReactElement {
   const { colors, themeMode, setThemeMode } = useTheme();
   const styles = useMemo(() => getThemedStyles(colors), [colors]);
@@ -317,6 +334,16 @@ export function SettingsOverlay({
   const [reminderBusy, setReminderBusy] = useState(false);
 
   const [syncStatus, setSyncStatus] = useState<LocalSyncStatus | null>(null);
+  /** 当前阅读正文字体偏好（含 `custom:<uuid>` 自定义档位），仅用于直切 Chip 与诚实说明。 */
+  const [readerFontFamily, setReaderFontFamily] = useState<ReaderFontFamily>('system');
+  /** M05：正文字体偏好是否已完成首屏回填（未就绪前禁用 4 枚正文字体 Chip）。 */
+  const [readerFontHydrated, setReaderFontHydrated] = useState(false);
+  /** 最近一次确认成功的正文字体（保存 / 加载失败时回滚的基准）。 */
+  const confirmedReaderFontRef = useRef<ReaderFontFamily>('system');
+  /** 是否已确认 `confirmedReaderFontRef` 反映真实库值；初始读取失败时置 false，切字前按库重读兜底。 */
+  const readerFontConfirmedKnownRef = useRef(false);
+  /** 字体选择请求号：迟到的旧结果绝不覆盖新选择。 */
+  const readerFontRequestIdRef = useRef(0);
   const mountedRef = useRef(true);
   /**
    * N-06c / R-N01：首屏异步回填的「脏输入」保护（逐字段）。
@@ -449,6 +476,7 @@ export function SettingsOverlay({
       if (resolved === null) {
         if (mountedRef.current) {
           setAiHydrated(true);
+          setReaderFontHydrated(true);
         }
         return;
       }
@@ -483,6 +511,24 @@ export function SettingsOverlay({
         // M3.5-D / C-M06：无论成功 / 失败，读完才解锁保存键，绝不提前覆盖未编辑字段。
         if (mountedRef.current) {
           setAiHydrated(true);
+        }
+      }
+
+      try {
+        const readerPrefs = await getReaderPreferences(resolved);
+        if (mountedRef.current) {
+          confirmedReaderFontRef.current = readerPrefs.fontFamily;
+          readerFontConfirmedKnownRef.current = true;
+          setReaderFontFamily(readerPrefs.fontFamily);
+        }
+      } catch {
+        // 阅读字体偏好读失败：标记确认基准未知，绝不把默认 system 当作真实库值；
+        // 切字前会先按真实库重读兜底，不打断设置页。
+        readerFontConfirmedKnownRef.current = false;
+      } finally {
+        // M05：无论成功 / 失败，回填完成才解锁 4 枚正文字体 Chip，防未就绪点选丢保存。
+        if (mountedRef.current) {
+          setReaderFontHydrated(true);
         }
       }
 
@@ -566,6 +612,77 @@ export function SettingsOverlay({
   const handleClose = useCallback(() => {
     onClose();
   }, [onClose]);
+
+  /**
+   * 设置页直切内置正文字体（M05）：
+   * - 未就绪（驱动 / 回填未完成）直接忽略，Chip 也处于禁用态；
+   * - 递增请求号 → 串行落库 → 等待已打开阅读器原生加载结果；
+   * - 落库抛错或阅读器加载明确返回 false → 回滚设置页选中态与阅读器到
+   *   `confirmedReaderFontRef.current` 并弹温和提示；加载失败时同时把库回写为已确认值。
+   */
+  const handleSelectReaderFont = useCallback(
+    async (next: ReaderFontFamily): Promise<void> => {
+      if (driver === null || !driverReady || !readerFontHydrated) {
+        return;
+      }
+      const requestId = readerFontRequestIdRef.current + 1;
+      readerFontRequestIdRef.current = requestId;
+      setReaderFontFamily(next);
+      let confirmedFamily = confirmedReaderFontRef.current;
+      if (!readerFontConfirmedKnownRef.current) {
+        // M05-R2：初始读取失败时，切字前先按真实库重读兜底，避免把默认 system
+        // 误当作已确认基准在回滚时覆盖真实偏好。
+        try {
+          const latestPrefs = await getReaderPreferences(driver);
+          if (readerFontRequestIdRef.current !== requestId) {
+            return;
+          }
+          confirmedFamily = latestPrefs.fontFamily;
+          confirmedReaderFontRef.current = latestPrefs.fontFamily;
+          readerFontConfirmedKnownRef.current = true;
+        } catch {
+          if (readerFontRequestIdRef.current === requestId && mountedRef.current) {
+            // 补读仍失败：绝不能带着未确认的默认 system 进入提交与失败回滚。
+            setReaderFontFamily(confirmedReaderFontRef.current);
+            showPillToast({ message: '字体偏好暂时无法保存，稍后再试一次', kind: 'poke' });
+          }
+          return;
+        }
+      }
+      const result = await commitReaderFontSelection({
+        driver,
+        next,
+        confirmedFamily,
+        applyToReader: (family) => onReaderFontFamilyChanged?.(family),
+        // 只按请求代次隔离（不绑 mountedRef）：关设置页瞬间若真加载失败，仍能完整回滚库与阅读器。
+        // 重开设置页并选新字体或阅读器 Aa 切换会推进 driver 级代次，旧请求立即判定 superseded。
+        isCurrent: () => readerFontRequestIdRef.current === requestId,
+      });
+      if (
+        !mountedRef.current ||
+        readerFontRequestIdRef.current !== requestId ||
+        (!result.ok && result.reason === 'superseded')
+      ) {
+        return;
+      }
+      if (result.ok) {
+        confirmedReaderFontRef.current = result.fontFamily;
+        readerFontConfirmedKnownRef.current = true;
+        setReaderFontFamily(result.fontFamily);
+        return;
+      }
+      confirmedReaderFontRef.current = result.fontFamily;
+      setReaderFontFamily(result.fontFamily);
+      showPillToast({
+        message:
+          result.reason === 'load'
+            ? '这款字体暂时无法加载，稍后再试一次'
+            : '字体偏好暂时无法保存，稍后再试一次',
+        kind: 'poke',
+      });
+    },
+    [driver, driverReady, onReaderFontFamilyChanged, readerFontHydrated],
+  );
 
   const handleSaveAi = useCallback(async () => {
     if (driver === null || savingAi) {
@@ -1226,6 +1343,8 @@ export function SettingsOverlay({
   ]);
 
   const aiReady = driverReady && driver !== null && aiHydrated;
+  /** M05：驱动就绪且正文字体偏好已完成首屏回填，4 枚正文字体 Chip 才可点选。 */
+  const readerFontReady = driverReady && readerFontHydrated && driver !== null;
   const reminderReady = driverReady && driver !== null;
   const clubReady = driverReady && driver !== null;
   const clubBound = clubStatus !== null && clubStatus.hasToken && clubStatus.member !== null;
@@ -1726,6 +1845,39 @@ export function SettingsOverlay({
                   />
                 ))}
               </View>
+              <View style={styles.readerFontDivider}>
+                <Hairline />
+              </View>
+              <View style={styles.readerFontBlock}>
+                <SansText variant="meta" style={styles.statusLine}>
+                  阅读正文字体
+                </SansText>
+                {readerFontFamily.startsWith('custom:') ? (
+                  <SansText variant="caption" style={styles.readerFontCustomNotice}>
+                    {`${describeReaderFontFamily(readerFontFamily)}，不点选内置字体将保留原选择。`}
+                  </SansText>
+                ) : null}
+                <View style={styles.chipRow}>
+                  {READER_FONT_OPTIONS.map((option) => (
+                    <Chip
+                      key={option.id}
+                      surface="paper"
+                      label={option.label}
+                      selected={readerFontFamily === option.id}
+                      onPress={
+                        readerFontReady
+                          ? () => {
+                              void handleSelectReaderFont(option.id);
+                            }
+                          : undefined
+                      }
+                    />
+                  ))}
+                </View>
+                <SansText variant="caption" style={styles.readerFontHint}>
+                  {READER_FONT_AA_HINT}
+                </SansText>
+              </View>
             </View>
           </AccordionReveal>
         ) : null}
@@ -2184,6 +2336,20 @@ function createStyles(colors: ThemeColors) {
     columnGap: 8,
     rowGap: 8,
     marginTop: 10,
+  },
+  readerFontDivider: {
+    marginVertical: 14,
+  },
+  readerFontBlock: {
+    marginTop: 0,
+  },
+  readerFontCustomNotice: {
+    marginTop: 4,
+    color: colors.warning,
+  },
+  readerFontHint: {
+    marginTop: 8,
+    color: colors.ink3,
   },
   shiftRow: {
     flexDirection: 'row',

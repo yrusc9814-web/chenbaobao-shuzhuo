@@ -43,6 +43,9 @@ export const APP_META_KEYS = {
   readerFontFamily: 'reader_font_family',
   readerCustomFonts: 'reader_custom_fonts',
   readerTurnMode: 'reader_turn_mode',
+  // ---- 翻页阅读器首次操作指引（T-VAN-387-B2）----
+  // 值 '1' 表示已看过；缺失或脏值一律安全回落未看过。
+  readerPagedGuideSeen: 'reader_paged_guide_seen',
   // ---- AI 非敏感配置（VAN-243）----
   // 只存 provider / 基址 / 模型名；API Key 一律走 expo-secure-store，
   // 绝不进入 SQLite 任何表（见 `src/ai/ai-config-store.ts`）。
@@ -61,6 +64,10 @@ export const APP_META_KEYS = {
   // 只存「换一条」递增到的轮换序号（非负整数），与日期取模后确定性选出当前灵感；
   // 清空 / 非法值一律回落 0，绝不因为一条坏数据让今日页整页读不出来。
   todayInspirationRotation: 'today_inspiration_rotation',
+  // ---- 今日金句按日固定（T-VAN-387-B2）----
+  // 只存 `{ localDate, rotationIndex, bookId, inspirationId }` JSON：同一天同一轮换
+  // 序号内即使书库变动也稳定命中同一条金句；缺少 bookId 的旧格式安全回落 null。
+  todayInspirationPin: 'today_inspiration_pin',
   // ---- 每日学习提醒（VAN-247）----
   // 只存 `{ enabled, hour, minute, scheduledNotificationId }` 非敏感配置：
   // 零 API Key、零推送 token、零 FCM；通知权限本身仍由系统管理。
@@ -76,6 +83,14 @@ export const APP_META_KEYS = {
   // 保存成功后清除；读取失败 / 坏 JSON 一律当作没有草稿，绝不阻塞表单。
   pastedArticleDraft: 'pasted_article_draft',
 } as const;
+
+/** 今日金句按日固定记录（纯本机元数据，零 schema 迁移）。 */
+export interface TodayInspirationPin {
+  readonly localDate: string;
+  readonly rotationIndex: number;
+  readonly bookId: string;
+  readonly inspirationId: string;
+}
 
 /** 应用全局外观模式：浅色 / 深色 / 跟随系统。 */
 export type AppThemeMode = 'light' | 'dark' | 'system';
@@ -325,6 +340,73 @@ export async function clearDismissedDemoPackId(
   }
 }
 
+/** 读取今日金句按日固定记录；缺失、坏 JSON 或脏字段一律安全回落 null。 */
+export async function readTodayInspirationPin(
+  executor: SqliteTransactionExecutor,
+): Promise<TodayInspirationPin | null> {
+  const raw = await readAppMeta(executor, APP_META_KEYS.todayInspirationPin);
+  if (raw === null) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) {
+      return null;
+    }
+    const { localDate, rotationIndex, bookId, inspirationId } = parsed as Record<string, unknown>;
+    if (
+      typeof localDate !== 'string' ||
+      localDate.trim().length === 0 ||
+      typeof rotationIndex !== 'number' ||
+      !Number.isSafeInteger(rotationIndex) ||
+      rotationIndex < 0 ||
+      typeof bookId !== 'string' ||
+      bookId.trim().length === 0 ||
+      typeof inspirationId !== 'string' ||
+      inspirationId.trim().length === 0
+    ) {
+      return null;
+    }
+    return { localDate, rotationIndex, bookId, inspirationId };
+  } catch {
+    return null;
+  }
+}
+
+/** 写入今日金句按日固定记录（幂等 upsert；非法字段安全忽略，绝不写脏数据）。 */
+export async function writeTodayInspirationPin(
+  driver: SqliteDriver,
+  pin: TodayInspirationPin,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  if (
+    typeof pin.localDate !== 'string' ||
+    pin.localDate.trim().length === 0 ||
+    typeof pin.rotationIndex !== 'number' ||
+    !Number.isSafeInteger(pin.rotationIndex) ||
+    pin.rotationIndex < 0 ||
+    typeof pin.bookId !== 'string' ||
+    pin.bookId.trim().length === 0 ||
+    typeof pin.inspirationId !== 'string' ||
+    pin.inspirationId.trim().length === 0
+  ) {
+    return;
+  }
+  await driver.withTransaction(async (tx) => {
+    await writeAppMeta(
+      tx,
+      APP_META_KEYS.todayInspirationPin,
+      JSON.stringify({
+        localDate: pin.localDate,
+        rotationIndex: pin.rotationIndex,
+        bookId: pin.bookId,
+        inspirationId: pin.inspirationId,
+      }),
+      nowMs,
+    );
+  });
+}
+
 /**
  * 确保 `client_install_id` 存在并返回。
  *
@@ -360,6 +442,22 @@ export async function readSyncCursor(driver: SqliteDriver): Promise<number> {
     'SELECT last_server_seq FROM sync_cursor WHERE id = 1',
   );
   return row?.last_server_seq ?? 0;
+}
+
+/** 读取翻页阅读器首次操作指引是否已看过；缺失或非法值一律安全回退 false。 */
+export async function getReaderPagedGuideSeen(driver: SqliteDriver): Promise<boolean> {
+  const raw = await readAppMeta(driver, APP_META_KEYS.readerPagedGuideSeen);
+  return raw === '1';
+}
+
+/** 标记翻页阅读器首次操作指引已看过（幂等写入，纯 app_meta，零 schema 迁移）。 */
+export async function markReaderPagedGuideSeen(
+  driver: SqliteDriver,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  await driver.withTransaction(async (tx) => {
+    await writeAppMeta(tx, APP_META_KEYS.readerPagedGuideSeen, '1', nowMs);
+  });
 }
 
 /** 读取阅读器偏好，缺省或非法值回落默认档位。 */

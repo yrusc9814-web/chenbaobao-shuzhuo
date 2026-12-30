@@ -17,14 +17,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import {
+  Keyboard,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
+  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
-import { X } from 'lucide-react-native';
+import type { KeyboardEvent } from 'react-native';
+import { Search, X } from 'lucide-react-native';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, {
@@ -37,16 +40,37 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import { CheckRing, Hairline } from '../components';
+import { resolveRemainingKeyboardInset } from '../components/keyboard-avoid-logic';
 import { useEffectiveReducedMotion } from '../components/motion';
 import { radii, SansText, SerifText, useTheme, type ThemeColors } from '../theme';
 
 /** 选书抽屉的 props。 */
 export interface PracticeBookPickerDrawerProps {
   readonly visible: boolean;
-  readonly books: readonly { readonly bookId: string; readonly title: string }[];
+  readonly books: readonly {
+    readonly bookId: string;
+    readonly title: string;
+    readonly author?: string;
+  }[];
   readonly selectedBookId: string | null;
   readonly onSelect: (bookId: string | null) => void;
   readonly onClose: () => void;
+}
+
+/** 选书抽屉里的轻量书名 / 作者过滤。 */
+function filterPickerBooks<
+  T extends { readonly title: string; readonly author?: string },
+>(books: readonly T[], query: string): readonly T[] {
+  const trimmed = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (trimmed.length === 0) {
+    return books;
+  }
+  return books.filter((book) => {
+    if (book.title.toLowerCase().includes(trimmed)) {
+      return true;
+    }
+    return typeof book.author === 'string' && book.author.toLowerCase().includes(trimmed);
+  });
 }
 
 /**
@@ -68,9 +92,43 @@ export function PracticeBookPickerDrawer({
   const [modalVisible, setModalVisible] = useState(visible);
   // 每次打开递增：驱动阶梯行重新挂载，重放入场动画。
   const [openGeneration, setOpenGeneration] = useState(0);
+  const [query, setQuery] = useState('');
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  /** Modal 根视图实测高度：用于扣除 Android 原生已缩高的部分，避免双重键盘避让。 */
+  const [modalViewportHeight, setModalViewportHeight] = useState(0);
   const progress = useSharedValue(0);
   const visibleRef = useRef(visible);
   const wasVisibleRef = useRef(false);
+
+  // 关闭 / 重开时清空搜索词，避免下次打开残留过滤条件。
+  useEffect(() => {
+    setQuery('');
+  }, [visible]);
+
+  // 温和键盘避让：仅在 Modal 可见期间监听键盘高度；隐藏后立即清零并注销监听。
+  useEffect(() => {
+    if (!modalVisible) {
+      setKeyboardHeight((previous) => (previous === 0 ? previous : 0));
+      return undefined;
+    }
+    const handleShow = (event: KeyboardEvent): void => {
+      const height = event.endCoordinates?.height ?? 0;
+      setKeyboardHeight(Number.isFinite(height) && height > 0 ? Math.round(height) : 0);
+    };
+    const handleHide = (): void => {
+      setKeyboardHeight(0);
+    };
+    const showWill = Keyboard.addListener('keyboardWillShow', handleShow);
+    const showDid = Keyboard.addListener('keyboardDidShow', handleShow);
+    const hideWill = Keyboard.addListener('keyboardWillHide', handleHide);
+    const hideDid = Keyboard.addListener('keyboardDidHide', handleHide);
+    return () => {
+      showWill.remove();
+      showDid.remove();
+      hideWill.remove();
+      hideDid.remove();
+    };
+  }, [modalVisible]);
 
   /** 关闭动画自然结束后再卸载 Modal；若期间已重新打开则保持挂载。 */
   const finishClose = useCallback(() => {
@@ -140,7 +198,26 @@ export function PracticeBookPickerDrawer({
     transform: [{ scale: 0.96 + progress.value * 0.04 }],
   }));
 
-  const drawerMaxHeight = Math.round(windowHeight * 0.52);
+  const showSearch = books.length >= 6;
+  const trimmedQuery = query.trim();
+  const isFiltering = trimmedQuery.length > 0;
+  const filteredBooks = useMemo(
+    () => (showSearch ? filterPickerBooks(books, query) : books),
+    [books, query, showSearch],
+  );
+  // N05：扣除 Android Modal 原生已缩高的视口部分，只补剩余遮挡，绝不双重上移。
+  const remainingKeyboardInset = resolveRemainingKeyboardInset({
+    keyboardHeight,
+    windowHeight,
+    modalViewportHeight: modalViewportHeight > 0 ? modalViewportHeight : windowHeight,
+  });
+  const drawerMaxHeight = Math.max(
+    180,
+    Math.min(
+      Math.round(windowHeight * 0.52),
+      windowHeight - insets.top - insets.bottom - 32 - remainingKeyboardInset,
+    ),
+  );
 
   return (
     <Modal
@@ -159,6 +236,10 @@ export function PracticeBookPickerDrawer({
             paddingHorizontal: 16,
           },
         ]}
+        onLayout={(event) => {
+          const nextHeight = Math.round(event.nativeEvent.layout.height);
+          setModalViewportHeight((previous) => (previous === nextHeight ? previous : nextHeight));
+        }}
       >
         {/* 遮罩：按主题遮罩色淡入；点空白处关闭。 */}
         <Animated.View style={[StyleSheet.absoluteFill, styles.mask, maskStyle]}>
@@ -172,7 +253,11 @@ export function PracticeBookPickerDrawer({
 
         {/* 抽屉本体：纸面 + 细描边，圆角裁切，超出高度由内部 ScrollView 滚动。 */}
         <Animated.View
-          style={[styles.drawerCard, { maxHeight: drawerMaxHeight }, cardStyle]}
+          style={[
+            styles.drawerCard,
+            { maxHeight: drawerMaxHeight, marginBottom: remainingKeyboardInset },
+            cardStyle,
+          ]}
           onStartShouldSetResponder={blockBackgroundPress}
         >
           <View style={styles.drawerHeader}>
@@ -196,27 +281,71 @@ export function PracticeBookPickerDrawer({
           </View>
           <Hairline />
 
-          <ScrollView style={styles.list} showsVerticalScrollIndicator={false}>
+          {showSearch ? (
+            <View style={styles.searchRow}>
+              <Search size={16} strokeWidth={1.8} color={colors.ink3} />
+              <TextInput
+                value={query}
+                onChangeText={setQuery}
+                placeholder="搜索书名或作者"
+                placeholderTextColor={colors.ink3}
+                accessibilityLabel="搜索书名或作者"
+                autoCapitalize="none"
+                autoCorrect={false}
+                returnKeyType="search"
+                maxFontSizeMultiplier={1}
+                style={styles.searchInput}
+              />
+              {query.length > 0 ? (
+                <Pressable
+                  onPress={() => {
+                    setQuery('');
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="清空搜索"
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.searchClearKey, pressed ? styles.pressed : null]}
+                >
+                  <X size={16} strokeWidth={1.8} color={colors.ink3} />
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
+          <ScrollView
+            style={styles.list}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+          >
             <AnimatedBookRow
               key={`${openGeneration}-all-books`}
               index={0}
               title="全部藏书"
               selected={selectedBookId === null}
+              skipEntranceDelay={isFiltering}
               onPick={() => {
                 handlePick(null);
               }}
             />
-            {books.map((book, index) => (
-              <AnimatedBookRow
-                key={`${openGeneration}-${book.bookId}`}
-                index={index + 1}
-                title={book.title}
-                selected={selectedBookId === book.bookId}
-                onPick={() => {
-                  handlePick(book.bookId);
-                }}
-              />
-            ))}
+            {isFiltering && filteredBooks.length === 0 ? (
+              <SansText variant="meta" style={styles.searchEmpty}>
+                没有找到匹配的藏书，换个书名或作者试试
+              </SansText>
+            ) : (
+              filteredBooks.map((book, index) => (
+                <AnimatedBookRow
+                  key={`${openGeneration}-${book.bookId}`}
+                  index={index + 1}
+                  title={book.title}
+                  author={book.author}
+                  selected={selectedBookId === book.bookId}
+                  skipEntranceDelay={isFiltering}
+                  onPick={() => {
+                    handlePick(book.bookId);
+                  }}
+                />
+              ))
+            )}
           </ScrollView>
         </Animated.View>
       </View>
@@ -228,21 +357,25 @@ export function PracticeBookPickerDrawer({
 function AnimatedBookRow({
   index,
   title,
+  author,
   selected,
+  skipEntranceDelay = false,
   onPick,
 }: {
   readonly index: number;
   readonly title: string;
+  readonly author?: string;
   readonly selected: boolean;
+  readonly skipEntranceDelay?: boolean;
   readonly onPick: () => void;
 }): ReactElement {
   const { colors } = useTheme();
   const styles = useMemo(() => getThemedStyles(colors), [colors]);
   const reduceMotion = useEffectiveReducedMotion();
-  const rowProgress = useSharedValue(reduceMotion ? 1 : 0);
+  const rowProgress = useSharedValue(reduceMotion || skipEntranceDelay ? 1 : 0);
 
   useEffect(() => {
-    if (reduceMotion) {
+    if (reduceMotion || skipEntranceDelay) {
       rowProgress.value = 1;
       return;
     }
@@ -250,7 +383,7 @@ function AnimatedBookRow({
       Math.min(index, 7) * 28,
       withTiming(1, { duration: 170, easing: Easing.out(Easing.cubic) }),
     );
-  }, [index, reduceMotion, rowProgress]);
+  }, [index, reduceMotion, rowProgress, skipEntranceDelay]);
 
   const rowStyle = useAnimatedStyle(() => ({
     opacity: rowProgress.value,
@@ -262,6 +395,8 @@ function AnimatedBookRow({
     onPick();
   }, [onPick]);
 
+  const trimmedAuthor = typeof author === 'string' ? author.trim() : '';
+
   return (
     <Animated.View style={rowStyle}>
       {index > 0 ? <Hairline /> : null}
@@ -269,21 +404,35 @@ function AnimatedBookRow({
         onPress={handlePress}
         accessibilityRole="button"
         accessibilityState={{ selected }}
-        accessibilityLabel={title}
+        accessibilityLabel={
+          trimmedAuthor.length > 0 ? `${title} · ${trimmedAuthor}` : title
+        }
         style={({ pressed }) => [
           styles.row,
           selected ? styles.rowSelected : null,
           pressed ? styles.pressed : null,
         ]}
       >
-        <SerifText
-          variant="name"
-          numberOfLines={1}
-          ellipsizeMode="tail"
-          style={[styles.rowTitle, selected ? styles.rowTitleSelected : null]}
-        >
-          {title}
-        </SerifText>
+        <View style={styles.rowBody}>
+          <SerifText
+            variant="name"
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={[styles.rowTitle, selected ? styles.rowTitleSelected : null]}
+          >
+            {title}
+          </SerifText>
+          {trimmedAuthor.length > 0 ? (
+            <SansText
+              variant="caption"
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={styles.rowAuthor}
+            >
+              {trimmedAuthor}
+            </SansText>
+          ) : null}
+        </View>
         {selected ? (
           <CheckRing checked accessibilityLabel="已选中" />
         ) : (
@@ -342,6 +491,37 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   list: {
     flexShrink: 1,
   },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
+    minHeight: 48,
+    marginHorizontal: 12,
+    marginTop: 10,
+    marginBottom: 4,
+    paddingLeft: 12,
+    borderRadius: radii.full,
+    backgroundColor: colors.wash,
+  },
+  searchInput: {
+    flex: 1,
+    minHeight: 48,
+    paddingVertical: 0,
+    fontSize: 14,
+    lineHeight: 19,
+    color: colors.ink,
+  },
+  searchClearKey: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchEmpty: {
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+    color: colors.ink3,
+  },
   row: {
     minHeight: 52,
     paddingHorizontal: 18,
@@ -353,12 +533,20 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   rowSelected: {
     backgroundColor: colors.wash,
   },
-  rowTitle: {
+  rowBody: {
     flex: 1,
+    minWidth: 0,
+    paddingVertical: 6,
+  },
+  rowTitle: {
     color: colors.ink2,
   },
   rowTitleSelected: {
     color: colors.ink,
+  },
+  rowAuthor: {
+    marginTop: 2,
+    color: colors.ink3,
   },
   checkPlaceholder: {
     width: 24,

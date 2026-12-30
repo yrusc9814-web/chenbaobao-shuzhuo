@@ -70,6 +70,8 @@ export interface RemainingDemoSeedOptions {
   readonly yieldDelayMs?: number;
   /** 取消信号（驱动关闭或测试清理时立即中止，绝不往已关连接写数据）。 */
   readonly signal?: AbortSignal;
+  /** 确认需要真正开始补种时回调（已通过「已完成」快速返回检查之后才调用）。 */
+  readonly onStarted?: () => void;
   /** 分批进度回调（每 4 本及全部完成时触发，供书房/今日页无感实时刷新）。 */
   readonly onBatchCommitted?: (progress: {
     readonly seededSoFar: number;
@@ -90,6 +92,10 @@ export interface RemainingDemoSeedSnapshot {
 /** 已移除（不可见）的内置示范书条目。 */
 export interface DismissedBuiltinDemoPack {
   readonly packId: DemoBookPackId;
+  /** 书名（来自静态目录，供按本勾选找回展示）。 */
+  readonly title: string;
+  /** 作者（来自静态目录，供按本勾选找回展示）。 */
+  readonly author: string;
   readonly expectedPackVersion: number;
 }
 
@@ -122,6 +128,22 @@ function parsePositiveIntMs(raw: string | null): number | null {
 }
 
 /**
+ * 解析 `v<n>` 形式的目录种子版本号；非法 / 缺失返回 null。
+ * 用于比较已存版本是否 >= 当前目录版本（高版本老设备绝不降级覆写）。
+ */
+export function parseDemoBookSeedVersion(raw: string | null): number | null {
+  if (raw === null) {
+    return null;
+  }
+  const match = /^v(\d+)$/.exec(raw.trim());
+  if (match === null) {
+    return null;
+  }
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
  * 执行冷启引导（Phase 1：同步极速关键路径）。
  *
  * 只加载目录第 0 本《关键对话》；其余 20 本交给 Phase 2 后台分片入库。
@@ -136,7 +158,13 @@ export async function bootstrapLocalDatabase(driver: SqliteDriver): Promise<Boot
   let seededBookCount = 0;
   let seedRan = false;
   const seedVersion = await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion);
-  if (seedVersion !== DEMO_BOOK_SEED_VERSION) {
+  const storedSeedVersion = parseDemoBookSeedVersion(seedVersion);
+  const currentSeedVersion = parseDemoBookSeedVersion(DEMO_BOOK_SEED_VERSION);
+  if (
+    storedSeedVersion === null ||
+    currentSeedVersion === null ||
+    storedSeedVersion < currentSeedVersion
+  ) {
     seedRan = true;
     const baseSeedMs = Date.now();
     await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs, String(baseSeedMs), baseSeedMs);
@@ -267,8 +295,15 @@ export async function seedRemainingDemoBooks(
   const startedAt = Date.now();
 
   const catalogVersion = await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion);
-  if (catalogVersion === DEMO_BOOK_SEED_VERSION) {
-    // 幂等快速路径：不读任何 JSON，也不做任何 DB 写入。
+  const storedVersion = parseDemoBookSeedVersion(catalogVersion);
+  const currentVersion = parseDemoBookSeedVersion(DEMO_BOOK_SEED_VERSION);
+  if (
+    storedVersion !== null &&
+    currentVersion !== null &&
+    storedVersion >= currentVersion
+  ) {
+    // N03-R2 幂等快速路径：已存版本 >= 当前目录版本（含未来高版本）时直接返回，
+    // 不读任何 JSON、不做任何 DB 写入、不触发 onStarted，也绝不降级覆写版本号。
     return {
       alreadyComplete: true,
       seededBookCount: 0,
@@ -277,18 +312,18 @@ export async function seedRemainingDemoBooks(
     };
   }
 
-  const baseSeedRaw = await readAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs);
-  let baseSeedMs = parsePositiveIntMs(baseSeedRaw);
-  if (baseSeedMs === null) {
-    baseSeedMs = Date.now();
-    await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs, String(baseSeedMs), baseSeedMs);
+  // 确认确实需要补种后才通知启动（老设备已完成补种绝不闪现进度条）。
+  try {
+    options.onStarted?.();
+  } catch {
+    // 进度回调异常绝不中断后台种子。
   }
-
-  const dismissedPackIds = await readDismissedDemoPackIds(driver);
-  const existingMap = await readExistingPackBookMap(driver);
 
   let seededBookCount = 0;
   let skippedCount = 0;
+  let lastNotifiedCount = 0;
+  let lastProcessedIndex = -1;
+  let failed = false;
 
   const notifyBatch = (progress: {
     readonly seededSoFar: number;
@@ -296,6 +331,7 @@ export async function seedRemainingDemoBooks(
     readonly totalCatalogCount: number;
     readonly done: boolean;
   }): void => {
+    lastNotifiedCount = Math.max(lastNotifiedCount, progress.seededSoFar);
     try {
       options.onBatchCommitted?.(progress);
     } catch {
@@ -309,9 +345,86 @@ export async function seedRemainingDemoBooks(
     }
   };
 
-  for (let index = 0; index < DEMO_BOOK_CATALOG.length; index += 1) {
+  try {
+    const baseSeedRaw = await readAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs);
+    let baseSeedMs = parsePositiveIntMs(baseSeedRaw);
+    if (baseSeedMs === null) {
+      baseSeedMs = Date.now();
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs, String(baseSeedMs), baseSeedMs);
+    }
+
+    const dismissedPackIds = await readDismissedDemoPackIds(driver);
+    const existingMap = await readExistingPackBookMap(driver);
+
+    for (let index = 0; index < DEMO_BOOK_CATALOG.length; index += 1) {
+      if (options.signal?.aborted === true) {
+        // 中途取消：不写 catalog 版本，下次冷启断点续装。
+        return {
+          alreadyComplete: false,
+          seededBookCount,
+          skippedCount,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+        };
+      }
+      const entry = DEMO_BOOK_CATALOG[index];
+      if (entry === undefined) {
+        throw new Error(`DEMO_BOOK_CATALOG 缺少 index ${index} 的目录项`);
+      }
+      if (dismissedPackIds.has(entry.packId)) {
+        skippedCount += 1;
+        await yieldToLoop();
+        continue;
+      }
+      const existing = existingMap.get(entry.packId);
+      if (existing !== undefined) {
+        if (existing.source_type !== 'demo_pack') {
+          // 绝不覆盖用户自导书。
+          skippedCount += 1;
+          await yieldToLoop();
+          continue;
+        }
+        if (existing.archived === 1) {
+          // 已归档行（含用户移除后未实时同步 dismissed 的场景）：跳过且不 load。
+          // 真正的资格守卫由事务内 `builtinWriteMode: 'auto_seed'` 最终裁决。
+          skippedCount += 1;
+          await yieldToLoop();
+          continue;
+        }
+        if (
+          existing.pack_version !== null &&
+          existing.pack_version >= entry.expectedPackVersion
+        ) {
+          // 活跃行版本已达标：跳过且不调用 load()，避免重复解析 / 哈希计算。
+          skippedCount += 1;
+          await yieldToLoop();
+          continue;
+        }
+      }
+
+      const rawPack = entry.load();
+      const result = await upsertBookPack(driver, rawPack, {
+        sourceType: 'demo_pack',
+        builtinWriteMode: 'auto_seed',
+        preserveNewerUpdatedAtMs: true,
+        nowMs: baseSeedMs - index * 1000,
+      });
+      if (result.action !== 'unchanged') {
+        seededBookCount += 1;
+        lastProcessedIndex = index;
+        // 全新安装 20 本恰好触发 4 次中途通知（4/8/12/16）+ 1 次最终 done:true。
+        if (seededBookCount % 4 === 0 && index < DEMO_BOOK_CATALOG.length - 1) {
+          notifyBatch({
+            seededSoFar: seededBookCount,
+            completedIndex: index,
+            totalCatalogCount: DEMO_BOOK_CATALOG.length,
+            done: false,
+          });
+        }
+      }
+      await yieldToLoop();
+    }
+
     if (options.signal?.aborted === true) {
-      // 中途取消：不写 catalog 版本，下次冷启断点续装。
       return {
         alreadyComplete: false,
         seededBookCount,
@@ -319,80 +432,30 @@ export async function seedRemainingDemoBooks(
         elapsedMs: Math.max(0, Date.now() - startedAt),
       };
     }
-    const entry = DEMO_BOOK_CATALOG[index];
-    if (entry === undefined) {
-      throw new Error(`DEMO_BOOK_CATALOG 缺少 index ${index} 的目录项`);
-    }
-    if (dismissedPackIds.has(entry.packId)) {
-      skippedCount += 1;
-      await yieldToLoop();
-      continue;
-    }
-    const existing = existingMap.get(entry.packId);
-    if (existing !== undefined) {
-      if (existing.source_type !== 'demo_pack') {
-        // 绝不覆盖用户自导书。
-        skippedCount += 1;
-        await yieldToLoop();
-        continue;
-      }
-      if (existing.archived === 1) {
-        // 已归档行（含用户移除后未实时同步 dismissed 的场景）：跳过且不 load。
-        // 真正的资格守卫由事务内 `builtinWriteMode: 'auto_seed'` 最终裁决。
-        skippedCount += 1;
-        await yieldToLoop();
-        continue;
-      }
-      if (
-        existing.pack_version !== null &&
-        existing.pack_version >= entry.expectedPackVersion
-      ) {
-        // 活跃行版本已达标：跳过且不调用 load()，避免重复解析 / 哈希计算。
-        skippedCount += 1;
-        await yieldToLoop();
-        continue;
-      }
-    }
 
-    const rawPack = entry.load();
-    const result = await upsertBookPack(driver, rawPack, {
-      sourceType: 'demo_pack',
-      builtinWriteMode: 'auto_seed',
-      preserveNewerUpdatedAtMs: true,
-      nowMs: baseSeedMs - index * 1000,
-    });
-    if (result.action !== 'unchanged') {
-      seededBookCount += 1;
-      // 全新安装 20 本恰好触发 4 次中途通知（4/8/12/16）+ 1 次最终 done:true。
-      if (seededBookCount % 4 === 0 && index < DEMO_BOOK_CATALOG.length - 1) {
-        notifyBatch({
-          seededSoFar: seededBookCount,
-          completedIndex: index,
-          totalCatalogCount: DEMO_BOOK_CATALOG.length,
-          done: false,
-        });
-      }
+    await writeAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion, DEMO_BOOK_SEED_VERSION, Date.now());
+    if (seededBookCount > 0) {
+      notifyBatch({
+        seededSoFar: seededBookCount,
+        completedIndex: DEMO_BOOK_CATALOG.length - 1,
+        totalCatalogCount: DEMO_BOOK_CATALOG.length,
+        done: true,
+      });
     }
-    await yieldToLoop();
-  }
-
-  if (options.signal?.aborted === true) {
-    return {
-      alreadyComplete: false,
-      seededBookCount,
-      skippedCount,
-      elapsedMs: Math.max(0, Date.now() - startedAt),
-    };
-  }
-
-  await writeAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion, DEMO_BOOK_SEED_VERSION, Date.now());
-  if (seededBookCount > 0) {
-    notifyBatch({
-      seededSoFar: seededBookCount,
-      completedIndex: DEMO_BOOK_CATALOG.length - 1,
-      totalCatalogCount: DEMO_BOOK_CATALOG.length,
-      done: true,
-    });
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (failed && seededBookCount > 0 && lastNotifiedCount < seededBookCount) {
+      // N03-R2：异常中止且本轮已入库但本批次尚未触发通知时补发一次批次回调，
+      // 确保已入库书目不漏刷书架（不写 catalog 版本，下次冷启仍可断点续装）。
+      notifyBatch({
+        seededSoFar: seededBookCount,
+        completedIndex: Math.max(0, lastProcessedIndex),
+        totalCatalogCount: DEMO_BOOK_CATALOG.length,
+        done: false,
+      });
+    }
   }
   return {
     alreadyComplete: false,
@@ -469,6 +532,8 @@ export async function listDismissedBuiltinDemoPacks(
     if (dismissedPackIds.has(catalogEntry.packId) || hasResumableArchivedDemo) {
       result.push({
         packId: catalogEntry.packId,
+        title: catalogEntry.title,
+        author: catalogEntry.author,
         expectedPackVersion: catalogEntry.expectedPackVersion,
       });
     }

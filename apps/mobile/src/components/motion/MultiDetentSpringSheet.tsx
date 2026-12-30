@@ -51,6 +51,10 @@ import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
 import { layout, radii, SansText, SerifText, useTheme } from '../../theme';
 import type { ThemeColors } from '../../theme';
 import { Chip, GlyphTile, KeyCapsule, QuietCapsule, RoundKey, StateRow } from '../primitives';
+import {
+  DismissedBuiltinBooksCard,
+  type DismissedBuiltinBookItem,
+} from '../DismissedBuiltinBooksCard';
 import { CheckinVisibilityToggle, useCheckinOnlyMe } from '../CheckinVisibilityToggle';
 import { showPillToast } from './DynamicPillToast';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
@@ -64,6 +68,8 @@ import {
   PASTE_ERROR_COPY,
   resolveAutoGrowHeight,
   resolveKeyboardBottomPadding,
+  shouldAdvanceSheetSession,
+  shouldAutoCloseSheetAfterRestore,
   type PasteSubmitOutcome,
 } from './sheet-guards';
 import type { CheckinShareChoice } from '../../library/checkin-visibility';
@@ -168,12 +174,14 @@ export interface MultiDetentSpringSheetProps {
   readonly onBindPendingPackTo?: (bookId: string) => void;
   /** 放弃这次绑定选择。 */
   readonly onDismissPendingBinding?: () => void;
-  /** 本机已移除、可离线恢复的内置示范书数量（>0 才显示恢复入口）。 */
+  /** 本机已移除、可离线恢复的内置书数量（>0 才显示恢复入口）。 */
   readonly dismissedBuiltinPackCount?: number;
-  /** 是否正在恢复内置示范书。 */
+  /** 可勾选找回的已收起内置书清单（至少 2 本时支持按本勾选）。 */
+  readonly dismissedBuiltinPacks?: readonly DismissedBuiltinBookItem[];
+  /** 是否正在恢复内置书。 */
   readonly restoringBuiltinPacks?: boolean;
-  /** 点击离线一键恢复已移除内置书。 */
-  readonly onRestoreDismissedBuiltinPacks?: () => void;
+  /** 点击离线一键恢复已移除内置书（可只恢复指定的部分书包）。 */
+  readonly onRestoreDismissedBuiltinPacks?: (packIds?: readonly string[]) => void;
   readonly onSheetIndexChange?: (index: number) => void;
   readonly style?: StyleProp<ViewStyle>;
 }
@@ -320,6 +328,7 @@ export const MultiDetentSpringSheet = forwardRef<
     onBindPendingPackTo,
     onDismissPendingBinding,
     dismissedBuiltinPackCount,
+    dismissedBuiltinPacks,
     restoringBuiltinPacks,
     onRestoreDismissedBuiltinPacks,
     onSheetIndexChange,
@@ -333,7 +342,14 @@ export const MultiDetentSpringSheet = forwardRef<
   const insets = useSafeAreaInsets();
   const sheetRef = useRef<BottomSheetRef>(null);
   const [sheetIndex, setSheetIndex] = useState(-1);
+  /** N02：抽屉会话代次——关闭或重新打开时递增，用于复位找回卡片的展开 / 勾选态。 */
+  const [sheetSessionId, setSheetSessionId] = useState(0);
+  /** 本次恢复是否由抽屉内触发（从书房底部触发时必须为 false）。 */
+  const restoreFromSheetRef = useRef(false);
+  /** 发起恢复时的会话代次：只有同一会话仍打开且全部找回才允许自动收起。 */
+  const restoreSheetSessionRef = useRef<number | null>(null);
   const [mode, setMode] = useState<SheetComposeMode>('checkin');
+  const isCheckin = mode === 'checkin';
   /** 档位快捷 Chip 收在「更多选项」里，默认折叠。 */
   const [detentOptionsOpen, setDetentOptionsOpen] = useState(false);
   /** 导入列表里的「高级导入」（题包 .glint.json）默认折叠。 */
@@ -474,13 +490,20 @@ export const MultiDetentSpringSheet = forwardRef<
 
   const handleChange = useCallback(
     (index: number) => {
+      // N02：关闭或从关闭态重新打开时递增会话代次，复位找回卡片的展开 / 勾选态。
+      if (shouldAdvanceSheetSession(sheetIndex, index)) {
+        setSheetSessionId((previous) => previous + 1);
+      }
       setSheetIndex(index);
       onSheetIndexChange?.(index);
       if (index < 0) {
         resetPasteFormAfterClose();
+        // 关闭后立即失效旧恢复来源，防止跨会话误触发自动收起。
+        restoreFromSheetRef.current = false;
+        restoreSheetSessionRef.current = null;
       }
     },
-    [onSheetIndexChange, resetPasteFormAfterClose],
+    [onSheetIndexChange, resetPasteFormAfterClose, sheetIndex],
   );
 
   const close = useCallback(() => {
@@ -570,6 +593,59 @@ export const MultiDetentSpringSheet = forwardRef<
     });
     return () => subscription.remove();
   }, [close, sheetIndex]);
+
+  const wasRestoringBuiltinPacksRef = useRef(false);
+  const handleRestoreFromSheet = useCallback(
+    (packIds?: readonly string[]) => {
+      if (restoringBuiltinPacks === true || onRestoreDismissedBuiltinPacks === undefined) {
+        return;
+      }
+      restoreFromSheetRef.current = true;
+      restoreSheetSessionRef.current = sheetSessionId;
+      onRestoreDismissedBuiltinPacks(packIds);
+    },
+    [onRestoreDismissedBuiltinPacks, restoringBuiltinPacks, sheetSessionId],
+  );
+  // N02 条件化自动收起：恢复从 true 变为 false 时，只有抽屉内触发、同一会话仍打开且停在
+  // 导入列表、并且全部找回才关闭；跨会话 / 其它情况一律保持抽屉原样。
+  useEffect(() => {
+    const restoring = restoringBuiltinPacks === true;
+    const wasRestoring = wasRestoringBuiltinPacksRef.current;
+    wasRestoringBuiltinPacksRef.current = restoring;
+    if (restoring) {
+      return;
+    }
+    if (!wasRestoring) {
+      restoreFromSheetRef.current = false;
+      restoreSheetSessionRef.current = null;
+      return;
+    }
+    const triggeredFromSheet = restoreFromSheetRef.current;
+    const restoreSessionId = restoreSheetSessionRef.current;
+    restoreFromSheetRef.current = false;
+    restoreSheetSessionRef.current = null;
+    if (
+      shouldAutoCloseSheetAfterRestore({
+        triggeredFromSheet,
+        restoreSessionId,
+        sheetSessionId,
+        sheetIndex,
+        isCheckin,
+        pasteOpen,
+        dismissedBuiltinPackCount: dismissedBuiltinPackCount ?? 0,
+      })
+    ) {
+      close();
+    }
+  }, [
+    close,
+    dismissedBuiltinPackCount,
+    isCheckin,
+    pasteOpen,
+    restoringBuiltinPacks,
+    sheetIndex,
+    sheetSessionId,
+  ]);
 
   /** 切换内容模式：当前档位低于 62% 时抬到 index 1。 */
   const switchMode = useCallback(
@@ -782,7 +858,6 @@ export const MultiDetentSpringSheet = forwardRef<
     [colors.scrim],
   );
 
-  const isCheckin = mode === 'checkin';
   const checkinEmpty = note.trim().length === 0;
   const showProgress = importJob !== null && importJob !== undefined;
   const showBinding = pendingBinding !== null && pendingBinding !== undefined;
@@ -1036,6 +1111,22 @@ export const MultiDetentSpringSheet = forwardRef<
             </View>
           ) : (
             <View style={{ marginTop: 6 }}>
+              {(dismissedBuiltinPackCount ?? 0) > 0 ? (
+                <View style={{ marginBottom: 10 }}>
+                  <DismissedBuiltinBooksCard
+                    key={sheetSessionId}
+                    count={dismissedBuiltinPackCount ?? 0}
+                    restoring={restoringBuiltinPacks === true}
+                    onRestore={handleRestoreFromSheet}
+                    items={dismissedBuiltinPacks}
+                    onExpandChange={(expanded) => {
+                      if (expanded) {
+                        sheetRef.current?.snapToIndex(DETENT_INDEX_FULL);
+                      }
+                    }}
+                  />
+                </View>
+              ) : null}
               {IMPORT_ITEMS.map((item, i) => {
                 const IconGlyph = item.icon;
                 return (
@@ -1078,26 +1169,6 @@ export const MultiDetentSpringSheet = forwardRef<
                     );
                   })
                 : null}
-              {(dismissedBuiltinPackCount ?? 0) > 0 ? (
-                <View style={{ marginTop: 10 }}>
-                  <StateRow
-                    title="恢复已移除的内置书包"
-                    meta={`可离线恢复 ${dismissedBuiltinPackCount} 本内置书`}
-                    leading={
-                      <GlyphTile icon={BookOpen} accessibilityLabel="恢复已移除的内置书包" />
-                    }
-                    showDivider={false}
-                    onPress={
-                      restoringBuiltinPacks ? undefined : onRestoreDismissedBuiltinPacks
-                    }
-                    trailing={
-                      <SansText variant="caption" style={{ color: colors.ink3 }}>
-                        {restoringBuiltinPacks ? '恢复中…' : '离线恢复'}
-                      </SansText>
-                    }
-                  />
-                </View>
-              ) : null}
             </View>
           )}
         </BottomSheetScrollView>

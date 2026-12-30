@@ -30,6 +30,7 @@ import {
 } from '@glint/core';
 import type { DailyScoreEvent, PosterHue, PosterMotif, SyncOrderedRecord } from '@glint/core';
 
+import { readTodayInspirationPin } from './app-meta';
 import type { SqliteDriver } from './driver';
 import {
   isAnchoredHighlight,
@@ -38,7 +39,7 @@ import {
   type HighlightNoteRecord,
 } from './highlight-store';
 import { countPendingSyncOutbox } from './outbox';
-import { listLibraryBooks } from './library-store';
+import { listLibraryBooks, type LibraryBookSummary } from './library-store';
 import { listReviewQueue } from './practice-store';
 
 /** 今日沉浸阅读目标：读满 3 分钟自动打勾。 */
@@ -192,6 +193,18 @@ export type TodayFavoriteOutcome =
 /* ------------------------------------------------------------------ */
 /* 纯工具                                                              */
 /* ------------------------------------------------------------------ */
+
+/**
+ * 是否为真正「在读」的藏书（首页在读口径与书房最近在读共用单一真源）：
+ * 必须有正文（`chapterCount > 0`）且阅读进度在 `0 < progress < 1` 之间；
+ * 无正文纯题包即使答对部分题目产生了进度兜底，也不计入在读。
+ */
+export function isReadingLibraryBook(book: {
+  readonly chapterCount: number;
+  readonly progress: number;
+}): boolean {
+  return book.chapterCount > 0 && book.progress > 0 && book.progress < 1;
+}
 
 /** `YYYY-MM-DD` → 1970-01-01 起的天数（纯整数计算，不依赖本机时区）。 */
 export function daysSinceEpoch(localDate: string): number {
@@ -718,8 +731,10 @@ interface ResumeRow {
  * 3. 章节标题按 `resume_chapter_index` 精确命中；稀疏章号 / 旧章归档时优雅
  *    回退到该书第一章活跃章节。
  */
-async function buildRecommendation(driver: SqliteDriver): Promise<TodayRecommendation | null> {
-  const books = await listLibraryBooks(driver);
+async function buildRecommendation(
+  driver: SqliteDriver,
+  books: readonly LibraryBookSummary[],
+): Promise<TodayRecommendation | null> {
   const readableBooks = books.filter((book) => book.chapterCount > 0);
   if (readableBooks.length === 0) {
     return null;
@@ -731,9 +746,7 @@ async function buildRecommendation(driver: SqliteDriver): Promise<TodayRecommend
   for (const row of progressRows) {
     progressByBook.set(row.book_id, row);
   }
-  const inProgressCandidates = readableBooks.filter(
-    (book) => book.progress > 0 && book.progress < 1,
-  );
+  const inProgressCandidates = readableBooks.filter(isReadingLibraryBook);
   // 最近真实阅读时间：缺进度行按 0（排最后）；`sort` 稳定，同毫秒保持原顺序。
   const sortedInProgress = [...inProgressCandidates].sort((a, b) => {
     const aMs = progressByBook.get(a.id)?.updated_at_ms;
@@ -846,20 +859,41 @@ export async function readTodaySnapshot(
   const cumulative = await readCumulativeStats(driver);
 
   const books = await listLibraryBooks(driver);
-  const readingBookCount = books.filter((book) => book.progress > 0 && book.progress < 1).length;
+  const readingBookCount = books.filter(isReadingLibraryBook).length;
 
   const pool = await readInspirationPool(driver);
   let inspiration: TodayInspirationView | null = null;
   if (pool.length > 0) {
     const index =
       (((daysSinceEpoch(asOfLocalDate) + rotationIndex) % pool.length) + pool.length) % pool.length;
-    const picked = pool[index];
+    const pin = await readTodayInspirationPin(driver);
+    let picked: InspirationRow | undefined;
+    if (pin !== null && pin.localDate === asOfLocalDate) {
+      if (pin.rotationIndex === rotationIndex) {
+        // 同日同轮换下标：优先命中固定记录（书名 + 灵感 id 双键匹配，绝不串句）。
+        picked = pool.find((row) => row.book_id === pin.bookId && row.id === pin.inspirationId);
+      } else if (pool.length > 1) {
+        // 「换一条」后取模落点可能与固定记录撞车（如金句池扩容后余数相同）：
+        // 若候选与固定项相同，顺延一条，绝不原地不动。
+        const candidate = pool[index];
+        if (
+          candidate !== undefined &&
+          candidate.book_id === pin.bookId &&
+          candidate.id === pin.inspirationId
+        ) {
+          picked = pool[(index + 1) % pool.length];
+        }
+      }
+    }
+    if (picked === undefined) {
+      picked = pool[index];
+    }
     if (picked !== undefined) {
       inspiration = await buildInspiration(driver, picked, rotationIndex, pool.length);
     }
   }
 
-  const recommendation = await buildRecommendation(driver);
+  const recommendation = await buildRecommendation(driver, books);
 
   const activeSeconds = await readTodayReadingSeconds(driver, asOfLocalDate);
   const practiceRow = await readTodayPractice(driver, asOfLocalDate);

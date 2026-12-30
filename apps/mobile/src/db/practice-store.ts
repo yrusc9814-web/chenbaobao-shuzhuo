@@ -376,6 +376,8 @@ export interface PracticeCardListOptions {
 export interface PracticeScopeBook {
   readonly bookId: string;
   readonly title: string;
+  /** 作者（选书抽屉按书名 / 作者搜索用）。 */
+  readonly author: string;
   readonly cardCount: number;
   readonly questionCount: number;
   /** 活跃对练剧本数（VAN-246）：只算 `roleplay_scenarios`，知识卡兜底不计数。 */
@@ -394,12 +396,13 @@ export async function listPracticeScopeBooks(
   const rows = await driver.getAll<{
     id: string;
     title: string;
+    author: string;
     updated_at_ms: number;
     card_count: number;
     question_count: number;
     scenario_count: number;
   }>(
-    `SELECT b.id, b.title, b.updated_at_ms,
+    `SELECT b.id, b.title, b.author, b.updated_at_ms,
             (SELECT COUNT(*) FROM knowledge_cards kc
               WHERE kc.book_id = b.id AND kc.archived = 0) AS card_count,
             (SELECT COUNT(*) FROM questions q
@@ -423,6 +426,7 @@ export async function listPracticeScopeBooks(
     books.push({
       bookId: row.id,
       title: row.title,
+      author: row.author,
       cardCount,
       questionCount,
       scenarioCount,

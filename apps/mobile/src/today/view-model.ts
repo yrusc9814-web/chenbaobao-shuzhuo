@@ -105,12 +105,20 @@ export function buildTodaySubtitle(input: {
   readonly asOfLocalDate: string;
   readonly activeBookCount: number;
   readonly cumulative: TodayCumulativeStats;
+  /** 可选：正在读的册数；不传沿用旧行为。 */
+  readonly readingBookCount?: number;
 }): string {
   const date = formatTodayDate(input.asOfLocalDate);
   const activeBooks = safeCount(input.activeBookCount);
   const answered = safeCount(input.cumulative?.answeredAttemptCount);
   const understood = safeCount(input.cumulative?.understoodCardCount);
-  return `${date} · 在读 ${activeBooks} 本 · 累计已练 ${answered} 题 · 知识卡 ${understood} 张`;
+  if (input.readingBookCount === undefined) {
+    return `${date} · 在读 ${activeBooks} 本 · 累计已练 ${answered} 题 · 知识卡 ${understood} 张`;
+  }
+  const readingBooks = safeCount(input.readingBookCount);
+  const readingPart =
+    readingBooks > 0 ? `在读 ${readingBooks} 本` : `藏书 ${activeBooks} 本`;
+  return `${date} · ${readingPart} · 累计已练 ${answered} 题 · 知识卡 ${understood} 张`;
 }
 
 /** 三列数字：连续学习（天）/ 本周积分（分）/ 到期复习（道）。 */

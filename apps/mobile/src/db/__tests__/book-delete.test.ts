@@ -1,9 +1,15 @@
 import { parseAndNormalizeBookPack } from '@glint/core';
 import { expect, it } from 'vitest';
 
+import { buildBookRemovalConfirmCopy } from '../../components/book-removal-copy';
+import { buildBookRemovalToastMessage } from '../../library/view-model';
 import { practiceAnswerKey } from '../../practice/types';
 import { APP_META_KEYS, readAppMeta, readDismissedDemoPackIds, writeAppMeta } from '../app-meta';
-import { deleteBookFromLibrary, previewBookRemoval } from '../book-delete';
+import {
+  canRestoreBuiltinDemoBookOffline,
+  deleteBookFromLibrary,
+  previewBookRemoval,
+} from '../book-delete';
 import { importGlintJsonPack, importPastedArticle } from '../book-importer';
 import { upsertBookPack } from '../book-pack-store';
 import { bootstrapLocalDatabase } from '../bootstrap';
@@ -97,7 +103,10 @@ it('永久删除最后一本本地书并清空活跃目录，保留积分、打�
       mode: 'permanent', highlightCount: 1, sharedHighlightCount: 0,
     });
     expect(await deleteBookFromLibrary(driver, { bookId: 'missing', ...clock })).toEqual({ deleted: false });
-    expect(await deleteBookFromLibrary(driver, { bookId, ...clock })).toEqual({ deleted: true });
+    expect(await deleteBookFromLibrary(driver, { bookId, ...clock })).toEqual({
+      deleted: true,
+      canRestoreBuiltinOffline: false,
+    });
     expect(await deleteBookFromLibrary(driver, { bookId, ...clock })).toEqual({ deleted: false });
     expect(await previewBookRemoval(driver, bookId)).toBeNull();
     for (const table of [
@@ -173,7 +182,7 @@ it('D08 移除云书时可撤销已归档章与缩短章的共享，保留锚点
       mode: 'remove_local', highlightCount: 2, sharedHighlightCount: 2,
     });
     expect(await deleteBookFromLibrary(driver, { bookId, unshareClubHighlights: true, ...clock }))
-      .toEqual({ deleted: true });
+      .toEqual({ deleted: true, canRestoreBuiltinOffline: false });
     expect(await driver.getFirst('SELECT archived FROM books WHERE id = ?', [bookId])).toMatchObject({ archived: 1 });
     expect(await deleteBookFromLibrary(driver, { bookId, ...clock })).toEqual({ deleted: false });
     expect(await driver.getAll(chapterSql)).toEqual(chapters);
@@ -308,7 +317,10 @@ it('D10 跨书断点和草稿在提交时按书清理，失败回滚保留内存
     const advance = { sessionId: drill.snapshot.sessionId, nextIndex: 1, nowMs };
     await expect(advancePracticeSessionCursor(driver, advance)).resolves.toMatchObject({ currentIndex: 1 });
     await driver.exec('DROP TRIGGER refuse_practice_cleanup');
-    await expect(deleteBookFromLibrary(driver, { bookId: first, ...clock })).resolves.toEqual({ deleted: true });
+    await expect(deleteBookFromLibrary(driver, { bookId: first, ...clock })).resolves.toEqual({
+      deleted: true,
+      canRestoreBuiltinOffline: false,
+    });
     expect(await loadPracticeSessionSnapshot(driver)).toBeNull();
     expect(JSON.parse((await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts))!)).toEqual(unrelatedDrafts);
     await expect(advancePracticeSessionCursor(driver, advance)).rejects.toThrow();
@@ -443,7 +455,10 @@ it('永久删除纯本地书时撤销该书待推私密划线与进度，保留�
       ...clock,
     });
 
-    expect(await deleteBookFromLibrary(driver, { bookId: localBook.id, ...clock })).toEqual({ deleted: true });
+    expect(await deleteBookFromLibrary(driver, { bookId: localBook.id, ...clock })).toEqual({
+      deleted: true,
+      canRestoreBuiltinOffline: false,
+    });
 
     const remainingOutbox = await driver.getAll<{
       client_event_id: string;
@@ -487,3 +502,201 @@ it('永久删除纯本地书时撤销该书待推私密划线与进度，保留�
     await driver.close();
   }
 });
+
+it('B01 纯函数：恢复资格按目录版本、来源与同 pack_id 归档冲突严格判定', () => {
+  const packId = 'book-10-guan-jian-dui-hua';
+  expect(
+    canRestoreBuiltinDemoBookOffline({
+      sourceType: 'demo_pack',
+      packId,
+      packVersion: 2,
+      packRows: [
+        { source_type: 'demo_pack', pack_version: 2, archived: 0 },
+      ],
+    }),
+  ).toBe(true);
+  expect(
+    canRestoreBuiltinDemoBookOffline({
+      sourceType: 'demo_pack',
+      packId,
+      packVersion: 3,
+      packRows: [],
+    }),
+  ).toBe(false);
+  expect(
+    canRestoreBuiltinDemoBookOffline({
+      sourceType: 'book_pack',
+      packId,
+      packVersion: 2,
+      packRows: [],
+    }),
+  ).toBe(false);
+  expect(
+    canRestoreBuiltinDemoBookOffline({
+      sourceType: 'demo_pack',
+      packId,
+      packVersion: 2,
+      packRows: [
+        { source_type: 'demo_pack', pack_version: 2, archived: 1 },
+        { source_type: 'epub', pack_version: 2, archived: 1 },
+      ],
+    }),
+  ).toBe(false);
+  expect(
+    canRestoreBuiltinDemoBookOffline({
+      sourceType: 'demo_pack',
+      packId,
+      packVersion: 2,
+      packRows: [
+        { source_type: 'demo_pack', pack_version: 2, archived: 0 },
+        { source_type: 'demo_pack', pack_version: 3, archived: 1 },
+      ],
+    }),
+  ).toBe(false);
+});
+
+it('B01：v2 内置书升级到 v3 完整书包后不再承诺离线找回，原版 v2 仍可找回', async () => {
+  const driver = await openDriver();
+  try {
+    const rawV2 = loadPrimaryDemoBookPack();
+    const packId = DEMO_BOOK_PACK_IDS[0];
+    await upsertBookPack(driver, rawV2, { sourceType: 'demo_pack', nowMs: 1_000 });
+
+    const v2Preview = await previewBookRemoval(driver, packId);
+    expect(v2Preview).toMatchObject({
+      mode: 'remove_local',
+      sourceType: 'demo_pack',
+      packId,
+      canRestoreBuiltinOffline: true,
+    });
+    if (v2Preview === null) {
+      throw new Error('缺少 v2 预览');
+    }
+    const v2Copy = buildBookRemovalConfirmCopy(v2Preview);
+    expect(v2Copy).toMatchObject({ confirmLabel: '先收起' });
+    expect(v2Copy.body).toContain('一键离线找回');
+    expect(
+      buildBookRemovalToastMessage({
+        mode: v2Preview.mode,
+        packId: v2Preview.packId,
+        canRestoreBuiltinOffline: v2Preview.canRestoreBuiltinOffline,
+      }),
+    ).toBe('已先收起这本书，随时可在书房底部找回');
+
+    // 升级到 v3 完整书包：同 packId / demo_pack，但 pack_version=3 高于目录期望 2。
+    const rawV3 = JSON.parse(JSON.stringify(rawV2)) as { packVersion: number };
+    rawV3.packVersion = 3;
+    const upgraded = await upsertBookPack(driver, rawV3, {
+      sourceType: 'demo_pack',
+      nowMs: 2_000,
+    });
+    expect(upgraded.action).not.toBe('unchanged');
+    expect(
+      await driver.getFirst<{ pack_version: number }>(
+        'SELECT pack_version FROM books WHERE id = ?',
+        [packId],
+      ),
+    ).toEqual({ pack_version: 3 });
+
+    const v3Preview = await previewBookRemoval(driver, packId);
+    expect(v3Preview).toMatchObject({
+      mode: 'remove_local',
+      sourceType: 'demo_pack',
+      packId,
+      canRestoreBuiltinOffline: false,
+    });
+    if (v3Preview === null) {
+      throw new Error('缺少 v3 预览');
+    }
+    const v3Copy = buildBookRemovalConfirmCopy(v3Preview);
+    expect(v3Copy).toMatchObject({
+      title: `从本机移除《${v3Preview.title}》？`,
+      confirmLabel: '从本机移除',
+    });
+    expect(v3Copy.body).not.toContain('一键离线找回');
+    expect(
+      buildBookRemovalToastMessage({
+        mode: v3Preview.mode,
+        packId: v3Preview.packId,
+        canRestoreBuiltinOffline: v3Preview.canRestoreBuiltinOffline,
+      }),
+    ).toBe('已从本机移除这本书');
+
+    // 删除事务内按实际被删行重新校验，同样返回不可离线找回。
+    expect(await deleteBookFromLibrary(driver, { bookId: packId, ...clock })).toEqual({
+      deleted: true,
+      canRestoreBuiltinOffline: false,
+    });
+  } finally {
+    await driver.close();
+  }
+}, 30_000);
+
+it('B01-R2：v2 预览为可离线找回后升级 v3，带旧期望删除返回 stale 且章节正文与归档态完好', async () => {
+  const driver = await openDriver();
+  try {
+    const rawV2 = loadPrimaryDemoBookPack();
+    const packId = DEMO_BOOK_PACK_IDS[0];
+    await upsertBookPack(driver, rawV2, { sourceType: 'demo_pack', nowMs: 1_000 });
+
+    const v2Preview = await previewBookRemoval(driver, packId);
+    expect(v2Preview).toMatchObject({
+      mode: 'remove_local',
+      sourceType: 'demo_pack',
+      packId,
+      canRestoreBuiltinOffline: true,
+    });
+    if (v2Preview === null) {
+      throw new Error('缺少 v2 预览');
+    }
+
+    const chaptersBefore = await driver.getFirst<{ count: number; sample: string | null }>(
+      "SELECT COUNT(*) AS count, MAX(paragraphs_json) AS sample FROM chapters WHERE book_id = ? AND paragraphs_json <> '[]'",
+      [packId],
+    );
+    expect(chaptersBefore?.count ?? 0).toBeGreaterThan(0);
+    expect(chaptersBefore?.sample ?? '').not.toBe('[]');
+
+    // 升级到 v3 完整书包：同 packId / demo_pack，但 pack_version=3 高于目录期望 2。
+    const rawV3 = JSON.parse(JSON.stringify(rawV2)) as { packVersion: number };
+    rawV3.packVersion = 3;
+    await upsertBookPack(driver, rawV3, { sourceType: 'demo_pack', nowMs: 2_000 });
+
+    // 带 v2 的旧期望调用删除：事务内发现离线找回资格已变为 false，返回 stale 且不作任何清理。
+    expect(
+      await deleteBookFromLibrary(driver, {
+        bookId: packId,
+        ...clock,
+        expectedMode: v2Preview.mode,
+        expectedCanRestoreBuiltinOffline: v2Preview.canRestoreBuiltinOffline,
+      }),
+    ).toEqual({ deleted: false, stale: true });
+
+    expect(
+      await driver.getFirst<{ archived: number; pack_version: number }>(
+        'SELECT archived, pack_version FROM books WHERE id = ?',
+        [packId],
+      ),
+    ).toEqual({ archived: 0, pack_version: 3 });
+    const chaptersAfter = await driver.getFirst<{ count: number; sample: string | null }>(
+      "SELECT COUNT(*) AS count, MAX(paragraphs_json) AS sample FROM chapters WHERE book_id = ? AND paragraphs_json <> '[]'",
+      [packId],
+    );
+    expect(chaptersAfter).toEqual(chaptersBefore);
+    expect((await readDismissedDemoPackIds(driver)).has(packId)).toBe(false);
+
+    // 带最新 v3 预览期望重试：正常从本机移除，返回不可离线找回。
+    const v3Preview = await previewBookRemoval(driver, packId);
+    expect(v3Preview).toMatchObject({ mode: 'remove_local', canRestoreBuiltinOffline: false });
+    expect(
+      await deleteBookFromLibrary(driver, {
+        bookId: packId,
+        ...clock,
+        expectedMode: v3Preview?.mode,
+        expectedCanRestoreBuiltinOffline: v3Preview?.canRestoreBuiltinOffline,
+      }),
+    ).toEqual({ deleted: true, canRestoreBuiltinOffline: false });
+  } finally {
+    await driver.close();
+  }
+}, 30_000);

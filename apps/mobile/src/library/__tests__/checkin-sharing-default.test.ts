@@ -20,6 +20,9 @@ vi.mock('../../club', () => ({ describeClubApiError: () => 'club error' }));
 vi.mock('../../db/init', () => ({
   getMobileDatabase: () => null,
   initMobileLocalDatabase: async () => ({ ok: false, error: 'unused' }),
+  retryMobileLocalDatabaseInit: async () => ({ ok: false, error: 'unused' }),
+  getBackgroundDemoSeedState: () => ({ active: false, totalCount: 21 }),
+  subscribeBackgroundDemoSeedState: () => () => undefined,
   subscribeDemoCatalogSeedChanged: () => () => undefined,
 }));
 

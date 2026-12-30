@@ -1686,6 +1686,11 @@ describe('支撑断言：会话快照与 app_meta', () => {
         );
         expect(entry?.cardCount).toBe(cardRow?.n ?? 0);
         expect(entry?.questionCount).toBe(questionRow?.n ?? 0);
+        const authorRow = await driver.getFirst<{ author: string }>(
+          'SELECT author FROM books WHERE id = ?',
+          [bookId],
+        );
+        expect(entry?.author).toBe(authorRow?.author);
       }
       // 排序稳定：同一 nowMs 导入时回落到 `imported_at_ms` 与 id 码点序。
       const sortedIds = [...books.map((book) => book.bookId)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

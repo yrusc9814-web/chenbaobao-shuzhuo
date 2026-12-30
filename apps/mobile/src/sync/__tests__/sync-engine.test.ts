@@ -1257,7 +1257,7 @@ describe('P1-01：normalizePendingPayloads 发送前核验权威 outbox', () => 
             localDate: LOCAL_DATE,
             nowMs: now.value + 2,
           });
-          expect(removed).toEqual({ deleted: true });
+          expect(removed).toEqual({ deleted: true, canRestoreBuiltinOffline: false });
         }
         return rows;
       }) as typeof driver.getAll;

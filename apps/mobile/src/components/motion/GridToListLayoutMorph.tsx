@@ -44,6 +44,8 @@ export type ShelfMorphMode = 'grid' | 'list';
 export interface ShelfMorphBook {
   readonly bookId: string;
   readonly title: string;
+  /** 作者；详单模式有值时拼在进度说明之后。 */
+  readonly author?: string;
   /** 阅读进度，0..1。 */
   readonly progress: number;
   /** 说明文案（作者 / 最近阅读等）；详单缺省时按进度自动生成。 */
@@ -88,15 +90,19 @@ function chunkBooks(books: readonly ShelfMorphBook[]): readonly (readonly ShelfM
   return rows;
 }
 
-/** 详单说明：优先调用方 caption，否则按进度生成自然文案。 */
+/** 详单说明：优先调用方 caption，否则按进度生成自然文案；作者附在进度之后。 */
 function listCaption(book: ShelfMorphBook): string {
+  let baseCaption: string;
   if (typeof book.caption === 'string' && book.caption.trim().length > 0) {
-    return book.caption;
+    baseCaption = book.caption;
+  } else {
+    const percent = Math.round(
+      Math.min(1, Math.max(0, Number.isFinite(book.progress) ? book.progress : 0)) * 100,
+    );
+    baseCaption = percent >= 100 ? '已读完' : `读了 ${percent}%`;
   }
-  const percent = Math.round(
-    Math.min(1, Math.max(0, Number.isFinite(book.progress) ? book.progress : 0)) * 100,
-  );
-  return percent >= 100 ? '已读完' : `读了 ${percent}%`;
+  const trimmedAuthor = typeof book.author === 'string' ? book.author.trim() : '';
+  return trimmedAuthor.length > 0 ? `${baseCaption} · ${trimmedAuthor}` : baseCaption;
 }
 
 /**

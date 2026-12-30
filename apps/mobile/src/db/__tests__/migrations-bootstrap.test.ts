@@ -572,6 +572,23 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
     }
   });
 
+  it('Phase 1 遇到高版本 v99 直接幂等跳过补种：seedRan=false、seededBookCount=0 且版本号保持 v99 不降级', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v99', 1000);
+
+      const snapshot = await bootstrapLocalDatabase(driver);
+      expect(snapshot.seedRan).toBe(false);
+      expect(snapshot.seededBookCount).toBe(0);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v99');
+      expect(await countRows(driver, 'books')).toBe(0);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedBaseMs)).toBeNull();
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('v2 老设备升级到 v4：清理旧 3 本 demo_pack，保留《关键对话》进度与用户自导书', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
@@ -1423,4 +1440,88 @@ describe('V4 全库 21 本：两阶段冷启 / 断点续装 / 离线恢复集成
     },
     30_000,
   );
+});
+
+describe('N03-R2：目录版本比较与异常中止批次补发', () => {
+  it('已存 catalog 版本高于当前（v5）时幂等快速返回：不触发 onStarted、不读书、不降级覆写版本号', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion, 'v5', 1_000);
+      let startedCalls = 0;
+      let batchCalls = 0;
+      const result = await seedRemainingDemoBooks(driver, {
+        yieldBetweenBooks: false,
+        onStarted: () => {
+          startedCalls += 1;
+        },
+        onBatchCommitted: () => {
+          batchCalls += 1;
+        },
+      });
+      expect(result.alreadyComplete).toBe(true);
+      expect(result.seededBookCount).toBe(0);
+      expect(startedCalls).toBe(0);
+      expect(batchCalls).toBe(0);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v5');
+      expect(await countRows(driver, 'books')).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('Phase 2 入库 1 本后中途抛错：finally 补发未通知的批次回调且不写 catalog 版本', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      const phase1 = await bootstrapLocalDatabase(driver);
+      expect(phase1.seededBookCount).toBe(1);
+
+      let failArmed = true;
+      const flakyDriver: SqliteDriver = {
+        exec: (sql) => driver.exec(sql),
+        run: (sql, params) => driver.run(sql, params),
+        getFirst: (sql, params) => driver.getFirst(sql, params),
+        getAll: (sql, params) => driver.getAll(sql, params),
+        withTransaction: async (work) => {
+          if (failArmed) {
+            const row = await driver.getFirst<{ n: number }>('SELECT COUNT(*) AS n FROM books');
+            if ((row?.n ?? 0) >= 2) {
+              failArmed = false;
+              throw new Error('模拟后台补种中断');
+            }
+          }
+          return driver.withTransaction(work);
+        },
+        withSavepoint: (work) => driver.withSavepoint(work),
+        close: () => driver.close(),
+      };
+
+      const events: Array<{
+        readonly seededSoFar: number;
+        readonly completedIndex: number;
+        readonly totalCatalogCount: number;
+        readonly done: boolean;
+      }> = [];
+      await expect(
+        seedRemainingDemoBooks(flakyDriver, {
+          yieldBetweenBooks: false,
+          onBatchCommitted: (progress) => {
+            events.push({ ...progress });
+          },
+        }),
+      ).rejects.toThrow('模拟后台补种中断');
+
+      // 已入库 1 本（未达 4 本常规批次），异常收尾必须补发一次批次回调，绝不漏刷书架。
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        seededSoFar: 1,
+        totalCatalogCount: 21,
+        done: false,
+      });
+      expect(await countRows(driver, 'books')).toBe(2);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBeNull();
+    } finally {
+      await driver.close();
+    }
+  }, 30_000);
 });

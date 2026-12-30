@@ -15,6 +15,8 @@
  * 11. `buildCumulativeLine`：全 0 → '' 与各段组合。
  */
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 import type {
   TodayCumulativeStats,
@@ -129,6 +131,66 @@ describe('buildTodaySubtitle', () => {
         cumulative: { ...ZERO_CUMULATIVE, answeredAttemptCount: -3 },
       }),
     ).toBe('今天 · 在读 0 本 · 累计已练 0 题 · 知识卡 0 张');
+  });
+
+  it('传入 readingBookCount > 0 时按在读册数展示', () => {
+    expect(
+      buildTodaySubtitle({
+        asOfLocalDate: '2026-12-14',
+        activeBookCount: 5,
+        readingBookCount: 2,
+        cumulative: CUMULATIVE,
+      }),
+    ).toBe('12月14日 · 周一 · 在读 2 本 · 累计已练 34 题 · 知识卡 6 张');
+  });
+
+  it('传入 readingBookCount 为 0 时改为展示藏书总数', () => {
+    expect(
+      buildTodaySubtitle({
+        asOfLocalDate: '2026-12-14',
+        activeBookCount: 5,
+        readingBookCount: 0,
+        cumulative: CUMULATIVE,
+      }),
+    ).toBe('12月14日 · 周一 · 藏书 5 本 · 累计已练 34 题 · 知识卡 6 张');
+  });
+
+  it('readingBookCount 为 NaN / 负数按 0 处理，回落展示藏书总数', () => {
+    expect(
+      buildTodaySubtitle({
+        asOfLocalDate: '2026-12-14',
+        activeBookCount: 5,
+        readingBookCount: Number.NaN,
+        cumulative: CUMULATIVE,
+      }),
+    ).toBe('12月14日 · 周一 · 藏书 5 本 · 累计已练 34 题 · 知识卡 6 张');
+    expect(
+      buildTodaySubtitle({
+        asOfLocalDate: '2026-12-14',
+        activeBookCount: 5,
+        readingBookCount: -3,
+        cumulative: CUMULATIVE,
+      }),
+    ).toBe('12月14日 · 周一 · 藏书 5 本 · 累计已练 34 题 · 知识卡 6 张');
+  });
+
+  it('readingBookCount 非整数取整，activeBookCount 非法时按 0 展示藏书', () => {
+    expect(
+      buildTodaySubtitle({
+        asOfLocalDate: '2026-12-14',
+        activeBookCount: 5,
+        readingBookCount: 1.8,
+        cumulative: CUMULATIVE,
+      }),
+    ).toBe('12月14日 · 周一 · 在读 1 本 · 累计已练 34 题 · 知识卡 6 张');
+    expect(
+      buildTodaySubtitle({
+        asOfLocalDate: '2026-12-14',
+        activeBookCount: Number.NaN,
+        readingBookCount: 0,
+        cumulative: CUMULATIVE,
+      }),
+    ).toBe('12月14日 · 周一 · 藏书 0 本 · 累计已练 34 题 · 知识卡 6 张');
   });
 });
 
@@ -433,5 +495,15 @@ describe('buildCheckinSubmitRequest（F6 + E）', () => {
       note: '记一句',
       shareChoice: undefined,
     });
+  });
+});
+
+describe('TodayTab 源码断言', () => {
+  it('buildTodaySubtitle 调用处传入 readingBookCount: snapshot.readingBookCount', () => {
+    const source = readFileSync(
+      resolve(__dirname, '..', '..', 'today', 'TodayTab.tsx'),
+      'utf8',
+    );
+    expect(source).toContain('readingBookCount: snapshot.readingBookCount');
   });
 });

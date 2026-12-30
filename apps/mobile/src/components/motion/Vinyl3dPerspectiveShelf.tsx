@@ -41,6 +41,10 @@ import { SansText, SerifText, spacing, useTheme } from '../../theme';
 import { PosterCover } from '../PosterCover';
 import { RoundKey } from '../primitives';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
+import {
+  shouldRealignAfterPanFinalize,
+  shouldRealignVinylShelf,
+} from './vinyl-shelf-realign';
 
 /** 书架上一本书的数据。 */
 export interface VinylShelfBook {
@@ -398,6 +402,19 @@ export function Vinyl3dPerspectiveShelf({
   const panStartIndex = useSharedValue(startIndex);
   // 最近一次跨整数落定的居中下标，供去重与窗口化判断使用。
   const lastWindowCenter = useSharedValue(startIndex);
+  // 最大下标的 SharedValue 镜像：books 增长时手势对象不必重建。
+  const maxIndexShared = useSharedValue(maxIndex);
+  useEffect(() => {
+    maxIndexShared.value = maxIndex;
+  }, [maxIndex, maxIndexShared]);
+  // 是否正在横向拖拽（仅在真正越过 activeOffsetX 激活横滑后才置 true）：
+  // 拖拽期间后台分批上书不回弹，松手 / 取消后自然落定。
+  const isDraggingShared = useSharedValue(false);
+  // onEnd 是否已提交：手势被取消 / 失败（success=false）时绝不提交惯性投射，
+  // 由 onFinalize 的 `!didEnd` 分支安全钳制当前位置。
+  const didEndShared = useSharedValue(false);
+  // onEnd 计算出的速度投射目标：onFinalize 据此判断是否因列表缩容而越界（FIX2）。
+  const lastEndTargetShared = useSharedValue(-1);
 
   const [windowCenterIndex, setWindowCenterIndex] = useState(startIndex);
 
@@ -457,6 +474,19 @@ export function Vinyl3dPerspectiveShelf({
       focusedId === undefined ? -1 : nextIds.findIndex((bookId) => bookId === focusedId);
     const target = foundIndex < 0 ? 0 : foundIndex;
     const clamped = clamp(target, 0, maxIndex);
+    if (isDraggingShared.value && foundIndex >= 0) {
+      // 拖拽期间焦点书还在（典型为尾部追加）：不回弹打断，只同步索引记录；
+      // 仅当焦点书位置真的变化（shouldRealignVinylShelf 为真）才更新索引基准，
+      // 后台尾部追加位置未变绝不打断松手后的惯性滑行。
+      if (shouldRealignVinylShelf({ foundIndex, clamped, windowCenterIndex })) {
+        reportedIndexRef.current = clamped;
+      }
+      return;
+    }
+    if (!shouldRealignVinylShelf({ foundIndex, clamped, windowCenterIndex })) {
+      // 焦点书位置未变（典型为后台尾部追加）：跳过回弹动画，不打断横滑。
+      return;
+    }
     if (clamped !== windowCenterIndex) {
       setWindowCenterIndex(clamped);
     }
@@ -469,7 +499,15 @@ export function Vinyl3dPerspectiveShelf({
         })
       : withSpring(clamped, SPRING_CONFIG);
     lastWindowCenter.value = clamped;
-  }, [books, lastWindowCenter, maxIndex, reduceMotion, scrollIndex, windowCenterIndex]);
+  }, [
+    books,
+    isDraggingShared,
+    lastWindowCenter,
+    maxIndex,
+    reduceMotion,
+    scrollIndex,
+    windowCenterIndex,
+  ]);
 
   /** 落定到指定下标：同步窗口中心（重复值由 React 自行去重）。 */
   const commitFocus = useCallback((target: number) => {
@@ -489,6 +527,66 @@ export function Vinyl3dPerspectiveShelf({
       return next;
     },
     [maxIndex, reduceMotion, scrollIndex],
+  );
+
+  /** 安全钳制对齐：把目标下标钳制到 [0, maxIndex] 并落定（取消横滑 / 越界兜底）。 */
+  const realignToClampedTarget = useCallback(
+    (target: number) => {
+      const clamped = clamp(target, 0, maxIndex);
+      if (clamped !== windowCenterIndex) {
+        setWindowCenterIndex(clamped);
+      }
+      // 对齐不触发 onFocusChange（仅同步记录，避免书架自己报点）。
+      reportedIndexRef.current = clamped;
+      scrollIndex.value = reduceMotion
+        ? withTiming(clamped, {
+            duration: REDUCED_MOTION_DURATION_MS,
+            easing: Easing.out(Easing.quad),
+          })
+        : withSpring(clamped, SPRING_CONFIG);
+      lastWindowCenter.value = clamped;
+    },
+    [lastWindowCenter, maxIndex, reduceMotion, scrollIndex, windowCenterIndex],
+  );
+
+  /** 取消横滑：把仍在悬浮中的连续下标收拢到最近合法整数。 */
+  const realignAfterGesture = useCallback(() => {
+    realignToClampedTarget(Math.round(scrollIndex.value));
+  }, [realignToClampedTarget, scrollIndex]);
+
+  /**
+   * onFinalize 回调（JS 侧）：
+   * - 未激活横滑 → 不动；
+   * - 手势取消（未走 onEnd）→ 钳制悬浮下标；
+   * - onEnd 已启动惯性弹簧 → 仅当 endTarget 越界（列表缩容）才补对齐，绝不打断正常惯性滑行。
+   */
+  const handlePanFinalize = useCallback(
+    (wasDragging: boolean, didEnd: boolean, endTarget: number) => {
+      const shouldRealign = shouldRealignAfterPanFinalize({
+        wasDragging,
+        didEnd,
+        endTarget,
+        maxIndex,
+      });
+      if (!shouldRealign) {
+        return;
+      }
+      if (!didEnd) {
+        realignAfterGesture();
+        return;
+      }
+      realignToClampedTarget(endTarget);
+    },
+    [maxIndex, realignAfterGesture, realignToClampedTarget],
+  );
+  /** 稳定入口：手势对象不因 books 变化重建，始终调用最新的 finalize 处理函数。 */
+  const handlePanFinalizeRef = useRef(handlePanFinalize);
+  handlePanFinalizeRef.current = handlePanFinalize;
+  const invokePanFinalize = useCallback(
+    (wasDragging: boolean, didEnd: boolean, endTarget: number) => {
+      handlePanFinalizeRef.current(wasDragging, didEnd, endTarget);
+    },
+    [],
   );
 
   /** 轻点书封：已在中心则打开，否则先平滑居中。 */
@@ -531,16 +629,30 @@ export function Vinyl3dPerspectiveShelf({
         .onBegin(() => {
           panStartIndex.value = scrollIndex.value;
         })
+        .onStart(() => {
+          // N01：真正越过 activeOffsetX 激活横滑后才标记拖拽，避免纵向滚动轻触误跳过回弹。
+          panStartIndex.value = scrollIndex.value;
+          isDraggingShared.value = true;
+          didEndShared.value = false;
+          lastEndTargetShared.value = -1;
+        })
         .onUpdate((event) => {
           scrollIndex.value = Math.max(
             0,
-            Math.min(maxIndex, panStartIndex.value - event.translationX / CARD_GAP),
+            Math.min(maxIndexShared.value, panStartIndex.value - event.translationX / CARD_GAP),
           );
         })
-        .onEnd((event) => {
+        // N01-R2-01：RNGH 2.32.0 在 ACTIVE → CANCELLED / FAILED 时传 success=false，
+        // 绝不提交惯性投射，交由 onFinalize 的 !didEnd 分支安全钳制当前位置。
+        .onEnd((event, success) => {
+          if (!success) {
+            return;
+          }
+          didEndShared.value = true;
           const projected =
             scrollIndex.value - (event.velocityX * VELOCITY_PROJECTION_SECONDS) / CARD_GAP;
-          const target = Math.round(Math.max(0, Math.min(maxIndex, projected)));
+          const target = Math.round(Math.max(0, Math.min(maxIndexShared.value, projected)));
+          lastEndTargetShared.value = target;
           scrollIndex.value = reduceMotion
             ? withTiming(target, {
                 duration: REDUCED_MOTION_DURATION_MS,
@@ -548,8 +660,28 @@ export function Vinyl3dPerspectiveShelf({
               })
             : withSpring(target, SPRING_CONFIG);
           runOnJS(commitFocus)(target);
+        })
+        .onFinalize(() => {
+          const wasDragging = isDraggingShared.value;
+          isDraggingShared.value = false;
+          // N01 / FIX2：把 endTarget 一起回传，JS 侧只在取消或越界时才补对齐，绝不打断惯性滑行。
+          runOnJS(invokePanFinalize)(
+            wasDragging,
+            didEndShared.value,
+            lastEndTargetShared.value,
+          );
         }),
-    [commitFocus, maxIndex, panStartIndex, reduceMotion, scrollIndex],
+    [
+      commitFocus,
+      didEndShared,
+      invokePanFinalize,
+      isDraggingShared,
+      lastEndTargetShared,
+      maxIndexShared,
+      panStartIndex,
+      reduceMotion,
+      scrollIndex,
+    ],
   );
 
   const focusedIndex = clamp(windowCenterIndex, 0, maxIndex);
@@ -612,7 +744,6 @@ export function Vinyl3dPerspectiveShelf({
           <RoundKey
             icon={ChevronLeft}
             size={28}
-            compactLayout
             onPress={goPrev}
             accessibilityLabel="上一册"
             surface={surface}
@@ -623,9 +754,10 @@ export function Vinyl3dPerspectiveShelf({
             </SansText>
             <Pressable
               onPress={handleOpenBook}
-              hitSlop={{ top: 16, bottom: 16, left: 8, right: 8 }}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
               accessibilityRole="button"
               accessibilityLabel="翻看这本书"
+              style={styles.detailPress}
             >
               <SansText variant="link" style={{ color: felt ? colors.onBaize2 : colors.link }}>
                 详情
@@ -635,7 +767,6 @@ export function Vinyl3dPerspectiveShelf({
           <RoundKey
             icon={ChevronRight}
             size={28}
-            compactLayout
             onPress={goNext}
             accessibilityLabel="下一册"
             surface={surface}
@@ -676,11 +807,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     columnGap: spacing.s12,
-    marginTop: spacing.s6,
+    marginTop: 0,
+    minHeight: 48,
   },
   controlsMeta: {
     flexDirection: 'row',
     alignItems: 'center',
     columnGap: spacing.s16,
+    minHeight: 48,
+  },
+  /** N10：「详情」触控热区严格 >= 48×48dp；不再用负外边距，避免父容器边界裁切。 */
+  detailPress: {
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

@@ -63,11 +63,14 @@ vi.mock('../expo-driver', () => ({
 }));
 
 const {
+  getBackgroundDemoSeedState,
   getBootstrapResult,
   getMobileDatabase,
   getMobileDatabaseInitResult,
   initMobileLocalDatabase,
   resetMobileDatabaseSingletonForTest,
+  retryMobileLocalDatabaseInit,
+  subscribeBackgroundDemoSeedState,
   subscribeDemoCatalogSeedChanged,
   waitForBackgroundDemoSeedForTest,
 } = await import('../init');
@@ -381,6 +384,138 @@ describe('initMobileLocalDatabase', () => {
     }
   }, 30_000);
 
+  it('后台补种进度状态独立发布：确认需要补种后 active=true，完成复位 false，totalCount=21 且 reset 强制广播', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    holders.open = async () => driver;
+    const states: Array<{ readonly active: boolean; readonly totalCount: number }> = [];
+    const unsubscribeState = subscribeBackgroundDemoSeedState((state) => {
+      states.push(state);
+    });
+    try {
+      const init = await initMobileLocalDatabase();
+      expect(init.ok).toBe(true);
+      // N03：onStarted 在通过「已完成」检查后才回调，因此 active=true 出现在下一个事件循环 tick。
+      await vi.waitFor(() => {
+        expect(getBackgroundDemoSeedState()).toEqual({ active: true, totalCount: 21 });
+      });
+      await waitForBackgroundDemoSeedForTest();
+      expect(getBackgroundDemoSeedState()).toEqual({ active: false, totalCount: 21 });
+      expect(states.some((state) => state.active)).toBe(true);
+      expect(states[states.length - 1]).toEqual({ active: false, totalCount: 21 });
+
+      const beforeReset = states.length;
+      resetMobileDatabaseSingletonForTest();
+      expect(getBackgroundDemoSeedState()).toEqual({ active: false, totalCount: 21 });
+      expect(states.length).toBe(beforeReset + 1);
+      expect(states[states.length - 1]).toEqual({ active: false, totalCount: 21 });
+    } finally {
+      unsubscribeState();
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
+    }
+  }, 30_000);
+
+  it('M01：首次打开失败后 retryMobileLocalDatabaseInit 清掉失败缓存并重新初始化成功', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    let attempt = 0;
+    holders.open = async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('首次原生模块暂不可用');
+      }
+      return driver;
+    };
+    try {
+      const first = await initMobileLocalDatabase();
+      expect(first).toEqual({ ok: false, error: 'Error: 首次原生模块暂不可用' });
+      // 原有失败缓存契约保持不变：直接再次调用 initMobileLocalDatabase 不重复打开。
+      expect(await initMobileLocalDatabase()).toBe(first);
+      expect(holders.calls).toBe(1);
+
+      // 显式重试接口：清掉已失败的 initPromise 后重新初始化，挂上健康驱动。
+      const retried = await retryMobileLocalDatabaseInit();
+      expect(retried.ok).toBe(true);
+      expect(holders.calls).toBe(2);
+      expect(getMobileDatabase()).toBe(driver);
+      if (!retried.ok) {
+        throw new Error('重试仍未成功');
+      }
+      expect(retried.snapshot.schemaVersion).toBe(4);
+      const second = await retryMobileLocalDatabaseInit();
+      expect(second).toBe(retried);
+      expect(holders.calls).toBe(2);
+    } finally {
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
+    }
+  });
+
+  it('M01：初始化进行中调用 retryMobileLocalDatabaseInit 复用同一个 Promise，不重复打开', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    let releaseOpen: () => void = () => undefined;
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    holders.open = async () => {
+      await openGate;
+      return driver;
+    };
+    try {
+      const first = initMobileLocalDatabase();
+      const retried = retryMobileLocalDatabaseInit();
+      expect(retried).toBe(first);
+      releaseOpen();
+      const result = await first;
+      expect(result.ok).toBe(true);
+      expect(holders.calls).toBe(1);
+      expect(getMobileDatabase()).toBe(driver);
+    } finally {
+      releaseOpen();
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
+    }
+  }, 15_000);
+
+  it('N03：已完成 v4 补种的老设备冷启不激活后台补种进度条', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    holders.open = async () => driver;
+    try {
+      // 首次冷启完整跑完 Phase 1 + Phase 2，写入 v4 catalog 版本。
+      const first = await initMobileLocalDatabase();
+      expect(first.ok).toBe(true);
+      await waitForBackgroundDemoSeedForTest();
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksCatalogSeedVersion)).toBe('v4');
+      expect(getBackgroundDemoSeedState()).toEqual({ active: false, totalCount: 21 });
+
+      resetMobileDatabaseSingletonForTest();
+      const states: Array<{ readonly active: boolean; readonly totalCount: number }> = [];
+      const unsubscribeState = subscribeBackgroundDemoSeedState((state) => {
+        states.push(state);
+      });
+      try {
+        // 老设备再次冷启：seedRemainingDemoBooks 走已完成快速返回，不回调 onStarted。
+        const again = await initMobileLocalDatabase();
+        expect(again.ok).toBe(true);
+        await waitForBackgroundDemoSeedForTest();
+        expect(getBackgroundDemoSeedState()).toEqual({ active: false, totalCount: 21 });
+        expect(states.some((state) => state.active)).toBe(false);
+      } finally {
+        unsubscribeState();
+      }
+    } finally {
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
+    }
+  }, 30_000);
+
   it('Phase 2 通知去重：相同 seededSoFar 连续回调两次只通知监听器 1 次（R3-M03）', async () => {
     const path = tempDbPath();
     const driver = await openNodeSqliteTestDriver(path);
@@ -420,4 +555,50 @@ describe('initMobileLocalDatabase', () => {
       removeTempDb(path);
     }
   });
+
+  it('N03-R2：后台补种中途异常中止时，已入库书目仍触发书架刷新通知且进度态复位', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    let failArmed = false;
+    const flakyDriver: SqliteDriver = {
+      exec: (sql) => driver.exec(sql),
+      run: (sql, params) => driver.run(sql, params),
+      getFirst: (sql, params) => driver.getFirst(sql, params),
+      getAll: (sql, params) => driver.getAll(sql, params),
+      withTransaction: async (work) => {
+        if (failArmed) {
+          const row = await driver.getFirst<{ n: number }>('SELECT COUNT(*) AS n FROM books');
+          if ((row?.n ?? 0) >= 2) {
+            failArmed = false;
+            throw new Error('模拟后台补种中断');
+          }
+        }
+        return driver.withTransaction(work);
+      },
+      withSavepoint: (work) => driver.withSavepoint(work),
+      close: () => driver.close(),
+    };
+    holders.open = async () => flakyDriver;
+    let notified = 0;
+    const unsubscribe = subscribeDemoCatalogSeedChanged(() => {
+      notified += 1;
+    });
+    try {
+      const init = await initMobileLocalDatabase();
+      expect(init.ok).toBe(true);
+      // Phase 1 完成（books=1）；后台种子在下一事件循环 tick 启动前武装故障：
+      // 第 1 本补种成功（books=2）后，下一本事务抛错，触发异常补发通知。
+      failArmed = true;
+      await waitForBackgroundDemoSeedForTest();
+      expect(notified).toBeGreaterThanOrEqual(1);
+      expect(getBackgroundDemoSeedState()).toEqual({ active: false, totalCount: 21 });
+      const row = await driver.getFirst<{ n: number }>('SELECT COUNT(*) AS n FROM books');
+      expect(row?.n ?? 0).toBe(2);
+    } finally {
+      unsubscribe();
+      resetMobileDatabaseSingletonForTest();
+      await driver.close().catch(() => undefined);
+      removeTempDb(path);
+    }
+  }, 30_000);
 });

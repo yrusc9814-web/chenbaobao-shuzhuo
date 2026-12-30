@@ -202,6 +202,32 @@ export function describeAppearanceSectionSummary(mode: AppThemeMode | string): s
   }
 }
 
+/** 设置页「阅读正文字体」底部轻提示。 */
+export const READER_FONT_AA_HINT =
+  '导入更多自定义字体或调节字号，可在阅读器右上「Aa」面板中设置。';
+
+/**
+ * 当前正文字体的诚实说明：内置档给出中文标签；
+ * 已选自定义字体（`custom:<uuid>`）标明「当前使用自定义字体」；脏值安全回落「系统」。
+ */
+export function describeReaderFontFamily(family: string): string {
+  if (typeof family !== 'string') {
+    return '系统';
+  }
+  switch (family) {
+    case 'system':
+      return '系统';
+    case 'song':
+      return '宋体';
+    case 'kai':
+      return '楷体';
+    case 'fangsong':
+      return '仿宋';
+    default:
+      return family.startsWith('custom:') ? '当前使用自定义字体' : '系统';
+  }
+}
+
 /** AI 行右侧状态摘要：已配置带厂商名，未配置给温和占位。 */
 export function describeAiSectionSummary(input: {
   readonly hasApiKey: boolean;
