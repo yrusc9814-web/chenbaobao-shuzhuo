@@ -1498,11 +1498,18 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
           return;
         }
 
+        const expectedManifestEntry = cloudPacksRef.current.find(
+          (item) => item.entry.packId === trimmedPackId,
+        )?.entry;
+
         const result = await downloadAndApplyCloudPack(
           driver,
           expoSecureSecretStore,
           trimmedPackId,
-          { nowMs: Date.now() },
+          {
+            nowMs: Date.now(),
+            ...(expectedManifestEntry !== undefined ? { expectedManifestEntry } : {}),
+          },
         );
 
         if (!result.ok) {

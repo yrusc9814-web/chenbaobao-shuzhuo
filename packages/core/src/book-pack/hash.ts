@@ -39,6 +39,16 @@ export function normalizeTextForHash(text: string): string {
 }
 
 /**
+ * 计算原始字节（或 UTF-8 字符串）的 SHA-256 小写十六进制摘要（M-04）。
+ *
+ * 与云端 `sha256HexBytes` 口径一致，纯 JS 平台无关实现（适用于 Android Hermes / Node / Worker）。
+ */
+export function computeRawBytesSha256Hex(input: Uint8Array | string): string {
+  const bytes = typeof input === 'string' ? utf8ToBytes(input) : input;
+  return bytesToHex(sha256(bytes));
+}
+
+/**
  * 章节哈希。
  *
  * 载荷用 `JSON.stringify([title, paragraphs])` 的长度无歧义编码：

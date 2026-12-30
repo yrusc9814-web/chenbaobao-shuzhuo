@@ -151,29 +151,51 @@ export function createAdminPackRoutes() {
       return errorResponse(400, 'import.pack_id_mismatch');
     }
 
-    // 版本降级保护：manifest 里已有更高版本的该书包则拒绝。
+    // 预读现有清单：损坏时严禁静默重置为空清单（避免单次上传抹掉其余全部书籍索引，M-02）。
     let manifest: ManifestFile = { updatedAtMs: nowMs, packs: [] };
     const manifestObject = await bucket.get('manifest.json');
     if (manifestObject !== null) {
+      let parsedManifest: Partial<ManifestFile>;
       try {
-        const parsedManifest = JSON.parse(await manifestObject.text()) as Partial<ManifestFile>;
-        if (typeof parsedManifest.updatedAtMs === 'number' && Array.isArray(parsedManifest.packs)) {
-          manifest = { updatedAtMs: parsedManifest.updatedAtMs, packs: parsedManifest.packs };
-        }
+        parsedManifest = JSON.parse(await manifestObject.text()) as Partial<ManifestFile>;
       } catch {
-        // manifest 损坏：按空清单处理（允许重新上传建立 manifest）。
+        return Response.json(
+          { ok: false, errorCode: 'sync.failed_retry', message: '现有书包清单已损坏，已拒绝覆盖写入。' },
+          { status: 500 },
+        );
       }
-    }
-    const existingEntry = manifest.packs.find((entry) => entry.packId === packId);
-    if (existingEntry !== undefined && pack.packVersion < existingEntry.packVersion) {
-      return errorResponse(409, 'import.pack_version_downgrade');
+      if (typeof parsedManifest.updatedAtMs !== 'number' || !Array.isArray(parsedManifest.packs)) {
+        return Response.json(
+          { ok: false, errorCode: 'sync.failed_retry', message: '现有书包清单结构异常，已拒绝覆盖写入。' },
+          { status: 500 },
+        );
+      }
+      manifest = { updatedAtMs: parsedManifest.updatedAtMs, packs: parsedManifest.packs };
     }
 
     const sha256 = await sha256HexBytes(rawBytes);
-    await bucket.put('packs/' + packId + '.glint.json', rawBytes, {
-      httpMetadata: { contentType: 'application/json; charset=utf-8' },
-      customMetadata: { packId, packVersion: String(pack.packVersion), sha256 },
-    });
+    // 版本降级与同版本异内容保护（M-03）：
+    // - 更低版本一律 409；
+    // - 相同版本仅允许同 sha256 幂等重传，异内容必须升版，避免新老客户端同版本号内容分叉。
+    const existingEntry = manifest.packs.find((entry) => entry.packId === packId);
+    if (existingEntry !== undefined) {
+      if (pack.packVersion < existingEntry.packVersion) {
+        return errorResponse(409, 'import.pack_version_downgrade');
+      }
+      if (
+        pack.packVersion === existingEntry.packVersion &&
+        typeof existingEntry.sha256 === 'string' &&
+        existingEntry.sha256.length > 0 &&
+        existingEntry.sha256 !== sha256
+      ) {
+        return errorResponse(
+          409,
+          'import.pack_version_downgrade',
+          undefined,
+          `书包 ${packId} v${pack.packVersion} 已存在但内容摘要不同，请升级 packVersion 后再上传。`,
+        );
+      }
+    }
 
     const entry: ManifestEntry = {
       packId,
@@ -197,9 +219,30 @@ export function createAdminPackRoutes() {
     const nextPacks = [entry, ...manifest.packs.filter((item) => item.packId !== packId)]
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.packId.localeCompare(b.packId));
     manifest = { updatedAtMs: nowMs, packs: nextPacks };
-    await bucket.put('manifest.json', JSON.stringify(manifest), {
-      httpMetadata: { contentType: 'application/json; charset=utf-8' },
-    });
+
+    const packWrite = {
+      key: 'packs/' + packId + '.glint.json',
+      value: rawBytes,
+      options: {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' },
+        customMetadata: { packId, packVersion: String(pack.packVersion), sha256 },
+      },
+    };
+    const manifestWrite = {
+      key: 'manifest.json',
+      value: JSON.stringify(manifest),
+      options: {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      },
+    };
+
+    if (typeof bucket.putMany === 'function') {
+      // D1 存储支持书包与 manifest 单事务共同提交，避免双写分离。
+      await bucket.putMany([packWrite, manifestWrite]);
+    } else {
+      await bucket.put(packWrite.key, packWrite.value, packWrite.options);
+      await bucket.put(manifestWrite.key, manifestWrite.value, manifestWrite.options);
+    }
 
     return c.json({ ok: true, entry });
   });

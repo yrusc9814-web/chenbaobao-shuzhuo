@@ -46,10 +46,19 @@ export interface BookPackStoredObject {
   json<T = unknown>(): Promise<T>;
 }
 
+/** `putMany()` 单条写入项。 */
+export interface BookPackPutEntry {
+  readonly key: string;
+  readonly value: BookPackPutValue;
+  readonly options?: BookPackPutOptions;
+}
+
 /** 路由层使用的最小书包存储接口。 */
 export interface BookPackStore {
   get(key: string): Promise<BookPackStoredObject | null>;
   put(key: string, value: BookPackPutValue, options?: BookPackPutOptions): Promise<unknown>;
+  /** 可选多对象原子提交（D1 单事务 batch 写入书包与 manifest；R2 可不实现）。 */
+  putMany?(entries: readonly BookPackPutEntry[]): Promise<void>;
 }
 
 interface PackObjectMetaRow {
@@ -207,12 +216,19 @@ export class D1BookPackStore implements BookPackStore {
     };
   }
 
-  async put(key: string, value: BookPackPutValue, options: BookPackPutOptions = {}): Promise<{
-    key: string;
-    size: number;
-    etag: string;
-    httpEtag: string;
-    uploaded: Date;
+  private async buildPutBatch(
+    key: string,
+    value: BookPackPutValue,
+    options: BookPackPutOptions = {},
+  ): Promise<{
+    statements: D1PreparedStatement[];
+    result: {
+      key: string;
+      size: number;
+      etag: string;
+      httpEtag: string;
+      uploaded: Date;
+    };
   }> {
     const bytes = toBytes(value);
     const digestHex = bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
@@ -241,10 +257,36 @@ export class D1BookPackStore implements BookPackStore {
           .bind(key, index, bytes.slice(start, end)),
       );
     }
+    return {
+      statements,
+      result: { key, size: bytes.byteLength, etag, httpEtag, uploaded: new Date(updatedAtMs) },
+    };
+  }
+
+  async put(key: string, value: BookPackPutValue, options: BookPackPutOptions = {}): Promise<{
+    key: string;
+    size: number;
+    etag: string;
+    httpEtag: string;
+    uploaded: Date;
+  }> {
+    const { statements, result } = await this.buildPutBatch(key, value, options);
     // 单事务原子替换：旧分块全部删除 + 元数据刷新 + 新分块写入，任一步失败整体回滚。
     await this.db.batch(statements);
+    return result;
+  }
 
-    return { key, size: bytes.byteLength, etag, httpEtag, uploaded: new Date(updatedAtMs) };
+  /** 多对象单事务原子提交（例如书包分块与 manifest.json 共同成败）。 */
+  async putMany(entries: readonly BookPackPutEntry[]): Promise<void> {
+    if (entries.length === 0) {
+      return;
+    }
+    const statements: D1PreparedStatement[] = [];
+    for (const entry of entries) {
+      const built = await this.buildPutBatch(entry.key, entry.value, entry.options);
+      statements.push(...built.statements);
+    }
+    await this.db.batch(statements);
   }
 }
 

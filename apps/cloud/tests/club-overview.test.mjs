@@ -872,5 +872,88 @@ describe('shared highlights', () => {
     const liveHighlights = await list();
     expect(liveHighlights.map((row) => row.highlightId)).toEqual(['h-seq-live']);
     expect(liveHighlights[0].quote).toBe('最新共享');
+
+    // 4. B-02：highlight_delete 先于 highlight_upsert 到达/投影时必须落墓碑占位，
+    // 后续较旧 server_seq 的共享 upsert 绝不能让已删批注复活。
+    const deleteFirst = await push(envState, memberA.token, [{
+      clientEventId: 'seq-del-first-tombstone',
+      schemaVersion: 1,
+      localDate: '2026-01-15',
+      historical: false,
+      type: 'highlight_delete',
+      payload: { highlightId: 'h-tombstone-first' },
+    }]);
+    expect(deleteFirst.status).toBe(200);
+    const tombstoneRow = envState.db
+      .prepare('SELECT shared_to_club, deleted_at_ms, server_seq, quote FROM club_highlights WHERE member_id = ? AND highlight_id = ?')
+      .bind(memberA.member.id, 'h-tombstone-first')
+      .first();
+    expect(tombstoneRow).toBeTruthy();
+    expect(tombstoneRow.shared_to_club).toBe(0);
+    expect(tombstoneRow.deleted_at_ms).not.toBeNull();
+    expect(tombstoneRow.quote).toBe('');
+
+    // 抬高墓碑水位为 500，模拟并发乱序下较旧 server_seq 的 highlight_upsert 迟到。
+    envState.db
+      .prepare('UPDATE club_highlights SET server_seq = 500 WHERE member_id = ? AND highlight_id = ?')
+      .bind(memberA.member.id, 'h-tombstone-first')
+      .run();
+    const lateOldUpsert = await push(envState, memberA.token, [
+      highlightEvent('h-tombstone-first', {
+        sharedToClub: true,
+        quote: '迟到的旧共享绝不能复活',
+        clientEventId: 'seq-upsert-late-blocked',
+      }),
+    ]);
+    expect(lateOldUpsert.status).toBe(200);
+    expect(lateOldUpsert.json.acks[0].serverSeq).toBeLessThan(500);
+    expect((await list()).some((row) => row.highlightId === 'h-tombstone-first')).toBe(false);
+
+    // 5. B-01：若首次 sync_events 入库后投影中途失败（projected_at_ms IS NULL），
+    // 客户端重试同一 clientEventId 必须补跑权威投影后才返回 ACK，且不采用篡改载荷。
+    const unprojectedEvent = {
+      clientEventId: 'retry-proj-recovery-1',
+      schemaVersion: 1,
+      localDate: '2026-01-15',
+      historical: false,
+      type: 'highlight_delete',
+      payload: { highlightId: 'h-seq-live' },
+    };
+    envState.db
+      .prepare(
+        'INSERT INTO sync_events (server_seq, member_id, device_id, client_event_id, schema_version, event_type, local_date, historical, payload_json, scoring_date, received_at_ms, projected_at_ms) '
+          + 'VALUES (600, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, NULL)',
+      )
+      .bind(
+        memberA.member.id,
+        'dev-1',
+        unprojectedEvent.clientEventId,
+        unprojectedEvent.type,
+        unprojectedEvent.localDate,
+        JSON.stringify(unprojectedEvent),
+        '2026-01-15',
+        NOON + 10 * MINUTE,
+      )
+      .run();
+    // 此时尚未投影，h-seq-live 仍在书院可见。
+    expect((await list()).map((row) => row.highlightId)).toEqual(['h-seq-live']);
+
+    // 重试同 clientEventId（即使重试载荷试图改为不同事件，服务端也必须按库内权威 payload 补跑投影）。
+    const retryRes = await push(envState, memberA.token, [
+      highlightEvent('h-seq-live', {
+        sharedToClub: true,
+        quote: '篡改载荷应被忽略',
+        clientEventId: unprojectedEvent.clientEventId,
+      }),
+    ]);
+    expect(retryRes.status).toBe(200);
+    expect(retryRes.json.acks[0].serverSeq).toBe(600);
+    // 补跑权威删除投影后，h-seq-live 已被撤销展示，且 sync_events.projected_at_ms 已置非空。
+    expect(await list()).toEqual([]);
+    const projectedRow = envState.db
+      .prepare('SELECT projected_at_ms FROM sync_events WHERE member_id = ? AND client_event_id = ?')
+      .bind(memberA.member.id, unprojectedEvent.clientEventId)
+      .first();
+    expect(projectedRow.projected_at_ms).not.toBeNull();
   });
 });

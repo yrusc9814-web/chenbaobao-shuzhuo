@@ -7,8 +7,8 @@
 
 | 内部 family | 上游仓库@tag | 原始文件名 | 原始字节 | 产物文件 | 产物字节 | 目标 UPEM |
 |---|---|---|---|---|---|---|
-| GlintReaderKaiRegular | lxgw/LxgwWenKai@v1.530 | LXGWWenKai-Regular.ttf | 25,928,940 | GlintReaderKai-Regular.ttf | 3,505,720 | 864 |
-| GlintReaderFangSongRegular | TrionesType/zhuque@v0.212 | ZhuqueFangsong-v0.212.zip | 5,743,932 | GlintReaderFangSong-Regular.ttf | 4,509,100 | 300 |
+| GlintReaderKaiRegular | lxgw/LxgwWenKai@v1.530 | LXGWWenKai-Regular.ttf | 25,928,940 | GlintReaderKai-Regular.ttf | 3,506,256 | 864 |
+| GlintReaderFangSongRegular | TrionesType/zhuque@v0.212 | ZhuqueFangsong-v0.212.zip | 5,743,932 | GlintReaderFangSong-Regular.ttf | 4,509,812 | 300 |
 
 为满足资源大小预算，脚本使用 fontTools `scale_upem` 重新量化轮廓坐标。
 按 28dp 字号换算，楷体与仿宋的单次坐标取整误差分别不超过 0.017dp 与 0.047dp。
@@ -39,9 +39,9 @@
 
 #### GlintReaderFangSongRegular 补字来源声明
 
-内置示范书与云端书包字表（共 22 个文件）必需、但上游源字体物理未收录的 20 个码点，已按下列来源补入：
+内置示范书与云端书包字表（共 22 个文件）必需、但上游源字体物理未收录的 22 个码点，已按下列来源补入：
 - 补自 **LXGW WenKai**，共 19 个码点：`U+2236` `U+2460` `U+2461` `U+2462` `U+2463` `U+2464` `U+2465` `U+2466` `U+2467` `U+2468` `U+2469` `U+246A` `U+246B` `U+25CB` `U+25CE` `U+FE30` `U+FF0B` `U+FF1D` `U+FF1E`
-- 补自 **Noto Serif SC**，共 1 个码点：`U+8C90`
+- 补自 **Noto Serif SC**，共 3 个码点：`U+25CC` `U+25CF` `U+8C90`
 以上补缺字形均来自 SIL OFL 1.1 授权字体（LXGW WenKai：Copyright 2021-2026 LXGW；Noto Serif SC：Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Noto R' and 'Noto Serif'. Noto Serif SC 补缺字形按 SIL OFL 1.1 授权嵌入本 Modified Version。），以 Modified Version 形式嵌入，未触发任何 Reserved Font Name。
 
 ### Noto Serif SC（补字来源）

@@ -5,6 +5,7 @@ import {
   BookPackUpgradeError,
   computeChapterHash,
   computeQuestionHash,
+  computeRawBytesSha256Hex,
   normalizeTextForHash,
   parseAndNormalizeBookPack,
   planBookPackUpgrade,
@@ -428,6 +429,18 @@ describe('章节哈希', () => {
     const b = computeChapterHash('第一章', ['雪落在废墟之下。']);
 
     expect(a).not.toBe(b);
+  });
+
+  it('computeRawBytesSha256Hex 对 Uint8Array 与字符串产出一致的 SHA-256 摘要', () => {
+    const text = 'hello glint 云端书包';
+    const bytes = new TextEncoder().encode(text);
+    const fromBytes = computeRawBytesSha256Hex(bytes);
+    const fromString = computeRawBytesSha256Hex(text);
+    expect(fromBytes).toMatch(HEX_64);
+    expect(fromBytes).toBe(fromString);
+    expect(computeRawBytesSha256Hex('')).toBe(
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    );
   });
 });
 

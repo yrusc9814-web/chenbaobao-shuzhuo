@@ -153,13 +153,19 @@ describe('pack manifest', () => {
     expect(upload.status).toBe(503);
   });
 
-  it('falls back to an empty manifest when manifest.json is corrupt', async () => {
+  it('falls back to an empty manifest when manifest.json is corrupt on GET, but refuses Admin PUT with 500 (M-02)', async () => {
     const envState = makeEnv();
     const { admin } = await setupClub(envState);
     await envState.bucket.put('manifest.json', '{not json');
     const res = await getJson(await envState.app(), '/api/v1/packs/manifest', envState.env, bearer(admin.token));
     expect(res.status).toBe(200);
     expect(res.json).toEqual({ ok: true, updatedAtMs: null, packs: [] });
+
+    // Admin PUT 遇到损坏清单必须 fail-closed 报 500，绝不把坏清单重置为空并抹掉其余书目。
+    const putRes = await putPack(envState, admin.token, 'pack-1', packFixture());
+    expect(putRes.status).toBe(500);
+    expect(await (await envState.bucket.get('manifest.json')).text()).toBe('{not json');
+    expect(envState.bucket.dumpKeys()).toEqual(['manifest.json']);
   });
 });
 
@@ -370,9 +376,19 @@ describe('pack downgrade protection', () => {
     const manifestAfter = JSON.parse(await (await envState.bucket.get('manifest.json')).text());
     expect(manifestAfter).toEqual(manifestBefore);
 
-    // Same version is allowed (idempotent re-upload) and is not a downgrade.
+    // Same version with identical bytes is allowed (idempotent re-upload) and is not a downgrade.
     const same = await putPack(envState, admin.token, 'pack-1', packFixture({ packVersion: 2 }));
     expect(same.status).toBe(200);
+
+    // Same version with DIFFERENT content (sha256 mismatch) must be rejected with 409 (M-03).
+    const mutatedSameVersion = packFixture({
+      packVersion: 2,
+      book: { ...packFixture().book, title: '同版本篡改标题' },
+    });
+    const mutatedRes = await putPack(envState, admin.token, 'pack-1', mutatedSameVersion);
+    expect(mutatedRes.status).toBe(409);
+    expect((await mutatedRes.json()).errorCode).toBe('import.pack_version_downgrade');
+    expect(envState.bucket.rawBytes('packs/pack-1.glint.json')).toEqual(bytesBefore);
   });
 });
 

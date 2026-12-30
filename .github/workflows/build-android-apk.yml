@@ -465,6 +465,7 @@ jobs:
         shell: bash
         run: |
           rm -f "$RUNNER_TEMP/glint-release.keystore" "$RUNNER_TEMP/glint-probe-dryrun.keystore"
+          rm -f apps/mobile/android/app/build.gradle
           {
             echo "ANDROID_KEYSTORE_FILE="
             echo "ANDROID_KEYSTORE_PASSWORD="

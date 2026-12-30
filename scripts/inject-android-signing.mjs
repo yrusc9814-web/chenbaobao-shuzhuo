@@ -142,14 +142,19 @@ function findMatchingBrace(text, openBraceIndex) {
 }
 
 // ---- build the release signingConfig block ----
-const escapeGroovy = (s) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-const keystoreFileGroovy = escapeGroovy(keystoreFile);
+// Security (M-09): NEVER interpolate plaintext keystore/key passwords into
+// build.gradle. Emit runtime System.getenv(...) lookups so secrets stay in
+// process memory and never touch disk even if Gradle fails or workspace persists.
+const ENV_STORE_FILE_EXPR = "storeFile file(System.getenv('ANDROID_KEYSTORE_FILE'))";
+const ENV_STORE_PASS_EXPR = "storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')";
+const ENV_KEY_ALIAS_EXPR = "keyAlias System.getenv('ANDROID_KEY_ALIAS')";
+const ENV_KEY_PASS_EXPR = "keyPassword System.getenv('ANDROID_KEY_PASSWORD')";
 const releaseConfigBlock = [
   '        release {',
-  `            storeFile file('${keystoreFileGroovy}')`,
-  `            storePassword '${escapeGroovy(keystorePassword)}'`,
-  `            keyAlias '${escapeGroovy(keyAlias)}'`,
-  `            keyPassword '${escapeGroovy(keyPassword)}'`,
+  `            ${ENV_STORE_FILE_EXPR}`,
+  `            ${ENV_STORE_PASS_EXPR}`,
+  `            ${ENV_KEY_ALIAS_EXPR}`,
+  `            ${ENV_KEY_PASS_EXPR}`,
   '        }',
 ].join('\n');
 
@@ -181,20 +186,20 @@ let next = content;
 
 // ---- 1. inject release signingConfig (after debug block, before closing brace) ----
 if (alreadyInjected) {
-  // verify existing values match current env
-  if (!next.includes(`storeFile file('${keystoreFileGroovy}')`)) {
-    fail('signingConfigs.release already present but storeFile does not match ANDROID_KEYSTORE_FILE');
+  // verify existing block uses env-backed signing expressions (never plaintext)
+  if (!next.includes(ENV_STORE_FILE_EXPR)) {
+    fail('signingConfigs.release already present but storeFile does not use System.getenv(ANDROID_KEYSTORE_FILE)');
   }
-  if (!next.includes(`storePassword '${escapeGroovy(keystorePassword)}'`)) {
-    fail('signingConfigs.release already present but storePassword does not match env');
+  if (!next.includes(ENV_STORE_PASS_EXPR)) {
+    fail('signingConfigs.release already present but storePassword does not use System.getenv(ANDROID_KEYSTORE_PASSWORD)');
   }
-  if (!next.includes(`keyAlias '${escapeGroovy(keyAlias)}'`)) {
-    fail('signingConfigs.release already present but keyAlias does not match ANDROID_KEY_ALIAS');
+  if (!next.includes(ENV_KEY_ALIAS_EXPR)) {
+    fail('signingConfigs.release already present but keyAlias does not use System.getenv(ANDROID_KEY_ALIAS)');
   }
-  if (!next.includes(`keyPassword '${escapeGroovy(keyPassword)}'`)) {
-    fail('signingConfigs.release already present but keyPassword does not match env');
+  if (!next.includes(ENV_KEY_PASS_EXPR)) {
+    fail('signingConfigs.release already present but keyPassword does not use System.getenv(ANDROID_KEY_PASSWORD)');
   }
-  console.error('[inject-android-signing] signingConfigs.release already present and consistent with env');
+  console.error('[inject-android-signing] signingConfigs.release already present and env-backed');
 } else {
   const scOpen = next.indexOf(ANCHOR_SIGNING_CONFIGS);
   const scBrace = findBlockStart(next, scOpen);
@@ -259,7 +264,11 @@ if (!next.includes('signingConfigs.release')) {
 if (!next.includes(DIAGNOSTICS_MARKER)) {
   fail('final assertion failed: diagnostics task missing');
 }
+// Hard security invariant (M-09): plaintext passwords must NEVER appear in build.gradle.
+if (next.includes(keystorePassword) || next.includes(keyPassword)) {
+  fail('final security assertion failed: plaintext signing password detected in build.gradle');
+}
 
 // ---- write ----
 writeFileSync(gradlePath, next, 'utf8');
-console.log(`Injected release signing config into ${gradlePath}`);
+console.log(`Injected env-backed release signing config into ${gradlePath}`);

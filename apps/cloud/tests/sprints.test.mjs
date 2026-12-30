@@ -620,4 +620,60 @@ describe('隔离日常分 + 周一 00:00 统一结算 +50/+30/+20', () => {
     const history = again.json.leaderboard.find((entry) => entry.memberId === admin.member.id);
     expect(history.sprintBonusPoints).toBe(50);
   });
+
+  it('截止边界一致性：window_end_ms 当毫秒不提前结算，已结算后迟到提交不得写入 eligible_for_leaderboard=1（M-08）', async () => {
+    const envState = makeEnv(FRIDAY_18, { bookPacks: makeBucket() });
+    const { admin, members } = await setupClub(envState);
+    const app = await envState.app();
+    const created = await createSprint(envState, admin.token, { packId: PACK_ID });
+    const sprintId = created.json.sprint.id;
+    const windowEndMs = created.json.sprint.windowEndMs;
+
+    // 两位成员在截止前 60 秒开赛。
+    envState.setNow(windowEndMs - 60_000);
+    const start0 = await postJson(app, `/api/v1/sprints/${sprintId}/start`, {}, envState.env, bearer(members[0].token));
+    const start1 = await postJson(app, `/api/v1/sprints/${sprintId}/start`, {}, envState.env, bearer(members[1].token));
+    expect(start0.status).toBe(200);
+    expect(start1.status).toBe(200);
+
+    // 1) 恰好在 window_end_ms 触发读接口不应提前结算，成员0 恰好在截止毫秒交卷仍合法入榜。
+    envState.setNow(windowEndMs);
+    const currentAtEdge = await getJson(app, '/api/v1/sprints/current', envState.env, bearer(admin.token));
+    expect(currentAtEdge.status).toBe(200);
+    expect(currentAtEdge.json.sprint.settledAtMs).toBeNull();
+
+    const subAtEdge = await postJson(
+      app,
+      `/api/v1/sprints/${sprintId}/submit`,
+      { answers: correctAnswersFor(start0.json.questions, 0), clientElapsedSeconds: 60 },
+      envState.env,
+      bearer(members[0].token),
+    );
+    expect(subAtEdge.status).toBe(200);
+    expect(subAtEdge.json.submission.eligibleForLeaderboard).toBe(true);
+
+    // 2) window_end_ms + 1 触发结算：成员0 获得第 1 名与 +50 奖励。
+    envState.setNow(windowEndMs + 1);
+    const afterEnd = await getJson(app, '/api/v1/sprints/current', envState.env, bearer(admin.token));
+    expect(afterEnd.status).toBe(200);
+    expect(afterEnd.json.sprint.settledAtMs).toBe(windowEndMs + 1);
+
+    // 3) 模拟成员1 原本在截止时刻发起的在途请求晚于结算落库（时钟仍为 windowEndMs，但赛事 settled_at_ms 已非空）：
+    // 不得写入 eligible_for_leaderboard = 1，避免榜单出现无名次无奖励的分裂记录。
+    envState.setNow(windowEndMs);
+    const lateRaced = await postJson(
+      app,
+      `/api/v1/sprints/${sprintId}/submit`,
+      { answers: correctAnswersFor(start1.json.questions, 0), clientElapsedSeconds: 60 },
+      envState.env,
+      bearer(members[1].token),
+    );
+    expect(lateRaced.status).toBe(200);
+    expect(lateRaced.json.submission.eligibleForLeaderboard).toBe(false);
+    expect(lateRaced.json.submission.rank).toBeNull();
+    expect(lateRaced.json.submission.bonusPoints).toBe(0);
+    expect(lateRaced.json.leaderboard.map((row) => row.memberId)).toEqual([members[0].member.id]);
+    expect(lateRaced.json.leaderboard[0].rank).toBe(1);
+    expect(lateRaced.json.leaderboard[0].bonusPoints).toBe(50);
+  });
 });

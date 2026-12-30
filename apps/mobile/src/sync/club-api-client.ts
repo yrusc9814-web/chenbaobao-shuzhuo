@@ -662,6 +662,7 @@ export class ClubApiClient {
       }, this.timeoutMs);
     }
     let response: Response;
+    let text = '';
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
@@ -669,17 +670,16 @@ export class ClubApiClient {
         ...(payload === undefined ? {} : { body: payload }),
         ...(controller === null ? {} : { signal: controller.signal }),
       });
+      // 正文读取保持在超时守卫内（N-03），避免弱网流式读取无限悬挂。
+      text = await response.text();
     } catch (error) {
+      return classifyFetchRejection(error, timedOut, this.timeoutMs);
+    } finally {
       if (timer !== null) {
         clearTimeout(timer);
       }
-      return classifyFetchRejection(error, timedOut, this.timeoutMs);
-    }
-    if (timer !== null) {
-      clearTimeout(timer);
     }
 
-    const text = await response.text().catch(() => '');
     const parsed = text.length > 0 ? parseJsonSafe(text) : null;
     if (response.status < 200 || response.status >= 300) {
       return parseHttpErrorBody(
@@ -945,8 +945,8 @@ export class ClubApiClient {
   /**
    * `GET /api/v1/packs/:packId`。
    *
-   * 成功返回原始 UTF-8 JSON 正文（不做 JSON.parse），保留
-   * `x-glint-pack-version` / `etag` 响应头；失败走统一错误解析。
+   * 成功返回原始 UTF-8 JSON 正文与精确原始字节（不做 JSON.parse），保留
+   * `x-glint-pack-version` / `etag` 响应头；正文读取全程受超时守卫保护（N-03 / M-04）。
    */
   async downloadPack(
     token: string,
@@ -955,6 +955,7 @@ export class ClubApiClient {
     ClubApiResult<{
       packId: string;
       rawText: string;
+      rawBytes: Uint8Array;
       packVersionHeader: string | null;
       etag: string | null;
     }>
@@ -979,6 +980,8 @@ export class ClubApiClient {
       }, this.timeoutMs);
     }
     let response: Response;
+    let text = '';
+    let rawBytes: Uint8Array = new Uint8Array(0);
     try {
       response = await this.fetchImpl(`${this.baseUrl}/api/v1/packs/${encodeURIComponent(packId)}`, {
         method: 'GET',
@@ -988,16 +991,24 @@ export class ClubApiClient {
         },
         ...(controller === null ? {} : { signal: controller.signal }),
       });
+      if (response.status >= 200 && response.status < 300) {
+        if (typeof response.arrayBuffer === 'function') {
+          rawBytes = new Uint8Array(await response.arrayBuffer());
+          text = new TextDecoder('utf-8').decode(rawBytes);
+        } else {
+          text = await response.text();
+          rawBytes = new TextEncoder().encode(text);
+        }
+      } else {
+        text = await response.text();
+      }
     } catch (error) {
+      return classifyFetchRejection(error, timedOut, this.timeoutMs);
+    } finally {
       if (timer !== null) {
         clearTimeout(timer);
       }
-      return classifyFetchRejection(error, timedOut, this.timeoutMs);
     }
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-    const text = await response.text().catch(() => '');
     if (response.status < 200 || response.status >= 300) {
       return parseHttpErrorBody(response.status, parseJsonSafe(text), [token]);
     }
@@ -1009,6 +1020,7 @@ export class ClubApiClient {
       data: {
         packId,
         rawText: text,
+        rawBytes,
         packVersionHeader: packVersionHeader !== null && packVersionHeader.length > 0 ? packVersionHeader : null,
         etag: etag !== null && etag.length > 0 ? etag : null,
       },

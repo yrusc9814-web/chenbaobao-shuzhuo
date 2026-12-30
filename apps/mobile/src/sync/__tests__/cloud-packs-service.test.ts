@@ -1,12 +1,13 @@
 /**
  * 云书包纯函数与服务层单测（T-M4-B4）：diff 三态 / 字节格式化 / Toast 文案，
- * 以及 21 本内置书 + 6 本云端《毛选》协同入库端到端用例（VAN-405）。
+ * 以及 21 本内置书 + 9 本云端书库（book-22..30）协同入库端到端用例（VAN-405 / VAN-418）。
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join as joinPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
+import { computeRawBytesSha256Hex } from '@glint/core';
 
 import { bootstrapLocalDatabase, seedRemainingDemoBooks } from '../../db/bootstrap';
 import { DEMO_BOOK_PACK_IDS } from '../../db/demo-packs';
@@ -186,7 +187,7 @@ describe('describeCloudPackApplyToast', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 21 本内置书 + 6 本云端《毛选》协同（VAN-405）
+// 21 本内置书 + 9 本云端书库（book-22..30）协同（VAN-405 / VAN-418）
 // ---------------------------------------------------------------------------
 
 const CLOUD_PACK_IDS = [
@@ -196,6 +197,15 @@ const CLOUD_PACK_IDS = [
   'book-25-tong-yi-zhan-xian-ce-lue',
   'book-26-mao-dun-lun',
   'book-27-lun-chi-jiu-zhan',
+  'book-28-bie-rang-hou-zi-tiao-hui-bei-shang',
+  'book-29-xue-hui-shuo-bu',
+  'book-30-jie-xian',
+] as const;
+
+const NEW_CLOUD_PACK_IDS = [
+  'book-28-bie-rang-hou-zi-tiao-hui-bei-shang',
+  'book-29-xue-hui-shuo-bu',
+  'book-30-jie-xian',
 ] as const;
 
 const REAL_CLOUD_PACKS_DIR = fileURLToPath(
@@ -230,8 +240,8 @@ function buildFallbackCloudPack(packId: string, index: number): CloudPackFixture
       title: `云端测试书 ${index + 1}`,
       author: '测试作者',
       kind: 'methodology',
-      subtitle: '21+6 协同测试',
-      summary: '用于验证 21 本内置书与 6 本云端书包协同入库。',
+      subtitle: '21+9 协同测试',
+      summary: '用于验证 21 本内置书与 9 本云端书包协同入库。',
       cover: {},
     },
     chapters: [{ id: 'ch-1', index: 0, title: '第一章', paragraphs: [paragraph] }],
@@ -303,10 +313,10 @@ function buildFallbackCloudPack(packId: string, index: number): CloudPackFixture
   };
 }
 
-/** 优先读取本机真实 `_cloud_packs` 6 本《毛选》，缺失时回退结构完整夹具。 */
-function loadSixCloudPacks(): CloudPackFixture[] {
+/** 优先读取本机真实 `_cloud_packs` 9 本，缺失时回退结构完整夹具。 */
+function loadCloudPacks(): CloudPackFixture[] {
   return CLOUD_PACK_IDS.map((packId, index) => {
-    const filePath = join(REAL_CLOUD_PACKS_DIR, `${packId}.glint.json`);
+    const filePath = joinPath(REAL_CLOUD_PACKS_DIR, `${packId}.glint.json`);
     if (existsSync(filePath)) {
       return JSON.parse(readFileSync(filePath, 'utf8')) as CloudPackFixture;
     }
@@ -314,9 +324,58 @@ function loadSixCloudPacks(): CloudPackFixture[] {
   });
 }
 
-describe('21 本内置书与 6 本云端《毛选》协同（VAN-405）', () => {
-  it('初始 21 本内置书不变；6 本全部 not_installed/下载；下载一本后本地 22 本且内容完整可读可练', async () => {
-    const cloudPacks = loadSixCloudPacks();
+/** 校验某本云端书包入库后的章节 / 知识卡 / 题目 / 对抗剧本 / 金句与练习范围完整一致。 */
+async function assertInstalledPackComplete(
+  driver: Parameters<typeof listPracticeScopeBooks>[0],
+  bookId: string,
+  pack: CloudPackFixture,
+): Promise<void> {
+  const detail = await getBookDetail(driver, bookId);
+  expect(detail).not.toBeNull();
+  expect(detail?.chapters).toHaveLength(pack.chapters.length);
+  expect(detail?.questionCount).toBe(pack.questions.length);
+
+  const chapterRow = await driver.getFirst<{ readonly n: number }>(
+    'SELECT COUNT(*) AS n FROM chapters WHERE book_id = ? AND archived = 0',
+    [bookId],
+  );
+  const cardRow = await driver.getFirst<{ readonly n: number }>(
+    'SELECT COUNT(*) AS n FROM knowledge_cards WHERE book_id = ? AND archived = 0',
+    [bookId],
+  );
+  const questionRow = await driver.getFirst<{ readonly n: number }>(
+    'SELECT COUNT(*) AS n FROM questions WHERE book_id = ? AND archived = 0',
+    [bookId],
+  );
+  const inspirationRow = await driver.getFirst<{
+    readonly n: number;
+    readonly nonEmpty: number | null;
+  }>(
+    "SELECT COUNT(*) AS n, SUM(CASE WHEN quote <> '' THEN 1 ELSE 0 END) AS nonEmpty FROM inspirations WHERE book_id = ? AND archived = 0",
+    [bookId],
+  );
+  const scenarioRow = await driver.getFirst<{ readonly n: number }>(
+    'SELECT COUNT(*) AS n FROM roleplay_scenarios WHERE book_id = ? AND archived = 0',
+    [bookId],
+  );
+  expect(chapterRow?.n).toBe(pack.chapters.length);
+  expect(cardRow?.n).toBe(pack.knowledgeCards.length);
+  expect(questionRow?.n).toBe(pack.questions.length);
+  expect(inspirationRow?.n).toBe(pack.inspirations.length);
+  expect(inspirationRow?.nonEmpty).toBe(pack.inspirations.length);
+  expect(scenarioRow?.n).toBe(pack.roleplayScenarios.length);
+
+  const scopeBooks = await listPracticeScopeBooks(driver);
+  const scope = scopeBooks.find((item) => item.bookId === bookId);
+  expect(scope).toBeDefined();
+  expect(scope?.questionCount).toBe(pack.questions.length);
+  expect(scope?.cardCount).toBe(pack.knowledgeCards.length);
+  expect(scope?.scenarioCount).toBe(pack.roleplayScenarios.length);
+}
+
+describe('21 本内置（book-01..21）+ 9 本云端（book-22..30）= 30 本全库协同（VAN-405 / VAN-418）', () => {
+  it('初始 21 本内置书不变；9 本云端全部 not_installed/下载；依次入库 book-28/29/30 后本地 22→24 本且内容完整可读可练', async () => {
+    const cloudPacks = loadCloudPacks();
     const env = await createCloudTestEnv();
     const admin = await env.createDevice('admin');
     const member = await env.createDevice('member');
@@ -365,7 +424,7 @@ describe('21 本内置书与 6 本云端《毛选》协同（VAN-405）', () => 
       expect(join.ok).toBe(true);
       if (!join.ok) throw new Error('成员加入失败');
 
-      // 3) 管理员逆序上传 6 本《毛选》并推进时钟，使云端 manifest 顺序为 book-22 → book-27
+      // 3) 管理员逆序上传 9 本云端书包并推进时钟，使云端 manifest 顺序为 book-22 → book-30
       for (let index = cloudPacks.length - 1; index >= 0; index -= 1) {
         const pack = cloudPacks[index]!;
         env.clock.nowMs += 1000;
@@ -378,7 +437,7 @@ describe('21 本内置书与 6 本云端《毛选》协同（VAN-405）', () => 
         expect(upload.ok, `${pack.packId} 上传失败`).toBe(true);
       }
 
-      // 4) 成员拉取云端清单：顺序保持 book-22 → book-27
+      // 4) 成员拉取云端清单：顺序保持 book-22 → book-30
       const manifestResult = await fetchCloudPackManifest(member.driver, member.secrets, {
         fetchImpl: member.fetchImpl,
       });
@@ -386,7 +445,7 @@ describe('21 本内置书与 6 本云端《毛选》协同（VAN-405）', () => 
       if (!manifestResult.ok) throw new Error('拉取云端清单失败');
       expect(manifestResult.manifest.packs.map((entry) => entry.packId)).toEqual([...CLOUD_PACK_IDS]);
 
-      // 5) 初始 diff：6 本全部 not_installed，操作文案「下载」，顺序不变
+      // 5) 初始 diff：9 本全部 not_installed，操作文案「下载」，顺序不变
       const initialLocalBooks: CloudPackLocalBook[] = initialBooks.map((book) => ({
         id: book.id,
         packId: book.packId,
@@ -397,103 +456,259 @@ describe('21 本内置书与 6 本云端《毛选》协同（VAN-405）', () => 
       expect(initialDiff.every((item) => item.status === 'not_installed')).toBe(true);
       const initialView = buildCloudPackViewItems(manifestResult.manifest.packs, initialLocalBooks);
       expect(initialView.every((item) => item.actionLabel === '下载')).toBe(true);
-      // 6) 任取一本真实结构书包（优先《矛盾论》）下载入库
-      const targetPack = cloudPacks.find((pack) => pack.packId === 'book-26-mao-dun-lun') ?? cloudPacks[0]!;
-      const apply = await downloadAndApplyCloudPack(
-        member.driver,
-        member.secrets,
-        targetPack.packId,
-        { fetchImpl: member.fetchImpl, nowMs: env.clock.nowMs },
-      );
-      expect(apply.ok).toBe(true);
-      if (!apply.ok) throw new Error(`下载失败：${apply.errorCode ?? apply.kind}`);
-      expect(apply.action).toBe('inserted');
-      expect(apply.packVersion).toBe(1);
-      const targetBookId = apply.bookId;
+      // 6) 依次下载新增的 book-28/29/30：首次入库后本地书房为 22 本（21 内置 + 1 云端），
+      //    三本合计覆盖新增 44 张知识卡体系，其余 6 本《毛选》保持 not_installed。
+      const downloadedBookIds: string[] = [];
+      for (const [offset, packId] of NEW_CLOUD_PACK_IDS.entries()) {
+        const targetPack = cloudPacks.find((pack) => pack.packId === packId);
+        expect(targetPack, `${packId} 应在云端清单元数据中`).toBeDefined();
+        if (!targetPack) throw new Error(`缺少云端书包：${packId}`);
 
-      // 7) 本地书籍总数变为 22，21 本内置书零影响
-      const booksAfter = await listLibraryBooks(member.driver);
-      expect(booksAfter).toHaveLength(22);
-      const packIdsAfter = booksAfter.map((book) => book.packId);
-      for (const builtinPackId of DEMO_BOOK_PACK_IDS) {
-        expect(packIdsAfter, `内置书 ${builtinPackId} 应保持存在`).toContain(builtinPackId);
+        const manifestEntry = manifestResult.manifest.packs.find((entry) => entry.packId === targetPack.packId);
+        expect(manifestEntry, `${packId} 应有清单元数据`).toBeDefined();
+
+        const apply = await downloadAndApplyCloudPack(
+          member.driver,
+          member.secrets,
+          targetPack.packId,
+          {
+            fetchImpl: member.fetchImpl,
+            nowMs: env.clock.nowMs,
+            ...(manifestEntry !== undefined ? { expectedManifestEntry: manifestEntry } : {}),
+          },
+        );
+        expect(apply.ok).toBe(true);
+        if (!apply.ok) throw new Error(`下载失败：${apply.errorCode ?? apply.kind}`);
+        expect(apply.action).toBe('inserted');
+        expect(apply.packVersion).toBe(1);
+        downloadedBookIds.push(apply.bookId);
+
+        // 本地书籍总数逐步变为 22 / 23 / 24，21 本内置书零影响
+        const expectedCount = 22 + offset;
+        const booksNow = await listLibraryBooks(member.driver);
+        expect(booksNow).toHaveLength(expectedCount);
+        const packIdsNow = booksNow.map((book) => book.packId);
+        for (const builtinPackId of DEMO_BOOK_PACK_IDS) {
+          expect(packIdsNow, `内置书 ${builtinPackId} 应保持存在`).toContain(builtinPackId);
+        }
+        const installedBook = booksNow.find((book) => book.packId === targetPack.packId);
+        expect(installedBook).toBeDefined();
+        expect(installedBook?.id).toBe(apply.bookId);
+        expect(installedBook?.packVersion).toBe(1);
+        expect(installedBook?.chapterCount).toBe(targetPack.chapters.length);
+        expect(installedBook?.questionCount).toBe(targetPack.questions.length);
+
+        // 再次 diff：已入库的 installed，未入库的 not_installed，9 本顺序始终 book-22 → book-30
+        const localBooksNow: CloudPackLocalBook[] = booksNow.map((book) => ({
+          id: book.id,
+          packId: book.packId,
+          packVersion: book.packVersion,
+        }));
+        const diffNow = diffCloudPacksWithLibrary(manifestResult.manifest.packs, localBooksNow);
+        expect(diffNow.map((item) => item.entry.packId)).toEqual([...CLOUD_PACK_IDS]);
+        const installedDiff = diffNow.find((item) => item.entry.packId === targetPack.packId);
+        expect(installedDiff?.status).toBe('installed');
+        expect(installedDiff?.localBookId).toBe(apply.bookId);
+        expect(installedDiff?.localPackVersion).toBe(1);
+        expect(installedDiff?.versionTransitionLabel).toBeNull();
+        expect(diffNow.filter((item) => item.status === 'not_installed')).toHaveLength(9 - (offset + 1));
+
+        const viewNow = buildCloudPackViewItems(manifestResult.manifest.packs, localBooksNow);
+        const installedView = viewNow.find((item) => item.entry.packId === targetPack.packId);
+        expect(installedView?.actionLabel).toBe('已装 v1');
+
+        // 完整可读可练：章节 / 知识卡 / 题目 / 对抗剧本 / 金句与练习范围全部一致
+        await assertInstalledPackComplete(member.driver, apply.bookId, targetPack);
       }
-      const installedBook = booksAfter.find((book) => book.packId === targetPack.packId);
-      expect(installedBook).toBeDefined();
-      expect(installedBook?.packVersion).toBe(1);
-      expect(installedBook?.chapterCount).toBe(targetPack.chapters.length);
-      expect(installedBook?.questionCount).toBe(targetPack.questions.length);
 
-      // 8) 再次 diff：目标书 installed / 已装 v1，其余 5 本仍 not_installed / 下载
-      const localBooksAfter: CloudPackLocalBook[] = booksAfter.map((book) => ({
+      // 7) 三本新增书的知识卡（真实 `_cloud_packs` 下合计 44 张）全部落库
+      const newPackIdSet = new Set<string>(NEW_CLOUD_PACK_IDS);
+      const allRealNewPacksPresent = NEW_CLOUD_PACK_IDS.every((packId) =>
+        existsSync(joinPath(REAL_CLOUD_PACKS_DIR, `${packId}.glint.json`)),
+      );
+      const expectedNewCards = cloudPacks
+        .filter((pack) => newPackIdSet.has(pack.packId))
+        .reduce((sum, pack) => sum + pack.knowledgeCards.length, 0);
+      if (allRealNewPacksPresent) {
+        expect(expectedNewCards).toBe(44);
+      }
+      const cardsTotalRow = await member.driver.getFirst<{ readonly n: number }>(
+        'SELECT COUNT(*) AS n FROM knowledge_cards WHERE book_id IN (?, ?, ?) AND archived = 0',
+        downloadedBookIds,
+      );
+      expect(cardsTotalRow?.n).toBe(expectedNewCards);
+
+      // 8) 最终 diff：3 本新增 installed / 已装 v1，其余 6 本《毛选》仍 not_installed / 下载
+      const finalBooks = await listLibraryBooks(member.driver);
+      expect(finalBooks).toHaveLength(24);
+      const finalLocalBooks: CloudPackLocalBook[] = finalBooks.map((book) => ({
         id: book.id,
         packId: book.packId,
         packVersion: book.packVersion,
       }));
-      const diffAfter = diffCloudPacksWithLibrary(manifestResult.manifest.packs, localBooksAfter);
-      expect(diffAfter.map((item) => item.entry.packId)).toEqual([...CLOUD_PACK_IDS]);
-      const installedDiff = diffAfter.find((item) => item.entry.packId === targetPack.packId);
-      expect(installedDiff?.status).toBe('installed');
-      expect(installedDiff?.localBookId).toBe(targetBookId);
-      expect(installedDiff?.localPackVersion).toBe(1);
-      expect(installedDiff?.versionTransitionLabel).toBeNull();
-      expect(diffAfter.filter((item) => item.status === 'not_installed')).toHaveLength(5);
-
-      const viewAfter = buildCloudPackViewItems(manifestResult.manifest.packs, localBooksAfter);
-      const installedView = viewAfter.find((item) => item.entry.packId === targetPack.packId);
-      expect(installedView?.actionLabel).toBe('已装 v1');
-      for (const item of viewAfter) {
-        if (item.entry.packId !== targetPack.packId) {
+      const finalDiff = diffCloudPacksWithLibrary(manifestResult.manifest.packs, finalLocalBooks);
+      expect(finalDiff.map((item) => item.entry.packId)).toEqual([...CLOUD_PACK_IDS]);
+      expect(finalDiff.filter((item) => item.status === 'installed').map((item) => item.entry.packId))
+        .toEqual([...NEW_CLOUD_PACK_IDS]);
+      expect(finalDiff.filter((item) => item.status === 'not_installed')).toHaveLength(6);
+      const finalView = buildCloudPackViewItems(manifestResult.manifest.packs, finalLocalBooks);
+      for (const item of finalView) {
+        if (newPackIdSet.has(item.entry.packId)) {
+          expect(item.actionLabel).toBe('已装 v1');
+        } else {
           expect(item.actionLabel).toBe('下载');
         }
       }
-
-      // 9) 完整可读可练：章节 / 知识卡 / 题目 / 对抗剧本 / 金句全部入库
-      const detail = await getBookDetail(member.driver, targetBookId);
-      expect(detail).not.toBeNull();
-      expect(detail?.chapters).toHaveLength(targetPack.chapters.length);
-      expect(detail?.questionCount).toBe(targetPack.questions.length);
-
-      const chapterRow = await member.driver.getFirst<{ readonly n: number }>(
-        'SELECT COUNT(*) AS n FROM chapters WHERE book_id = ? AND archived = 0',
-        [targetBookId],
-      );
-      const cardRow = await member.driver.getFirst<{ readonly n: number }>(
-        'SELECT COUNT(*) AS n FROM knowledge_cards WHERE book_id = ? AND archived = 0',
-        [targetBookId],
-      );
-      const questionRow = await member.driver.getFirst<{ readonly n: number }>(
-        'SELECT COUNT(*) AS n FROM questions WHERE book_id = ? AND archived = 0',
-        [targetBookId],
-      );
-      const inspirationRow = await member.driver.getFirst<{
-        readonly n: number;
-        readonly nonEmpty: number | null;
-      }>(
-        "SELECT COUNT(*) AS n, SUM(CASE WHEN quote <> '' THEN 1 ELSE 0 END) AS nonEmpty FROM inspirations WHERE book_id = ? AND archived = 0",
-        [targetBookId],
-      );
-      const scenarioRow = await member.driver.getFirst<{ readonly n: number }>(
-        'SELECT COUNT(*) AS n FROM roleplay_scenarios WHERE book_id = ? AND archived = 0',
-        [targetBookId],
-      );
-      expect(chapterRow?.n).toBe(targetPack.chapters.length);
-      expect(cardRow?.n).toBe(targetPack.knowledgeCards.length);
-      expect(questionRow?.n).toBe(targetPack.questions.length);
-      expect(inspirationRow?.n).toBe(targetPack.inspirations.length);
-      expect(inspirationRow?.nonEmpty).toBe(targetPack.inspirations.length);
-      expect(scenarioRow?.n).toBe(targetPack.roleplayScenarios.length);
-
-      const scopeBooks = await listPracticeScopeBooks(member.driver);
-      const scope = scopeBooks.find((item) => item.bookId === targetBookId);
-      expect(scope).toBeDefined();
-      expect(scope?.questionCount).toBe(targetPack.questions.length);
-      expect(scope?.cardCount).toBe(targetPack.knowledgeCards.length);
-      expect(scope?.scenarioCount).toBe(targetPack.roleplayScenarios.length);
     } finally {
       await member.driver.close().catch(() => undefined);
       await admin.driver.close().catch(() => undefined);
       await env.close();
     }
-  }, 90_000);
+  }, 180_000);
+
+  it('整包清单完整性校验与正文读取超时守卫（M-04 / N-03）', async () => {
+    const env = await createCloudTestEnv();
+    const admin = await env.createDevice('integrity-admin');
+    const member = await env.createDevice('integrity-member');
+    try {
+      const boot = await bootstrapNewClub(
+        admin.driver,
+        admin.secrets,
+        {
+          serverUrl: CLOUD_TEST_SERVER_URL,
+          bootstrapSecret: CLOUD_TEST_BOOTSTRAP_SECRET,
+          clubName: '校验书院',
+          adminDisplayName: '院长',
+        },
+        { fetchImpl: admin.fetchImpl, now: () => env.clock.nowMs },
+      );
+      expect(boot.ok).toBe(true);
+      const inv = await createAdminInvite(
+        admin.driver,
+        admin.secrets,
+        { note: '校验成员' },
+        { fetchImpl: admin.fetchImpl, now: () => env.clock.nowMs },
+      );
+      expect(inv.ok).toBe(true);
+      if (!inv.ok) return;
+      const joined = await joinClubWithInvite(
+        member.driver,
+        member.secrets,
+        {
+          serverUrl: CLOUD_TEST_SERVER_URL,
+          code: inv.data.code,
+          displayName: '校验成员',
+        },
+        { fetchImpl: member.fetchImpl, now: () => env.clock.nowMs },
+      );
+      expect(joined.ok).toBe(true);
+
+      const samplePack = buildFallbackCloudPack('book-integrity-test', 0);
+      const sampleBytes = new TextEncoder().encode(JSON.stringify(samplePack));
+      const sampleSha = computeRawBytesSha256Hex(sampleBytes);
+
+      const makePackFetch = (headersOverrides?: Record<string, string>): typeof fetch =>
+        (async () =>
+          new Response(sampleBytes, {
+            status: 200,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'x-glint-pack-version': '1',
+              ...headersOverrides,
+            },
+          })) as unknown as typeof fetch;
+
+      // 1) sizeBytes 不一致 → 拒绝入库
+      const badSize = await downloadAndApplyCloudPack(
+        member.driver,
+        member.secrets,
+        samplePack.packId,
+        {
+          fetchImpl: makePackFetch(),
+          expectedManifestEntry: {
+            packId: samplePack.packId,
+            packVersion: 1,
+            sizeBytes: sampleBytes.byteLength + 1,
+            sha256: sampleSha,
+          },
+        },
+      );
+      expect(badSize.ok).toBe(false);
+      if (!badSize.ok) {
+        expect(badSize.errorCode).toBe('import.corrupted_file');
+      }
+
+      // 2) sha256 不一致 → 拒绝入库
+      const badSha = await downloadAndApplyCloudPack(
+        member.driver,
+        member.secrets,
+        samplePack.packId,
+        {
+          fetchImpl: makePackFetch(),
+          expectedManifestEntry: {
+            packId: samplePack.packId,
+            packVersion: 1,
+            sizeBytes: sampleBytes.byteLength,
+            sha256: '00'.repeat(32),
+          },
+        },
+      );
+      expect(badSha.ok).toBe(false);
+      if (!badSha.ok) {
+        expect(badSha.errorCode).toBe('import.corrupted_file');
+      }
+
+      // 3) 响应头版本与正文版本不一致 → 拒绝入库
+      const badHeaderVer = await downloadAndApplyCloudPack(
+        member.driver,
+        member.secrets,
+        samplePack.packId,
+        {
+          fetchImpl: makePackFetch({ 'x-glint-pack-version': '99' }),
+          expectedManifestEntry: {
+            packId: samplePack.packId,
+            packVersion: 1,
+            sizeBytes: sampleBytes.byteLength,
+            sha256: sampleSha,
+          },
+        },
+      );
+      expect(badHeaderVer.ok).toBe(false);
+      if (!badHeaderVer.ok) {
+        expect(badHeaderVer.errorCode).toBe('import.corrupted_file');
+      }
+
+      // 4) 正文读取阶段卡住超时（N-03）：超时定时器仍在生效，不会无限挂起
+      const hungBodyFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => ({
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        arrayBuffer: () =>
+          new Promise<ArrayBuffer>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            });
+          }),
+        text: () => Promise.reject(new Error('unused')),
+      })) as unknown as typeof fetch;
+
+      const timedOut = await downloadAndApplyCloudPack(
+        member.driver,
+        member.secrets,
+        samplePack.packId,
+        { fetchImpl: hungBodyFetch, timeoutMs: 30 },
+      );
+      expect(timedOut.ok).toBe(false);
+      if (!timedOut.ok) {
+        expect(timedOut.kind).toBe('timeout');
+      }
+
+      // 以上 4 次失败均未写入任何书目。
+      const booksAfterFailures = await listLibraryBooks(member.driver);
+      expect(booksAfterFailures.some((book) => book.packId === samplePack.packId)).toBe(false);
+    } finally {
+      await member.driver.close().catch(() => undefined);
+      await admin.driver.close().catch(() => undefined);
+      await env.close();
+    }
+  });
 });

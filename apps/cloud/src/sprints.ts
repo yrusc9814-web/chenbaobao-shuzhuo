@@ -268,62 +268,59 @@ function toGradedQuestion(question: SprintQuestionSnapshot): SprintQuestionView 
 }
 
 /**
- * 唯一冲榜结算入口：对所有 `window_end_ms <= nowMs` 且未结算的赛事，
- * 按 `score DESC, effective_elapsed_sec ASC, submitted_at_ms ASC, member_id ASC`
- * 排定名次与 `+50 / +30 / +20` 奖励，并原子写入 `settled_at_ms = nowMs`。
+ * 唯一冲榜结算入口：对所有 `window_end_ms < nowMs` 且未结算的赛事，
+ * 在同一 `db.batch` 事务内原子认领、按 `score DESC, effective_elapsed_sec ASC,
+ * submitted_at_ms ASC, member_id ASC` 排定名次与 `+50 / +30 / +20` 奖励（M-08）。
  *
- * 幂等与并发安全：
- * - 同一批 `db.batch` 内先以 `WHERE settled_at_ms IS NULL` 原子认领赛事；
- * - 随后所有 `sprint_submissions` 写入都附带 `EXISTS (... settled_at_ms = ?)`
- *   条件 —— 并发失败的批次认领不到赛事，也绝不会覆盖已被成功认领批次
- *   写入的名次与奖励；
+ * 边界与并发安全：
+ * - `scoring/sprint.ts` 允许 `submittedAtMs <= windowEndMs` 入榜，因此仅在
+ *   `window_end_ms < nowMs`（截止窗口彻底关闭）后触发结算，消除边界同毫秒竞态；
+ * - 认领 `settled_at_ms`、清零未入榜行与 CTE `ROW_NUMBER()` 排定名次奖励全部放在
+ *   单次 `db.batch` 事务中，杜绝“先读参赛者再认领”期间漏算并发交卷；
  * - 已结算赛事（`settled_at_ms IS NOT NULL`）不再触碰。
  */
 export async function settleEndedSprints(db: D1Database, nowMs: number): Promise<void> {
   const ended = await db
     .prepare(
-      'SELECT id FROM sprint_events WHERE settled_at_ms IS NULL AND window_end_ms <= ? ORDER BY window_end_ms ASC, id ASC',
+      'SELECT id FROM sprint_events WHERE settled_at_ms IS NULL AND window_end_ms < ? ORDER BY window_end_ms ASC, id ASC',
     )
     .bind(nowMs)
     .all<{ id: string }>();
+  const rank1Reward = getSprintRankReward(1);
+  const rank2Reward = getSprintRankReward(2);
+  const rank3Reward = getSprintRankReward(3);
   for (const event of ended.results) {
-    const submitters = await db
-      .prepare(
-        'SELECT s.member_id, s.score, s.effective_elapsed_sec, s.submitted_at_ms '
-          + 'FROM sprint_submissions s INNER JOIN members m ON m.id = s.member_id '
-          + 'WHERE s.sprint_id = ? AND s.submitted_at_ms IS NOT NULL AND s.eligible_for_leaderboard = 1 AND m.status = \'active\' '
-          + 'ORDER BY s.score DESC, s.effective_elapsed_sec ASC, s.submitted_at_ms ASC, s.member_id ASC',
-      )
-      .bind(event.id)
-      .all<{ member_id: string; score: number; effective_elapsed_sec: number; submitted_at_ms: number }>();
-    const statements: D1PreparedStatement[] = [];
-    // 1) 原子认领：只有本批次真正把 settled_at_ms 从 NULL 写成 nowMs 才算成功。
-    statements.push(
+    const statements: D1PreparedStatement[] = [
+      // 1) 原子认领：只有本批次真正把 settled_at_ms 从 NULL 写成 nowMs 才算成功。
       db
         .prepare('UPDATE sprint_events SET settled_at_ms = ? WHERE id = ? AND settled_at_ms IS NULL')
         .bind(nowMs, event.id),
-    );
-    // 2) 未入榜 / 未交卷行清零（受本批次认领成功条件保护）。
-    statements.push(
+      // 2) 未入榜 / 未交卷行清零（受本批次认领成功条件保护）。
       db
         .prepare(
           'UPDATE sprint_submissions SET rank = NULL, bonus_points = 0 WHERE sprint_id = ? '
             + 'AND EXISTS (SELECT 1 FROM sprint_events WHERE id = ? AND settled_at_ms = ?)',
         )
         .bind(event.id, event.id, nowMs),
-    );
-    submitters.results.forEach((row, index) => {
-      const rank = index + 1;
-      const bonus = getSprintRankReward(rank);
-      statements.push(
-        db
-          .prepare(
-            'UPDATE sprint_submissions SET rank = ?, bonus_points = ? WHERE sprint_id = ? AND member_id = ? '
-              + 'AND EXISTS (SELECT 1 FROM sprint_events WHERE id = ? AND settled_at_ms = ?)',
-          )
-          .bind(rank, bonus, event.id, row.member_id, event.id, nowMs),
-      );
-    });
+      // 3) 同一事务快照内直接按当前所有合法已交卷记录计算名次与奖励。
+      db
+        .prepare(
+          'WITH ranked AS ('
+            + 'SELECT s.member_id, '
+            + 'ROW_NUMBER() OVER (ORDER BY s.score DESC, s.effective_elapsed_sec ASC, s.submitted_at_ms ASC, s.member_id ASC) AS r '
+            + 'FROM sprint_submissions s INNER JOIN members m ON m.id = s.member_id '
+            + "WHERE s.sprint_id = ? AND s.submitted_at_ms IS NOT NULL AND s.eligible_for_leaderboard = 1 AND m.status = 'active'"
+            + ') '
+            + 'UPDATE sprint_submissions '
+            + 'SET rank = (SELECT r FROM ranked WHERE ranked.member_id = sprint_submissions.member_id), '
+            + 'bonus_points = CASE (SELECT r FROM ranked WHERE ranked.member_id = sprint_submissions.member_id) '
+            + 'WHEN 1 THEN ? WHEN 2 THEN ? WHEN 3 THEN ? ELSE 0 END '
+            + 'WHERE sprint_id = ? '
+            + 'AND member_id IN (SELECT member_id FROM ranked) '
+            + 'AND EXISTS (SELECT 1 FROM sprint_events WHERE id = ? AND settled_at_ms = ?)',
+        )
+        .bind(event.id, rank1Reward, rank2Reward, rank3Reward, event.id, event.id, nowMs),
+    ];
     await db.batch(statements);
   }
 }
@@ -659,22 +656,61 @@ export function createSprintRoutes() {
     });
     const answersJson = JSON.stringify(normalized);
     const eligible = evaluation.eligibleForLeaderboard ? 1 : 0;
-    await db
-      .prepare(
-        'UPDATE sprint_submissions SET submitted_at_ms = ?, answers_json = ?, correct_count = ?, effective_elapsed_sec = ?, score = ?, eligible_for_leaderboard = ? '
-          + 'WHERE sprint_id = ? AND member_id = ? AND submitted_at_ms IS NULL',
-      )
-      .bind(
-        nowMs,
-        answersJson,
-        correctCount,
-        evaluation.effectiveElapsedSeconds,
-        evaluation.score,
-        eligible,
-        sprintId,
-        memberId,
-      )
-      .run();
+    if (eligible === 1) {
+      // 入榜提交必须受 `settled_at_ms IS NULL` 保护：若赛事已并发结算，
+      // 绝不写入 `eligible_for_leaderboard = 1` 导致榜单出现无名次无奖励记录（M-08）。
+      const eligibleUpdate = await db
+        .prepare(
+          'UPDATE sprint_submissions SET submitted_at_ms = ?, answers_json = ?, correct_count = ?, effective_elapsed_sec = ?, score = ?, eligible_for_leaderboard = 1 '
+            + 'WHERE sprint_id = ? AND member_id = ? AND submitted_at_ms IS NULL '
+            + 'AND EXISTS (SELECT 1 FROM sprint_events WHERE id = ? AND settled_at_ms IS NULL)',
+        )
+        .bind(
+          nowMs,
+          answersJson,
+          correctCount,
+          evaluation.effectiveElapsedSeconds,
+          evaluation.score,
+          sprintId,
+          memberId,
+          sprintId,
+        )
+        .run();
+      if (eligibleUpdate.meta.changes === 0) {
+        // 赛事已结算（或并发已交卷）：仅在尚未交卷时按练习成绩落库（eligible_for_leaderboard = 0）。
+        await db
+          .prepare(
+            'UPDATE sprint_submissions SET submitted_at_ms = ?, answers_json = ?, correct_count = ?, effective_elapsed_sec = ?, score = ?, eligible_for_leaderboard = 0 '
+              + 'WHERE sprint_id = ? AND member_id = ? AND submitted_at_ms IS NULL',
+          )
+          .bind(
+            nowMs,
+            answersJson,
+            correctCount,
+            evaluation.effectiveElapsedSeconds,
+            evaluation.score,
+            sprintId,
+            memberId,
+          )
+          .run();
+      }
+    } else {
+      await db
+        .prepare(
+          'UPDATE sprint_submissions SET submitted_at_ms = ?, answers_json = ?, correct_count = ?, effective_elapsed_sec = ?, score = ?, eligible_for_leaderboard = 0 '
+            + 'WHERE sprint_id = ? AND member_id = ? AND submitted_at_ms IS NULL',
+        )
+        .bind(
+          nowMs,
+          answersJson,
+          correctCount,
+          evaluation.effectiveElapsedSeconds,
+          evaluation.score,
+          sprintId,
+          memberId,
+        )
+        .run();
+    }
     const written = await findSubmission(db, sprintId, memberId);
     return c.json({
       ok: true,

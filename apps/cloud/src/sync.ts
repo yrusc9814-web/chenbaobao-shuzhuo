@@ -199,7 +199,7 @@ export function createSyncRoutes() {
     for (const event of parsed.data.events) {
       const scoringDate = clampDate(event.localDate, nowMs);
       const payloadJson = JSON.stringify(event);
-      const insert = await c.env.DB.prepare(
+      await c.env.DB.prepare(
         'INSERT OR IGNORE INTO sync_events (member_id, device_id, client_event_id, schema_version, event_type, local_date, historical, payload_json, scoring_date, received_at_ms) '
           + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
@@ -216,19 +216,39 @@ export function createSyncRoutes() {
           nowMs,
         )
         .run();
-      // 查回权威行：重复提交（changes=0）原样返回库内值，绝不改写、绝不重复写投影。
+      // 查回权威行：包含库内落盘的 payload_json 与 projected_at_ms。
+      // 若首次插入后投影异常失败，客户端重试同一 client_event_id 时 changes=0，
+      // 只要 projected_at_ms 仍为 NULL，必须用库内权威事件补跑幂等投影并在落库后才 ACK。
       const row = await c.env.DB.prepare(
-        'SELECT server_seq, scoring_date, received_at_ms FROM sync_events WHERE member_id = ? AND client_event_id = ?',
+        'SELECT server_seq, scoring_date, received_at_ms, payload_json, projected_at_ms FROM sync_events WHERE member_id = ? AND client_event_id = ?',
       )
         .bind(memberId, event.clientEventId)
-        .first<{ server_seq: number; scoring_date: string; received_at_ms: number }>();
+        .first<{
+          server_seq: number;
+          scoring_date: string;
+          received_at_ms: number;
+          payload_json: string;
+          projected_at_ms: number | null;
+        }>();
       if (row === null) {
         // 极端并发下理论不可达（INSERT OR IGNORE 后必然可查回），防御性拒绝整批。
         return errorResponse(500, 'sync.failed_retry');
       }
-      // 仅当本次真正入库时才更新投影（投影的 server_seq 用库内真实自增序号）。
-      if (changesOf(insert) === 1) {
-        await applyProjection(c.env.DB, memberId, event, nowMs, row.scoring_date, row.server_seq);
+      if (row.projected_at_ms === null) {
+        const authoritativeEvent = JSON.parse(row.payload_json) as SyncEvent;
+        await applyProjection(
+          c.env.DB,
+          memberId,
+          authoritativeEvent,
+          row.received_at_ms,
+          row.scoring_date,
+          row.server_seq,
+        );
+        await c.env.DB.prepare(
+          'UPDATE sync_events SET projected_at_ms = ? WHERE member_id = ? AND client_event_id = ? AND projected_at_ms IS NULL',
+        )
+          .bind(nowMs, memberId, event.clientEventId)
+          .run();
       }
       acks.push({
         clientEventId: event.clientEventId,
@@ -405,8 +425,8 @@ async function applyProjection(
         .prepare('SELECT reset_epoch FROM club_reading_states WHERE member_id = ? AND book_key = ?')
         .bind(memberId, bookId)
         .first<{ reset_epoch: number }>();
-      if (existing !== null && resetEpoch < existing.reset_epoch) {
-        // 旧轮次的重置：忽略。
+      if (existing !== null && resetEpoch <= existing.reset_epoch) {
+        // 旧轮次或当前轮次已应用过的重置：忽略（保证重试投影幂等，绝不倒退同轮次阅读进度）。
         return;
       }
       await db
@@ -489,14 +509,18 @@ async function applyProjection(
       if (event.historical !== false) {
         return;
       }
-      // club_highlights 的 book_id/chapter_index/paragraph_index/chapter_content_hash/quote
-      // 均为 NOT NULL，highlight_delete 仅携带 highlightId，无法在删除先到时插入真实 tombstone，
-      // 故保持带 server_seq 单调守卫的条件更新，防止旧删除覆盖较新的 upsert。
+      // 写入/更新带 server_seq 水位的无正文墓碑（B-02）：
+      // 即便 highlight_delete 先于较旧的 highlight_upsert 投影，也能落库占位，
+      // 后续旧 upsert 会被 `WHERE excluded.server_seq >= club_highlights.server_seq` 拦下，
+      // 绝不让用户已删除的共享批注重新出现在书院。
       await db
         .prepare(
-          'UPDATE club_highlights SET shared_to_club = 0, deleted_at_ms = ?, updated_at_ms = ?, server_seq = ? WHERE member_id = ? AND highlight_id = ? AND server_seq <= ?',
+          'INSERT INTO club_highlights (member_id, highlight_id, book_id, pack_id, pack_version, chapter_index, paragraph_index, chapter_content_hash, quote, note, user_note, shared_to_club, deleted_at_ms, server_seq, updated_at_ms) '
+            + "VALUES (?, ?, '', NULL, NULL, 0, 0, '', '', NULL, NULL, 0, ?, ?, ?) "
+            + 'ON CONFLICT (member_id, highlight_id) DO UPDATE SET shared_to_club = 0, deleted_at_ms = excluded.deleted_at_ms, updated_at_ms = excluded.updated_at_ms, server_seq = excluded.server_seq '
+            + 'WHERE excluded.server_seq >= club_highlights.server_seq',
         )
-        .bind(nowMs, nowMs, serverSeq, memberId, event.payload.highlightId, serverSeq)
+        .bind(memberId, event.payload.highlightId, nowMs, serverSeq, nowMs)
         .run();
       return;
     }

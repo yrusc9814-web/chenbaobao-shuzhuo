@@ -8,7 +8,14 @@
  * - 401 清 Token 只清安全存储，绝不动 SQLite 学习数据；
  * - 避免循环依赖：本文件可导入 club-session-service，反向绝不导入。
  */
-import { getErrorCopy, parseAndNormalizeBookPack, ERROR_CODES, type BookPack, type ErrorCode } from '@glint/core';
+import {
+  computeRawBytesSha256Hex,
+  getErrorCopy,
+  parseAndNormalizeBookPack,
+  ERROR_CODES,
+  type BookPack,
+  type ErrorCode,
+} from '@glint/core';
 
 import type { SqliteDriver } from '../db/driver';
 import { importGlintJsonPack } from '../db/book-importer';
@@ -260,11 +267,20 @@ export async function fetchCloudPackManifest(
  *
  * 失败一律返回温和错误，绝不抛错、绝不留半本书。
  */
+/** 下载整包完整性核验所需的清单预期字段（M-04）。 */
+export type ExpectedCloudPackManifestEntry = Pick<
+  CloudPackManifestEntry,
+  'packId' | 'packVersion' | 'sizeBytes' | 'sha256'
+>;
+
 export async function downloadAndApplyCloudPack(
   driver: SqliteDriver,
   secretStore: SecretKeyValueStore,
   packId: string,
-  options?: ClubServiceOptions & { readonly nowMs?: number },
+  options?: ClubServiceOptions & {
+    readonly nowMs?: number;
+    readonly expectedManifestEntry?: ExpectedCloudPackManifestEntry;
+  },
 ): Promise<CloudPackApplyOutcome> {
   const serverUrl = await readClubServerUrl(driver);
   const sessionEpoch = readClubSessionEpoch(secretStore);
@@ -300,6 +316,7 @@ export async function downloadAndApplyCloudPack(
   let downloaded: ClubApiResult<{
     packId: string;
     rawText: string;
+    rawBytes?: Uint8Array;
     packVersionHeader: string | null;
     etag: string | null;
   }>;
@@ -325,6 +342,46 @@ export async function downloadAndApplyCloudPack(
   }
   if (!downloaded.ok) {
     return downloaded;
+  }
+
+  // 整包完整性核验（M-04）：若调用方传入用户所选 manifest 条目，先核对原始字节大小与 SHA-256。
+  const expectedManifest = options?.expectedManifestEntry;
+  const rawBytes = downloaded.data.rawBytes ?? new TextEncoder().encode(downloaded.data.rawText);
+  if (expectedManifest !== undefined) {
+    if (expectedManifest.packId !== packId) {
+      return {
+        ok: false,
+        kind: 'invalid_response',
+        status: 200,
+        errorCode: 'import.pack_id_mismatch',
+        message: getErrorCopy('import.pack_id_mismatch').message,
+        lockedUntilMs: null,
+      };
+    }
+    if (expectedManifest.sizeBytes > 0 && rawBytes.byteLength !== expectedManifest.sizeBytes) {
+      return {
+        ok: false,
+        kind: 'invalid_response',
+        status: 200,
+        errorCode: 'import.corrupted_file',
+        message: '云端书包内容与清单大小不一致，请刷新书库后重试',
+        lockedUntilMs: null,
+      };
+    }
+    const expectedSha = expectedManifest.sha256.trim().toLowerCase();
+    if (expectedSha.length > 0) {
+      const actualSha = computeRawBytesSha256Hex(rawBytes);
+      if (actualSha !== expectedSha) {
+        return {
+          ok: false,
+          kind: 'invalid_response',
+          status: 200,
+          errorCode: 'import.corrupted_file',
+          message: '云端书包完整性校验未通过，请刷新书库后重试',
+          lockedUntilMs: null,
+        };
+      }
+    }
   }
 
   // 解析原始 JSON 正文。
@@ -368,6 +425,34 @@ export async function downloadAndApplyCloudPack(
       status: 200,
       errorCode: 'import.pack_id_mismatch',
       message: getErrorCopy('import.pack_id_mismatch').message,
+      lockedUntilMs: null,
+    };
+  }
+  // 响应头版本与正文版本一致性校验，以及清单预期版本核验（M-04）。
+  if (downloaded.data.packVersionHeader !== null) {
+    const headerVersionRaw = downloaded.data.packVersionHeader.trim();
+    if (!/^\d+$/.test(headerVersionRaw) || Number(headerVersionRaw) !== normalizedPack.packVersion) {
+      return {
+        ok: false,
+        kind: 'invalid_response',
+        status: 200,
+        errorCode: 'import.corrupted_file',
+        message: '云端书包版本信息不一致，请刷新书库后重试',
+        lockedUntilMs: null,
+      };
+    }
+  }
+  if (
+    expectedManifest !== undefined &&
+    expectedManifest.packVersion > 0 &&
+    normalizedPack.packVersion !== expectedManifest.packVersion
+  ) {
+    return {
+      ok: false,
+      kind: 'invalid_response',
+      status: 200,
+      errorCode: 'import.corrupted_file',
+      message: '云端书包版本与清单不一致，请刷新书库后重试',
       lockedUntilMs: null,
     };
   }

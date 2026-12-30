@@ -2009,6 +2009,20 @@ describe('EPUB 解析器', () => {
     expect(loneSurrogate.paragraphs).toHaveLength(1);
     expect(loneSurrogate.paragraphs[0]!.includes('中文正文内容')).toBe(true);
   });
+
+  it('XHTML 实体解码：非法十进制实体含十六进制字母保持原样，大量裸 & 在线性窗口内快速处理（N-04）', async () => {
+    const res = await extractXhtmlParagraphs(
+      '<p>合法十进制 &#65; 合法十六进制 &#x42; 非法十进制 &#12a; 与 &#65F; 保留原样。</p>',
+    );
+    expect(res.paragraphs).toEqual(['合法十进制 A 合法十六进制 B 非法十进制 &#12a; 与 &#65F; 保留原样。']);
+
+    // 4000 个无闭合分号的裸 `&` 不得退化为 O(n^2)。
+    const manyBareAmps = '&'.repeat(4000);
+    const startMs = Date.now();
+    const ampRes = await extractXhtmlParagraphs(`<p>前缀${manyBareAmps}后缀</p>`);
+    expect(Date.now() - startMs).toBeLessThan(2000);
+    expect(ampRes.paragraphs).toEqual([`前缀${manyBareAmps}后缀`]);
+  });
 });
 
 /** 辅助：读取单个条目（压缩方法测试用）。 */

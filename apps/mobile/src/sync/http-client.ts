@@ -145,6 +145,7 @@ export class SyncHttpClient {
       }, this.timeoutMs);
     }
     let response: Response;
+    let text = '';
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
@@ -152,21 +153,20 @@ export class SyncHttpClient {
         ...(payload === undefined ? {} : { body: payload }),
         ...(controller === null ? {} : { signal: controller.signal }),
       });
+      // 将响应正文读取纳入同一超时窗口（N-03），防止响应头到达后正文流卡死。
+      text = await response.text();
     } catch (error) {
-      if (timer !== null) {
-        clearTimeout(timer);
-      }
       const message = timedOut
         ? `请求超时（${this.timeoutMs}ms）`
         : error instanceof Error
           ? error.message
           : '网络请求失败';
       return { ok: false, kind: 'network', message };
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
     }
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-    const text = await response.text().catch(() => '');
     const parsed = text.length > 0 ? parseJsonSafe(text) : null;
     if (response.status === 401) {
       return { ok: false, kind: 'unauthorized', status: 401, errorCode: 'auth.session_ended' };

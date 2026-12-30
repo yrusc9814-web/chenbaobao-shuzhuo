@@ -1,18 +1,18 @@
 /**
- * 云端书包一键批量发布 CLI 集成测试（VAN-404 / VAN-405）。
+ * 云端书包一键批量发布 CLI 集成测试（VAN-404 / VAN-405 / VAN-417）。
  *
  * 覆盖：
  * 1. 参数与纯函数契约：256KB 分块、SQL 单语句 <100KB（防 SQLITE_TOOBIG & 无显式事务）、manifest 排序与防降级；
- * 2. `--export-only` 生成 `<dir>/_dist/{manifest.json,packs/*.glint.json}`（优先真实 `_cloud_packs` 6 本，否则 >256KB 夹具）；
- * 3. 真实本地 wrangler D1 全量发布 6 本《毛选》：
- *    - 校验 `d1_book_pack_objects` / `d1_book_pack_chunks`（book-27 跨 2 个 256KB 分块：262144 + 57629）
- *      与源文件字节 / SHA-256 100% 一致；
+ * 2. `--export-only` 生成 `<dir>/_dist/{manifest.json,packs/*.glint.json}`（优先真实 `_cloud_packs` 9 本，否则 >256KB 夹具）；
+ * 3. 真实本地 wrangler D1 全量发布 9 本云端书库（`book-22..30`）：
+ *    - 校验 `d1_book_pack_objects` / `d1_book_pack_chunks`（book-27：262144 + 57629；
+ *      book-29：262144 + 223191；book-30：262144 + 260526）与源文件字节 / SHA-256 100% 一致；
  *    - `D1BookPackStore.get()` 与 `createCloudApp()` 的 `GET /api/v1/packs/manifest` 顺序严格
- *      `book-22 → book-27`、`objectiveQuestionCount` 为 `20, 20, 28, 20, 48, 52`；
- *    - `GET /api/v1/packs/book-27-lun-chi-jiu-zhan` 字节级无损流式下载；
+ *      `book-22 → book-30`、`objectiveQuestionCount` 为 `20, 20, 28, 20, 48, 52, 36, 48, 48`；
+ *    - `GET /api/v1/packs/book-27-lun-chi-jiu-zhan` 与 `book-30-jie-xian` 字节级无损流式下载；
  * 4. 版本防降级拦截（v2 已存在时默认拒绝 v1）、`--force` 覆盖、非同名历史云书包保留不丢失；
- * 5. `--api-url` + `--admin-token` HTTP 模式：逆序 PUT（book-27 → book-22）后在服务端自然形成
- *    `book-22 → book-27` 陈列顺序。
+ * 5. `--api-url` + `--admin-token` HTTP 模式：逆序 PUT（book-30 → book-22）后在服务端自然形成
+ *    `book-22 → book-30` 陈列顺序。
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -46,17 +46,22 @@ const REAL_CLOUD_PACKS_DIR = resolve(REPO_ROOT, '..', 'books', '_cloud_packs');
 
 const BOOK_22_ID = 'book-22-zhong-guo-she-hui-ge-jie-ji';
 const BOOK_27_ID = 'book-27-lun-chi-jiu-zhan';
-const SIX_BOOK_IDS = [
+const BOOK_29_ID = 'book-29-xue-hui-shuo-bu';
+const BOOK_30_ID = 'book-30-jie-xian';
+const CLOUD_BOOK_IDS = [
   'book-22-zhong-guo-she-hui-ge-jie-ji',
   'book-23-fan-dui-ben-ben-zhu-yi',
   'book-24-shi-jian-lun',
   'book-25-tong-yi-zhan-xian-ce-lue',
   'book-26-mao-dun-lun',
   'book-27-lun-chi-jiu-zhan',
+  'book-28-bie-rang-hou-zi-tiao-hui-bei-shang',
+  'book-29-xue-hui-shuo-bu',
+  'book-30-jie-xian',
 ];
-const EXPECTED_OBJECTIVE_COUNTS = [20, 20, 28, 20, 48, 52];
-const EXPECTED_SIZES = [88604, 77557, 123879, 83391, 222873, 319773];
-const HAS_REAL_CLOUD_PACKS = SIX_BOOK_IDS.every((packId) =>
+const EXPECTED_OBJECTIVE_COUNTS = [20, 20, 28, 20, 48, 52, 36, 48, 48];
+const EXPECTED_SIZES = [88604, 77557, 123879, 83391, 222873, 319773, 250902, 485335, 522670];
+const HAS_REAL_CLOUD_PACKS = CLOUD_BOOK_IDS.every((packId) =>
   existsSync(join(REAL_CLOUD_PACKS_DIR, `${packId}.glint.json`)),
 );
 
@@ -215,7 +220,7 @@ function preparePersistDir() {
 
 function copyRealCloudPacksTo(destDir) {
   mkdirSync(destDir, { recursive: true });
-  for (const packId of SIX_BOOK_IDS) {
+  for (const packId of CLOUD_BOOK_IDS) {
     copyFileSync(
       join(REAL_CLOUD_PACKS_DIR, `${packId}.glint.json`),
       join(destDir, `${packId}.glint.json`),
@@ -344,6 +349,8 @@ describe('publish-packs CLI: 参数解析与纯函数契约', () => {
     const bytes = Buffer.alloc(319773, 0x61);
     const chunks = chunkBytes(bytes);
     expect(chunks.map((chunk) => chunk.byteLength)).toEqual([262144, 57629]);
+    expect(chunkBytes(Buffer.alloc(485335, 0x61)).map((chunk) => chunk.byteLength)).toEqual([262144, 223191]);
+    expect(chunkBytes(Buffer.alloc(522670, 0x61)).map((chunk) => chunk.byteLength)).toEqual([262144, 260526]);
 
     const sql = buildObjectSql({
       objectKey: `packs/${BOOK_27_ID}.glint.json`,
@@ -385,9 +392,9 @@ describe('publish-packs CLI: 参数解析与纯函数契约', () => {
     expect(extractRows([])).toEqual([]);
   });
 
-  it('mergeManifest：book-22→27 顺序、防版本降级与非同名历史书包保留', () => {
+  it('mergeManifest：book-22→30 顺序、防版本降级与非同名历史书包保留', () => {
     const baseMs = 1_700_000_000_000;
-    const items = SIX_BOOK_IDS.map((packId, index) => ({
+    const items = CLOUD_BOOK_IDS.map((packId, index) => ({
       pack: { packId, packVersion: 1 },
       entry: { packId, packVersion: 1, updatedAtMs: baseMs - index * 1000 },
     }));
@@ -396,7 +403,7 @@ describe('publish-packs CLI: 参数解析与纯函数契约', () => {
       packs: [{ packId: 'legacy-cloud-pack', packVersion: 1, updatedAtMs: baseMs - 20_000 }],
     };
     const merged = mergeManifest(existing, items, { force: false, baseMs });
-    expect(merged.packs.map((entry) => entry.packId)).toEqual([...SIX_BOOK_IDS, 'legacy-cloud-pack']);
+    expect(merged.packs.map((entry) => entry.packId)).toEqual([...CLOUD_BOOK_IDS, 'legacy-cloud-pack']);
     expect(merged.updatedAtMs).toBe(baseMs);
 
     const higherExisting = {
@@ -406,6 +413,25 @@ describe('publish-packs CLI: 参数解析与纯函数契约', () => {
     expect(() => mergeManifest(higherExisting, [items[0]], { force: false, baseMs })).toThrow(/版本降级拦截/);
     const forced = mergeManifest(higherExisting, [items[0]], { force: true, baseMs });
     expect(forced.packs.find((entry) => entry.packId === BOOK_22_ID)?.packVersion).toBe(1);
+
+    // M-03：同版本同 sha256 幂等放行；同版本异 sha256 默认拦截，--force 可显式覆盖，HTTP 模式一律拒绝。
+    const sameVerExisting = {
+      updatedAtMs: baseMs,
+      packs: [{ packId: BOOK_22_ID, packVersion: 1, sha256: 'aa'.repeat(32), updatedAtMs: baseMs }],
+    };
+    const sameContentItem = {
+      pack: { packId: BOOK_22_ID, packVersion: 1 },
+      entry: { packId: BOOK_22_ID, packVersion: 1, sha256: 'aa'.repeat(32), updatedAtMs: baseMs },
+    };
+    const diffContentItem = {
+      pack: { packId: BOOK_22_ID, packVersion: 1 },
+      entry: { packId: BOOK_22_ID, packVersion: 1, sha256: 'bb'.repeat(32), updatedAtMs: baseMs },
+    };
+    expect(() => mergeManifest(sameVerExisting, [sameContentItem], { force: false, baseMs })).not.toThrow();
+    expect(() => mergeManifest(sameVerExisting, [diffContentItem], { force: false, baseMs })).toThrow(/同版本异内容拦截/);
+    expect(() => mergeManifest(sameVerExisting, [diffContentItem], { force: true, baseMs, httpMode: true })).toThrow(/禁止同版本覆盖异内容/);
+    const forcedSameVer = mergeManifest(sameVerExisting, [diffContentItem], { force: true, baseMs });
+    expect(forcedSameVer.packs.find((entry) => entry.packId === BOOK_22_ID)?.sha256).toBe('bb'.repeat(32));
   });
 
   it('CLI 参数互斥、缺值守卫、明文 http 回环护栏与 packId 安全契约', () => {
@@ -601,12 +627,12 @@ describe('publish-packs CLI: 参数解析与纯函数契约', () => {
 });
 
 describe('publish-packs CLI: --export-only 静态镜像', () => {
-  it('生成合法的 _dist/manifest.json 与 _dist/packs/*.glint.json（真实 6 本或 >256KB 夹具）', () => {
+  it('生成合法的 _dist/manifest.json 与 _dist/packs/*.glint.json（真实 9 本或 >256KB 夹具）', () => {
     const dir = makeTempDir('glint-export-only-');
     let expectedIds;
     if (HAS_REAL_CLOUD_PACKS) {
       copyRealCloudPacksTo(dir);
-      expectedIds = SIX_BOOK_IDS;
+      expectedIds = CLOUD_BOOK_IDS;
     } else {
       const bigPack = buildValidPack(BOOK_27_ID, 1, {
         title: '多分块导出夹具',
@@ -718,7 +744,7 @@ describe('publish-packs CLI: 前置拦截契约（非法 packId / BOM / 引文 /
 
 describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () => {
   it.skipIf(!HAS_REAL_CLOUD_PACKS)(
-    '6 本《毛选》分块/元数据/SHA-256/顺序、book-27 跨 2 块无损下载全部一致',
+    '9 本云端书库分块/元数据/SHA-256/顺序、book-27/29/30 跨 2 块无损下载全部一致',
     async () => {
       const persistDir = preparePersistDir();
       const packsDir = makeTempDir('glint-cloud-packs-d1-');
@@ -728,6 +754,8 @@ describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () 
       expect(cli.status, cli.stderr || cli.stdout).toBe(0);
       expect(cli.stdout).toContain('[verify] D1 回读核验');
       expect(cli.stdout).toContain('book-27-lun-chi-jiu-zhan v1 | 2 chunks (262144 + 57629)');
+      expect(cli.stdout).toContain('book-29-xue-hui-shuo-bu v1 | 2 chunks (262144 + 223191)');
+      expect(cli.stdout).toContain('book-30-jie-xian v1 | 2 chunks (262144 + 260526)');
       expect(cli.stdout).toContain('book-22-zhong-guo-she-hui-ge-jie-ji v1');
 
       const dbPath = await findD1DbPath(persistDir);
@@ -736,7 +764,7 @@ describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () 
       // 1) 直接检查 D1 表：size_bytes / http_etag / custom_metadata_json / 分块拼装 SHA-256。
       const rawDb = await openSqlite(dbPath);
       try {
-        for (const packId of SIX_BOOK_IDS) {
+        for (const packId of CLOUD_BOOK_IDS) {
           const srcBytes = readFileSync(join(packsDir, `${packId}.glint.json`));
           const srcSha = sha256Hex(srcBytes);
           const objectKey = `packs/${packId}.glint.json`;
@@ -773,15 +801,24 @@ describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () 
           expect(rebuilt.equals(srcBytes), `${packId} 字节级还原`).toBe(true);
         }
 
-        // 特别断言 book-27 跨 2 个 256KB 分块：262144 + 57629。
-        const b27Chunks = rawDb
+        // 特别断言各双分块大包的 256KB 分块切分边界：
+        // book-27：262144 + 57629；book-29：262144 + 223191；book-30：262144 + 260526。
+        const readChunks = (packId) => rawDb
           .prepare(
             'SELECT chunk_index, length(data) AS chunk_bytes FROM d1_book_pack_chunks WHERE object_key = ? ORDER BY chunk_index ASC',
           )
-          .all(`packs/${BOOK_27_ID}.glint.json`);
-        expect(b27Chunks).toEqual([
+          .all(`packs/${packId}.glint.json`);
+        expect(readChunks(BOOK_27_ID)).toEqual([
           { chunk_index: 0, chunk_bytes: 262144 },
           { chunk_index: 1, chunk_bytes: 57629 },
+        ]);
+        expect(readChunks(BOOK_29_ID)).toEqual([
+          { chunk_index: 0, chunk_bytes: 262144 },
+          { chunk_index: 1, chunk_bytes: 223191 },
+        ]);
+        expect(readChunks(BOOK_30_ID)).toEqual([
+          { chunk_index: 0, chunk_bytes: 262144 },
+          { chunk_index: 1, chunk_bytes: 260526 },
         ]);
       } finally {
         rawDb.close();
@@ -793,15 +830,24 @@ describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () 
       const db = new D1Stub(dbPath);
       try {
         const store = new D1BookPackStore(db);
-        const b27Object = await store.get(`packs/${BOOK_27_ID}.glint.json`);
-        expect(b27Object).not.toBeNull();
-        expect(b27Object.size).toBe(319773);
-        expect(b27Object.customMetadata).toMatchObject({
-          packId: BOOK_27_ID,
-          packVersion: '1',
-        });
-        const b27Buffered = Buffer.from(await b27Object.arrayBuffer());
-        expect(b27Buffered.equals(readFileSync(join(packsDir, `${BOOK_27_ID}.glint.json`)))).toBe(true);
+        for (const [packId, expectedSize] of [
+          [BOOK_27_ID, 319773],
+          [BOOK_29_ID, 485335],
+          [BOOK_30_ID, 522670],
+        ]) {
+          const storedObject = await store.get(`packs/${packId}.glint.json`);
+          expect(storedObject, packId).not.toBeNull();
+          expect(storedObject.size, packId).toBe(expectedSize);
+          expect(storedObject.customMetadata).toMatchObject({
+            packId,
+            packVersion: '1',
+          });
+          const storedBuffered = Buffer.from(await storedObject.arrayBuffer());
+          const srcBytes = readFileSync(join(packsDir, `${packId}.glint.json`));
+          expect(storedBuffered.byteLength, packId).toBe(expectedSize);
+          expect(sha256Hex(storedBuffered), packId).toBe(sha256Hex(srcBytes));
+          expect(storedBuffered.equals(srcBytes), `${packId} D1 流式回读字节一致`).toBe(true);
+        }
 
         const app = createCloudApp({ now: () => Date.UTC(2026, 0, 16, 4, 0, 0) });
         const env = {
@@ -835,7 +881,7 @@ describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () 
         );
         expect(manifestRes.status).toBe(200);
         const manifestJson = await manifestRes.json();
-        expect(manifestJson.packs.map((entry) => entry.packId)).toEqual(SIX_BOOK_IDS);
+        expect(manifestJson.packs.map((entry) => entry.packId)).toEqual(CLOUD_BOOK_IDS);
         expect(manifestJson.packs.map((entry) => entry.objectiveQuestionCount)).toEqual(
           EXPECTED_OBJECTIVE_COUNTS,
         );
@@ -853,6 +899,21 @@ describe('publish-packs CLI: 真实本地 D1 全量发布与 Worker 联调', () 
         const downloaded = Buffer.from(await downloadRes.arrayBuffer());
         expect(downloaded.byteLength).toBe(319773);
         expect(downloaded.equals(readFileSync(join(packsDir, `${BOOK_27_ID}.glint.json`)))).toBe(true);
+
+        // 最大书包 book-30（522,670 B，双分块）经 Worker 流式下载仍字节无损。
+        const downloadRes30 = await app.request(
+          `https://cloud.test/api/v1/packs/${BOOK_30_ID}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          env,
+        );
+        expect(downloadRes30.status).toBe(200);
+        expect(downloadRes30.headers.get('x-glint-pack-id')).toBe(BOOK_30_ID);
+        expect(downloadRes30.headers.get('x-glint-pack-version')).toBe('1');
+        const downloaded30 = Buffer.from(await downloadRes30.arrayBuffer());
+        const src30Bytes = readFileSync(join(packsDir, `${BOOK_30_ID}.glint.json`));
+        expect(downloaded30.byteLength).toBe(522670);
+        expect(sha256Hex(downloaded30)).toBe(sha256Hex(src30Bytes));
+        expect(downloaded30.equals(src30Bytes)).toBe(true);
       } finally {
         db.close();
       }
@@ -1249,7 +1310,7 @@ describe('publish-packs CLI: 版本防降级与历史云书包保留', () => {
 });
 
 describe('publish-packs CLI: Admin HTTP 模式', () => {
-  it('逆序 PUT（book-27 → book-22）后云端与 _dist manifest 顺序为 book-22 → book-27', async () => {
+  it('逆序 PUT（book-30 → book-22）后云端与 _dist manifest 顺序为 book-22 → book-30', async () => {
     const adminToken = 'http-test-admin-token';
     const entries = new Map();
     const putOrder = [];
@@ -1323,7 +1384,7 @@ describe('publish-packs CLI: Admin HTTP 模式', () => {
     });
 
     const dir = makeTempDir('glint-http-packs-');
-    for (const packId of SIX_BOOK_IDS) {
+    for (const packId of CLOUD_BOOK_IDS) {
       writeFileSync(
         join(dir, `${packId}.glint.json`),
         JSON.stringify(buildValidPack(packId, 1, { title: `HTTP 测试 ${packId}` })),
@@ -1336,18 +1397,19 @@ describe('publish-packs CLI: Admin HTTP 模式', () => {
     try {
       const cli = await runCliAsync(['--dir', dir, '--api-url', baseUrl, '--admin-token', adminToken]);
       expect(cli.status, cli.stderr || cli.stdout).toBe(0);
-      expect(putOrder).toEqual([...SIX_BOOK_IDS].reverse());
+      expect(putOrder).toEqual([...CLOUD_BOOK_IDS].reverse());
+      expect(cli.stdout).toContain(`[http] PUT ${BOOK_30_ID}`);
       expect(cli.stdout).toContain(`[http] PUT ${BOOK_27_ID}`);
       expect(cli.stdout).toContain(`[http] PUT ${BOOK_22_ID}`);
 
       const cloudOrder = [...entries.values()]
         .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.packId.localeCompare(b.packId))
         .map((entry) => entry.packId);
-      expect(cloudOrder).toEqual(SIX_BOOK_IDS);
+      expect(cloudOrder).toEqual(CLOUD_BOOK_IDS);
 
       const distManifest = JSON.parse(readFileSync(join(dir, '_dist', 'manifest.json'), 'utf8'));
-      expect(distManifest.packs.map((entry) => entry.packId)).toEqual(SIX_BOOK_IDS);
-      for (const packId of SIX_BOOK_IDS) {
+      expect(distManifest.packs.map((entry) => entry.packId)).toEqual(CLOUD_BOOK_IDS);
+      for (const packId of CLOUD_BOOK_IDS) {
         const distBytes = readFileSync(join(dir, '_dist', 'packs', `${packId}.glint.json`));
         expect(distBytes.equals(readFileSync(join(dir, `${packId}.glint.json`)))).toBe(true);
       }

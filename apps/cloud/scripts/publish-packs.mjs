@@ -623,6 +623,28 @@ function mergeManifest(existingManifest, items, { force, baseMs, httpMode = fals
         );
       }
     }
+    if (
+      existing !== undefined
+      && item.pack.packVersion === existing.packVersion
+      && typeof existing.sha256 === 'string'
+      && existing.sha256.length > 0
+      && typeof item.entry.sha256 === 'string'
+      && item.entry.sha256.length > 0
+      && existing.sha256 !== item.entry.sha256
+    ) {
+      if (httpMode) {
+        throw new CliError(
+          `Admin HTTP 接口禁止同版本覆盖异内容：${item.pack.packId} 云端已有 v${existing.packVersion}（${existing.sha256.slice(0, 12)}…），`
+            + `本次摘要不同（${item.entry.sha256.slice(0, 12)}…）；请提高 packVersion 后再发布。`,
+        );
+      }
+      if (!force) {
+        throw new VersionDowngradeError(
+          `同版本异内容拦截：${item.pack.packId} 云端已有 v${existing.packVersion}（${existing.sha256.slice(0, 12)}…），`
+            + `本次摘要不同（${item.entry.sha256.slice(0, 12)}…）；请提高 packVersion，或如确需覆盖请显式传 --force。`,
+        );
+      }
+    }
   }
 
   const incomingIds = new Set(items.map((item) => item.pack.packId));

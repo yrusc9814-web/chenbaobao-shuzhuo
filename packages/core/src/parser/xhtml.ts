@@ -61,8 +61,16 @@ export function decodeHtmlEntities(text: string): string {
       i += 1;
       continue;
     }
-    const semicolon = text.indexOf(';', i + 1);
-    if (semicolon < 0 || semicolon - i - 1 > MAX_ENTITY_BODY_LENGTH) {
+    // 仅在最大实体长度窗口内查找分号，避免大量裸 `&` 时退化为 O(n^2)（N-04）。
+    const searchEnd = Math.min(text.length, i + 1 + MAX_ENTITY_BODY_LENGTH + 1);
+    let semicolon = -1;
+    for (let j = i + 1; j < searchEnd; j += 1) {
+      if (text[j] === ';') {
+        semicolon = j;
+        break;
+      }
+    }
+    if (semicolon < 0) {
       // 没有配对分号或实体体过长：按普通文本处理，只消费 `&` 本身。
       out += ch;
       i += 1;
@@ -72,7 +80,8 @@ export function decodeHtmlEntities(text: string): string {
     if (body.startsWith('#')) {
       const isHex = body[1] === 'x' || body[1] === 'X';
       const digits = isHex ? body.slice(2) : body.slice(1);
-      if (digits.length === 0 || !/^[0-9a-fA-F]+$/.test(digits)) {
+      const digitPattern = isHex ? /^[0-9a-fA-F]+$/ : /^[0-9]+$/;
+      if (digits.length === 0 || !digitPattern.test(digits)) {
         out += ch;
         i += 1;
         continue;

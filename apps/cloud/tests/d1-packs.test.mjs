@@ -516,4 +516,39 @@ describe('D1BookPackStore 边界与损坏数据校验', () => {
     const store = directStore(envState);
     expect(await store.get('direct/does-not-exist')).toBeNull();
   });
+
+  it('putMany() 在单事务 batch 中原子提交多对象，失败时整体回滚（M-02）', async () => {
+    const envState = makeEnv();
+    const store = directStore(envState);
+    await store.putMany([
+      {
+        key: 'packs/atomic-book.glint.json',
+        value: '{"packId":"atomic-book"}',
+        options: { customMetadata: { packId: 'atomic-book', packVersion: '1' } },
+      },
+      {
+        key: 'manifest.json',
+        value: JSON.stringify({ updatedAtMs: NOON, packs: [{ packId: 'atomic-book', packVersion: 1 }] }),
+      },
+    ]);
+    expect(await (await store.get('packs/atomic-book.glint.json')).text()).toBe('{"packId":"atomic-book"}');
+    expect((await (await store.get('manifest.json')).json()).packs).toHaveLength(1);
+
+    // 注入触发器模拟第二个对象写入失败：验证两对象共同回滚，不出现书包领先于清单的撕裂态。
+    envState.db.exec(`
+      CREATE TRIGGER fail_manifest_update
+      BEFORE INSERT ON d1_book_pack_objects
+      WHEN NEW.object_key = 'manifest.json'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated manifest write failure');
+      END;
+    `);
+    await expect(
+      store.putMany([
+        { key: 'packs/atomic-book.glint.json', value: '{"packId":"atomic-book","v":2}' },
+        { key: 'manifest.json', value: '{"updatedAtMs":2,"packs":[]}' },
+      ]),
+    ).rejects.toThrow(/simulated manifest write failure/);
+    expect(await (await store.get('packs/atomic-book.glint.json')).text()).toBe('{"packId":"atomic-book"}');
+  });
 });
