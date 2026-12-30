@@ -78,7 +78,7 @@ BRIDGED_NOTE_PREFIX = "补字来源声明："
 # 补字 donor 的版权说明（按 x["bridged"] 实际用到的 label 动态拼接，不硬编码未参与者）。
 BRIDGED_DONOR_COPYRIGHTS = {
     "LXGW WenKai": "Copyright 2021-2026 LXGW",
-    "Noto Serif SC": "Copyright 2014-2021 Adobe",
+    "Noto Serif SC": NOTO_SERIF_SC_COPYRIGHT,
 }
 # 缩小 glyf 坐标以减少文件体积，保留所有已收录码点。
 # 单次坐标取整的最大误差在 28dp 下分别约为 0.017dp 与 0.047dp。
@@ -175,8 +175,8 @@ def iter_demo_book_files(root: Path, exts: set[str]):
             yield entry
 
 
-def scan_demo_book_codes() -> tuple[set[int], int, list[Path]]:
-    """扫描内置示范书目录（存在才扫），返回 (码点集合, 文件数, 文件列表)。"""
+def scan_demo_book_codes(include_cloud: bool = True) -> tuple[set[int], int, list[Path]]:
+    """扫描内置示范书目录与云端书包字表（存在才扫），返回 (码点集合, 文件数, 文件列表)。"""
     codes: set[int] = set()
     files: list[Path] = []
     for root, exts in DEMO_BOOK_SCAN_DIRS:
@@ -193,6 +193,31 @@ def scan_demo_book_codes() -> tuple[set[int], int, list[Path]]:
                 if is_skipped_demo_code(code):
                     continue
                 codes.add(code)
+
+    # 云端书包去重字表（随 Git 追踪，必须存在且非空；读取时跳过首行 HEADER）。
+    if include_cloud:
+        cloud_charset_path = REPO_ROOT / "scripts" / "cloud-packs-charset.txt"
+        if not cloud_charset_path.is_file():
+            die(f"必需云端书包字表不存在：{cloud_charset_path}")
+        try:
+            text = cloud_charset_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            die(f"无法以 UTF-8 读取 {cloud_charset_path}：{exc}")
+        charset_lines = text.splitlines()
+        if charset_lines and charset_lines[0].startswith("# Glint Cloud Packs Charset"):
+            charset_lines = charset_lines[1:]
+        files.append(cloud_charset_path)
+        valid_charset_chars = 0
+        for line in charset_lines:
+            for ch in line:
+                code = ord(ch)
+                if is_skipped_demo_code(code):
+                    continue
+                codes.add(code)
+                if not ch.isspace():
+                    valid_charset_chars += 1
+        if valid_charset_chars == 0:
+            die(f"云端书包字表为空（跳过首行 HEADER 后无有效字符）：{cloud_charset_path}")
     return codes, len(files), files
 
 
@@ -443,6 +468,7 @@ def build_one(
     requested: set[int],
     gb2312: set[int],
     demo_codes: set[int],
+    builtin_demo_codes: set[int],
     demo_file_count: int,
     donors: list[tuple[str, Path]],
     tmp: Path,
@@ -468,11 +494,11 @@ def build_one(
     present = full_requested & source_cmap
     absent = sorted(full_requested - source_cmap)
     missing_demo = sorted(demo_codes - source_cmap)
-    print(f"请求码点 {len(full_requested)}（含内置书包 {len(demo_codes)}），源字体命中 {len(present)}，缺失 {len(absent)}")
+    print(f"请求码点 {len(full_requested)}（含内置书包/云端字表 {len(demo_codes)}），源字体命中 {len(present)}，缺失 {len(absent)}")
     if missing_demo:
         preview = " ".join(f"U+{c:04X}" for c in missing_demo[:20])
         more = "" if len(missing_demo) <= 20 else f" …（共 {len(missing_demo)} 个）"
-        print(f"内置书包必需且源字体物理缺失：{preview}{more}")
+        print(f"内置书包/云端字表必需且源字体物理缺失：{preview}{more}")
 
     out_path = tmp / "staged" / meta["output"]
     subset_font(src_ttf, out_path, sorted(present))
@@ -482,7 +508,21 @@ def build_one(
     with TTFont(out_path, recalcTimestamp=False) as font:
         donor_fonts = [(label, load_donor_font(path)) for label, path in donors]
         try:
-            bridged_map = bridge_missing_demo_codes(font, set(missing_demo), donor_fonts)
+            if key == "fangsong":
+                # 仿宋：内置示范书原有缺字优先由 LXGW WenKai 补齐，保持原有补字归属；
+                # 云端新增字表缺字（以及 LXGW 仍缺失的码点）由 Noto Serif SC 兜底桥接。
+                lxgw_donor = [pair for pair in donor_fonts if pair[0] == "LXGW WenKai"]
+                noto_donor = [pair for pair in donor_fonts if pair[0] == "Noto Serif SC"]
+                builtin_missing = set(missing_demo) & builtin_demo_codes
+                bridged_map = bridge_missing_demo_codes(font, builtin_missing, lxgw_donor)
+                lxgw_done = {code for codes in bridged_map.values() for code in codes}
+                remaining = set(missing_demo) - lxgw_done
+                if remaining:
+                    extra_bridged = bridge_missing_demo_codes(font, remaining, noto_donor)
+                    for label, codes in extra_bridged.items():
+                        bridged_map.setdefault(label, []).extend(codes)
+            else:
+                bridged_map = bridge_missing_demo_codes(font, set(missing_demo), donor_fonts)
         finally:
             for _, donor in donor_fonts:
                 donor.close()
@@ -503,6 +543,12 @@ def build_one(
                     f"{license_text}\n\n"
                     f"LXGW WenKai 版权与 RFN 声明（补字来源）：\n{kai_header}"
                 )
+        if "Noto Serif SC" in bridged_map:
+            # Noto Serif SC 补缺字形：按 OFL 1.1 第 2 条随补字保留完整版权、RFN 与许可声明。
+            license_text = (
+                f"{license_text}\n\n"
+                f"Noto Serif SC 版权与 RFN 声明（补字来源）：\n{NOTO_SERIF_SC_COPYRIGHT}"
+            )
         for label, codes in bridged_map.items():
             license_text = (
                 f"{license_text}\n"
@@ -521,7 +567,7 @@ def build_one(
     still_missing = sorted(demo_codes - out_cmap)
     if still_missing:
         preview = " ".join(f"U+{c:04X}" for c in still_missing[:20])
-        die(f"{meta['output']} 内置书包码点仍未补齐：{preview}")
+        die(f"{meta['output']} 内置书包/云端字表码点仍未补齐：{preview}")
     if fam_names != {meta['family']}:
         die(f"字体内部名称校验失败：{sorted(fam_names)}")
     if out_bytes > SIZE_HARD_MAX:
@@ -582,7 +628,7 @@ def write_licenses(tmp: Path, results: list[dict], demo_file_count: int) -> None
             return []
         lines = ["", f"#### {x['family']} 补字来源声明", ""]
         lines.append(
-            f"内置示范书（{demo_file_count} 个文件）必需、但上游源字体物理未收录的"
+            f"内置示范书与云端书包字表（共 {demo_file_count} 个文件）必需、但上游源字体物理未收录的"
             f" {len(x['missing_demo'])} 个码点，已按下列来源补入："
         )
         for label, codes in x["bridged"].items():
@@ -643,6 +689,20 @@ def write_licenses(tmp: Path, results: list[dict], demo_file_count: int) -> None
         "  不涉及任何 RFN 限制；OFL 1.1 第 2、5 条（保留版权与许可证声明、整体同许可分发）照常适用。",
         *bridged_section("kai"),
         *bridged_section("fangsong"),
+        *(
+            [
+                "",
+                "### Noto Serif SC（补字来源）",
+                "",
+                "- 上游：Noto Serif SC（`@expo-google-fonts/noto-serif-sc`，SIL OFL 1.1）。",
+                f"- 版权与 RFN 声明：{NOTO_SERIF_SC_COPYRIGHT}",
+                "- 本项目仅在子集构建期提取物理缺失字形并按 Modified Version 嵌入，内部 family 已重命名为",
+                "  `GlintReaderKaiRegular` / `GlintReaderFangSongRegular`，",
+                "  未使用 `Noto R` / `Noto Serif` 等保留字体名，符合 OFL 1.1 第 3 条。",
+            ]
+            if any("Noto Serif SC" in item["bridged"] for item in results)
+            else []
+        ),
         "",
         "裁剪字表覆盖 ASCII、Latin-1、GB2312 与排版标点中上游已有的码点。",
         "保留阅读正文所需 OpenType layout features（ccmp/locl/mark/mkmk/kern/liga/calt/rlig/vert/vertv2/vrt2）。",
@@ -672,8 +732,9 @@ def write_licenses(tmp: Path, results: list[dict], demo_file_count: int) -> None
 def main() -> int:
     gb2312 = build_gb2312_codes()
     requested = build_ascii_latin_codes() | gb2312 | build_typography_codes()
-    demo_codes, demo_file_count, _ = scan_demo_book_codes()
-    print(f"内置示范书扫描：{demo_file_count} 个文件，{len(demo_codes)} 个非跳过码点并入字表")
+    builtin_demo_codes, _, _ = scan_demo_book_codes(include_cloud=False)
+    demo_codes, demo_file_count, _ = scan_demo_book_codes(include_cloud=True)
+    print(f"内置示范书与云端字表扫描：{demo_file_count} 个文件，{len(demo_codes)} 个非跳过码点并入字表")
     if not NOTO_SERIF_SC_PATH.is_file():
         die(f"补字回退 donor 字体不存在：{NOTO_SERIF_SC_PATH}")
     results: list[dict] = []
@@ -685,13 +746,17 @@ def main() -> int:
                 # 楷体：自身即 LXGW，物理缺字仅回退 Noto Serif SC 补入。
                 donors: list[tuple[str, Path]] = [("Noto Serif SC", NOTO_SERIF_SC_PATH)]
             else:
-                # 仿宋：主 donor 为 LXGW WenKai（kai 构建时已下载到 tmp，直接复用），
-                # LXGW 仍缺的码点回退 Noto Serif SC（CFF → Cu2Qu 转 glyf）。
+                # 仿宋：内置示范书缺字由 LXGW WenKai 补齐（kai 构建时已下载到 tmp，直接复用），
+                # 云端新增字表缺字与 LXGW 仍缺失的码点由 Noto Serif SC 兜底（兼容 glyf 与 CFF→Cu2Qu）。
                 donors = [
                     ("LXGW WenKai", tmp / SOURCES["kai"]["orig_name"]),
                     ("Noto Serif SC", NOTO_SERIF_SC_PATH),
                 ]
-            results.append(build_one(key, meta, requested, gb2312, demo_codes, demo_file_count, donors, tmp))
+            results.append(
+                build_one(
+                    key, meta, requested, gb2312, demo_codes, builtin_demo_codes, demo_file_count, donors, tmp
+                )
+            )
         write_licenses(tmp, results, demo_file_count)
 
         FONT_DIR.mkdir(parents=True, exist_ok=True)

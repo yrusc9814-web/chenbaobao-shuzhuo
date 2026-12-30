@@ -131,6 +131,29 @@ def scan_repo_text() -> tuple[set[int], int]:
         scan_dir(root, exts, required=True)
     for root, exts in OPTIONAL_SCAN_DIRS:
         scan_dir(root, exts, required=False)
+
+    # 云端书包去重字表（随 Git 追踪，必须存在且非空；读取时跳过首行 HEADER）。
+    cloud_charset_path = REPO_ROOT / "scripts" / "cloud-packs-charset.txt"
+    if not cloud_charset_path.is_file():
+        die(f"云端书包字表不存在：{describe(cloud_charset_path)}")
+    try:
+        charset_text = cloud_charset_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"无法以 UTF-8 读取 {describe(cloud_charset_path)}：{exc}")
+    charset_lines = charset_text.splitlines()
+    if charset_lines and charset_lines[0].startswith("# Glint Cloud Packs Charset"):
+        charset_lines = charset_lines[1:]
+    files += 1
+    valid_charset_chars = 0
+    for line in charset_lines:
+        for ch in line:
+            code = ord(ch)
+            if code >= 0x20:
+                codes.add(code)
+                if not ch.isspace():
+                    valid_charset_chars += 1
+    if valid_charset_chars == 0:
+        die(f"云端书包字表为空（跳过首行 HEADER 后无有效字符）：{describe(cloud_charset_path)}")
     return codes, files
 
 

@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "dry-run": "wrangler deploy --dry-run --outdir dist",
     "test": "vitest run",
-    "cloud:issue-transfer": "node scripts/issue-transfer.mjs"
+    "cloud:issue-transfer": "node scripts/issue-transfer.mjs",
+    "cloud:publish-packs": "node scripts/publish-packs.mjs"
   },
   "dependencies": {
     "@glint/core": "*",

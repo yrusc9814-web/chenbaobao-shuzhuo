@@ -39,6 +39,9 @@ const OPTIONAL_SCAN_DIRS = [
   { dir: path.join(REPO_ROOT, 'packages', 'core', 'assets', 'demo-books'), exts: ['.json', '.txt', '.md', '.ts'] },
   { dir: path.join(REPO_ROOT, 'packages', 'core', 'src', 'demo-books'), exts: ['.json', '.txt', '.md', '.ts'] },
 ];
+// 云端书包去重字表（纳入 Git 追踪，确保无外部书库环境的 CI 同样覆盖云端书包字符）。
+const CLOUD_CHARSET_FILE = path.join(REPO_ROOT, 'scripts', 'cloud-packs-charset.txt');
+const CLOUD_CHARSET_HEADER_PREFIX = '# Glint Cloud Packs Charset';
 const SKIP_DIR_NAMES = new Set(['node_modules', '.expo', '__typetests__']);
 
 const USAGE = `用法：node scripts/check-serif-glyphs.mjs [--extra-text <字符串>]...`;
@@ -267,12 +270,12 @@ function loadFontCodes(fontPath) {
   return readCmapCodes(fontBuf);
 }
 
-function scanMissingGlyphs(fontCodes, targetFiles, extraList) {
+function scanMissingGlyphs(fontCodes, targetEntries, extraList) {
   const missing = new Map(); // cp -> { rel, line, col, ch, count }
   let totalChars = 0;
 
-  function checkContent(content, relPath) {
-    let line = 1;
+  function checkContent(content, relPath, lineOffset = 0) {
+    let line = 1 + lineOffset;
     let col = 0;
     for (const ch of content) {
       const cp = ch.codePointAt(0);
@@ -295,18 +298,18 @@ function scanMissingGlyphs(fontCodes, targetFiles, extraList) {
     }
   }
 
-  for (const file of targetFiles) {
-    checkContent(readTextFile(file), path.relative(REPO_ROOT, file).split(path.sep).join('/'));
+  for (const entry of targetEntries) {
+    checkContent(entry.content, entry.label, entry.lineOffset ?? 0);
   }
 
   for (const text of extraList) {
-    checkContent(text, '<--extra-text>');
+    checkContent(text, '<--extra-text>', 0);
   }
 
   return { missing, totalChars };
 }
 
-function reportFontResult(fontPath, fontCodes, targetFiles, result) {
+function reportFontResult(fontPath, fontCodes, targetCount, result) {
   const relFont = path.relative(REPO_ROOT, fontPath);
   if (result.missing.size > 0) {
     const sorted = [...result.missing.entries()].sort((a, b) => a[0] - b[0]);
@@ -321,9 +324,38 @@ function reportFontResult(fontPath, fontCodes, targetFiles, result) {
     return false;
   }
   console.log(
-    `[ok] 字体 ${relFont} cmap 收录 ${fontCodes.size} 个码点；扫描 ${targetFiles.length} 个文件、${result.totalChars} 个字符；缺失 0`,
+    `[ok] 字体 ${relFont} cmap 收录 ${fontCodes.size} 个码点；扫描 ${targetCount} 个来源、${result.totalChars} 个字符；缺失 0`,
   );
   return true;
+}
+
+function loadCloudCharsetEntry() {
+  if (!fs.existsSync(CLOUD_CHARSET_FILE)) {
+    fail(`云端书包字表文件不存在：${path.relative(REPO_ROOT, CLOUD_CHARSET_FILE)}`);
+  }
+  const text = readTextFile(CLOUD_CHARSET_FILE);
+  const lines = text.split(/\r?\n/);
+  let lineOffset = 0;
+  if (lines.length > 0 && lines[0].startsWith(CLOUD_CHARSET_HEADER_PREFIX)) {
+    lines.shift();
+    lineOffset = 1;
+  }
+  const content = lines.join('\n');
+  let validCount = 0;
+  for (const ch of content) {
+    const cp = ch.codePointAt(0);
+    if (isSkippedCodePoint(cp)) continue;
+    if (/\s/u.test(ch)) continue;
+    validCount += 1;
+  }
+  if (validCount === 0) {
+    fail(`云端书包字表为空（跳过首行 HEADER 后无有效字符）：${path.relative(REPO_ROOT, CLOUD_CHARSET_FILE)}`);
+  }
+  return {
+    label: path.relative(REPO_ROOT, CLOUD_CHARSET_FILE).split(path.sep).join('/'),
+    content,
+    lineOffset,
+  };
 }
 
 // 1) 固定目录必须存在。
@@ -332,30 +364,42 @@ for (const { dir } of FIXED_SCAN_DIRS) {
 }
 
 const fixedFiles = [];
-const optionalFiles = [];
+const demoBookFiles = [];
 for (const { dir, exts } of FIXED_SCAN_DIRS) collectTextFiles(dir, exts, fixedFiles);
 for (const { dir, exts } of OPTIONAL_SCAN_DIRS) {
-  if (fs.existsSync(dir)) collectTextFiles(dir, exts, optionalFiles);
+  if (fs.existsSync(dir)) collectTextFiles(dir, exts, demoBookFiles);
 }
 
-const allSerifFiles = [...fixedFiles, ...optionalFiles];
+// 内置示范书目与云端字表分开校验：两者缺一不可，互不掩盖。
+if (demoBookFiles.length === 0 && extraTexts.length === 0) {
+  fail('内置示范书扫描目录缺失或为空（apps/mobile/assets/demo-books），阅读正文字体未扫描到任何文件');
+}
+const cloudCharsetEntry = loadCloudCharsetEntry();
+
+const toTextEntry = (file) => ({
+  label: path.relative(REPO_ROOT, file).split(path.sep).join('/'),
+  content: readTextFile(file),
+  lineOffset: 0,
+});
+const fixedEntries = fixedFiles.map(toTextEntry);
+const demoEntries = demoBookFiles.map(toTextEntry);
+const cloudEntries = [cloudCharsetEntry];
+const allEntries = [...fixedEntries, ...demoEntries, ...cloudEntries];
+const readerEntries = [...demoEntries, ...cloudEntries];
 let allOk = true;
 
 // 2) 思源宋体全仓校验（保持既有行为 100% 不变）。
 const serifCodes = loadFontCodes(SERIF_FONT_PATH);
-const serifResult = scanMissingGlyphs(serifCodes, allSerifFiles, extraTexts);
-if (!reportFontResult(SERIF_FONT_PATH, serifCodes, allSerifFiles, serifResult)) {
+const serifResult = scanMissingGlyphs(serifCodes, allEntries, extraTexts);
+if (!reportFontResult(SERIF_FONT_PATH, serifCodes, allEntries.length, serifResult)) {
   allOk = false;
 }
 
-// 3) 阅读正文字体（楷体 / 仿宋）扫描内置示范书目录与 --extra-text。
-if (optionalFiles.length === 0 && extraTexts.length === 0) {
-  fail('内置示范书扫描目录缺失或为空（apps/mobile/assets/demo-books），阅读正文字体未扫描到任何文件');
-}
+// 3) 阅读正文字体（楷体 / 仿宋）扫描内置示范书、云端字表与 --extra-text。
 for (const readerFont of READER_FONTS) {
   const readerCodes = loadFontCodes(readerFont.filePath);
-  const readerResult = scanMissingGlyphs(readerCodes, optionalFiles, extraTexts);
-  if (!reportFontResult(readerFont.filePath, readerCodes, optionalFiles, readerResult)) {
+  const readerResult = scanMissingGlyphs(readerCodes, readerEntries, extraTexts);
+  if (!reportFontResult(readerFont.filePath, readerCodes, readerEntries.length, readerResult)) {
     allOk = false;
   }
 }
