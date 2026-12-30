@@ -110,6 +110,7 @@ import {
   Vinyl3dPerspectiveShelf,
   preloadSkiaSerifTypeface,
   showPillToast,
+  useEffectiveReducedMotion,
 } from '../src/components';
 import type {
   BaizeTabSlotKey,
@@ -213,6 +214,11 @@ function LibraryTab({
   readonly styles: AppStyles;
 }): React.JSX.Element {
   const { colors } = useTheme();
+  const reduceMotion = useEffectiveReducedMotion();
+  /** 书房主滚动容器：展开「按本勾选」书单后把书单与找回按钮自动带入视野。 */
+  const libraryScrollRef = useRef<ScrollView | null>(null);
+  /** 一次性标记：展开书单后的第一次内容尺寸变化时滚到底部。 */
+  const pendingScrollToDismissedRef = useRef(false);
   const recentShelf = useMemo(() => selectRecentShelfBooks(books), [books]);
   const [focusedId, setFocusedId] = useState<string>(() => recentShelf.books[0]?.id ?? '');
   const focusedBook =
@@ -301,6 +307,20 @@ function LibraryTab({
     backgroundSeedActive &&
     activeBuiltinBookCount < builtinCatalogTotalCount;
 
+  /** 展开勾选书单后：滚动内容尺寸变化时一次性滚到底部，露出书单与找回按钮。 */
+  const handleLibraryContentSizeChange = useCallback(() => {
+    if (!pendingScrollToDismissedRef.current) {
+      return;
+    }
+    pendingScrollToDismissedRef.current = false;
+    libraryScrollRef.current?.scrollToEnd({ animated: !reduceMotion });
+  }, [reduceMotion]);
+
+  /** 勾选书单展开时打上一次性滚动标记；收起时复位。 */
+  const handleDismissedExpandChange = useCallback((expanded: boolean) => {
+    pendingScrollToDismissedRef.current = expanded;
+  }, []);
+
   return (
     <SheetLedScreen
       bottomGap={0}
@@ -320,9 +340,11 @@ function LibraryTab({
       }
     >
       <ScrollView
+        ref={libraryScrollRef}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.scrollBody}
         keyboardShouldPersistTaps="handled"
+        onContentSizeChange={handleLibraryContentSizeChange}
       >
         {/* 后台分批补种期间：顶部单行轻提示，分子用真实活跃 demo_pack 书目数，全部就绪自动隐藏。 */}
         {showSeedProgress ? (
@@ -538,6 +560,7 @@ function LibraryTab({
                   restoring={restoringBuiltinPacks}
                   onRestore={onRestoreDismissedBuiltinPacks}
                   items={dismissedBuiltinPacks}
+                  onExpandChange={handleDismissedExpandChange}
                 />
               </>
             ) : null}

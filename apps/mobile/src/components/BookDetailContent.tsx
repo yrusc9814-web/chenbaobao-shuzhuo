@@ -12,6 +12,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
+import type { ScrollView } from 'react-native';
 import { ArrowLeft, Package, Quote } from 'lucide-react-native';
 import type { PosterHue, PosterMotif } from '@glint/core';
 
@@ -31,7 +32,7 @@ import {
   TableScreen,
 } from './primitives';
 import { PosterCover } from './PosterCover';
-import { InkDropThemeFlip } from './motion';
+import { InkDropThemeFlip, useEffectiveReducedMotion } from './motion';
 
 /** 详情页章节行（与 SQLite 查询结果同构）。 */
 export interface BookDetailChapter {
@@ -145,6 +146,11 @@ export function BookDetailContent({
 }: BookDetailContentProps): React.JSX.Element {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const reduceMotion = useEffectiveReducedMotion();
+  /** 详情 ScrollView：展开移除确认卡后把它自动滚入视野。 */
+  const detailScrollRef = useRef<ScrollView | null>(null);
+  /** 一次性标记：仅在刚展开确认卡后的第一次内容尺寸 / 卡片布局变化时滚到底。 */
+  const pendingScrollToRemovalRef = useRef(false);
   const stats = book.stats;
   const readChapterCount = stats?.readChapterCount ?? 0;
   const chapterCount = stats?.chapterCount ?? 0;
@@ -179,6 +185,7 @@ export function BookDetailContent({
     previewRequestRef.current += 1;
     removalLoadingRef.current = false;
     removingRef.current = false;
+    pendingScrollToRemovalRef.current = false;
     setRemovalPreview(null);
     setRemovalLoading(false);
     setRemoving(false);
@@ -186,12 +193,32 @@ export function BookDetailContent({
     setRemovalMessage(null);
   }, [book.bookId, book.pack?.packId, book.pack?.packVersion]);
 
+  // 确认卡收起（取消 / 先不移除 / 成功或过期）时复位一次性滚动标记。
+  useEffect(() => {
+    if (removalPreview === null) {
+      pendingScrollToRemovalRef.current = false;
+    }
+  }, [removalPreview]);
+
+  /**
+   * 确认卡展开后（内容尺寸变化或卡片布局落定）把详情滚到底：
+   * 一次性触发，确保「先收起《…》？」与「先不移除 / 先收起」完整露出。
+   */
+  const scrollToRemovalCard = useCallback(() => {
+    if (!pendingScrollToRemovalRef.current) {
+      return;
+    }
+    pendingScrollToRemovalRef.current = false;
+    detailScrollRef.current?.scrollToEnd({ animated: !reduceMotion });
+  }, [reduceMotion]);
+
   /** 点移除入口：读取预览后原地展开二次确认；已展开时再点收起。 */
   const handleRequestRemoval = useCallback(async () => {
     if (removalLoadingRef.current || removingRef.current) {
       return;
     }
     if (removalPreview !== null) {
+      pendingScrollToRemovalRef.current = false;
       setRemovalPreview(null);
       setUnshareClubHighlights(false);
       setRemovalMessage(null);
@@ -218,6 +245,7 @@ export function BookDetailContent({
       }
       setRemovalPreview(preview);
       setUnshareClubHighlights(false);
+      pendingScrollToRemovalRef.current = true;
     } catch {
       if (!mountedRef.current || previewRequestRef.current !== requestId) {
         return;
@@ -293,6 +321,8 @@ export function BookDetailContent({
   return (
     <TableScreen
       statusBarStyle={null}
+      scrollViewRef={detailScrollRef}
+      onContentSizeChange={scrollToRemovalCard}
       bar={
         <FeltBar
           left={
@@ -496,6 +526,7 @@ export function BookDetailContent({
       </View>
 
       {removalPreview !== null && removalCopy !== null ? (
+        <View onLayout={scrollToRemovalCard}>
         <FreeCard style={styles.removalCard}>
           <SerifText variant="sectionHead" style={styles.removalTitle}>
             {removalCopy.title}
@@ -543,6 +574,7 @@ export function BookDetailContent({
                 if (removingRef.current) {
                   return;
                 }
+                pendingScrollToRemovalRef.current = false;
                 setRemovalPreview(null);
                 setUnshareClubHighlights(false);
                 setRemovalMessage(null);
@@ -568,6 +600,7 @@ export function BookDetailContent({
             </Pressable>
           </View>
         </FreeCard>
+        </View>
       ) : null}
 
       {/* 底部内容与固定双胶囊之间留出安全呼吸位（不压末行）。 */}

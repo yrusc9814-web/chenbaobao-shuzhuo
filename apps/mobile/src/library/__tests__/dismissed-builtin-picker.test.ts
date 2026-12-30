@@ -12,6 +12,7 @@ function readSource(relativePath: string): string {
 
 describe('DismissedBuiltinBooksCard 按本勾选', () => {
   const cardSource = readSource('../../components/DismissedBuiltinBooksCard.tsx');
+  const rowsSource = readSource('../../components/primitives/Rows.tsx');
 
   it('2 本及以上支持展开勾选、与最新 items 求交集并保留 1 本单键直达', () => {
     expect(cardSource).toContain('readonly items?: readonly DismissedBuiltinBookItem[];');
@@ -19,7 +20,10 @@ describe('DismissedBuiltinBooksCard 按本勾选', () => {
     expect(cardSource).toContain('const canPickByBook = safeItems.length >= 2;');
     expect(cardSource).toContain('availableIds.has(packId)');
     expect(cardSource).toContain('handleToggleItem(item.packId)');
-    expect(cardSource).toContain('<CheckRing');
+    // QA-FIX：书单行改用整行可点的 CheckSelectRow（内部 CheckRing 纯展示，无嵌套 Pressable）。
+    expect(cardSource).toContain('<CheckSelectRow');
+    expect(cardSource).not.toContain('<CheckRing');
+    expect(rowsSource).toContain('<CheckRing');
     expect(cardSource).toContain('找回所选（${selectedForRestore.length}）');
     expect(cardSource).toContain("'全部找回'");
     expect(cardSource).toContain("'一键找回'");

@@ -35,7 +35,7 @@ import {
   useState,
 } from 'react';
 import type { ComponentRef, ReactElement } from 'react';
-import { BackHandler, Keyboard, StyleSheet, View } from 'react-native';
+import { BackHandler, Keyboard, Pressable, StyleSheet, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { BookOpen, ClipboardPaste, FileJson, FileText, X } from 'lucide-react-native';
 import type { LucideIcon } from 'lucide-react-native';
@@ -304,6 +304,31 @@ function createStyles(colors: ThemeColors) {
     marginTop: 10,
     flexDirection: 'row',
     justifyContent: 'flex-end',
+  },
+  checkinDismissedEntry: {
+    minHeight: 48,
+    marginTop: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radii.well,
+    backgroundColor: colors.wash,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 10,
+  },
+  checkinDismissedEntryPressed: {
+    opacity: 0.7,
+  },
+  checkinDismissedText: {
+    flex: 1,
+    minWidth: 0,
+    color: colors.ink2,
+  },
+  checkinDismissedAction: {
+    color: colors.link,
   },
   });
 }
@@ -920,21 +945,24 @@ export const MultiDetentSpringSheet = forwardRef<
             <RoundKey icon={X} accessibilityLabel="关闭新建抽屉" onPress={close} />
           </View>
 
-          {/* 功能切换行（档位快捷 Chip 收进「更多选项」，默认折叠） */}
-          <View style={{ flexDirection: 'row', columnGap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+          {/* 功能切换行（档位快捷 Chip 收进「更多选项」，默认折叠）；显式 48dp 热区 + 收紧行距 */}
+          <View style={{ flexDirection: 'row', columnGap: 8, flexWrap: 'wrap', marginTop: 2 }}>
             <Chip
               label="读书打卡"
               selected={isCheckin}
+              explicitTouchTarget
               onPress={() => switchMode('checkin')}
             />
             <Chip
               label="导入书目与长文"
               selected={!isCheckin}
+              explicitTouchTarget
               onPress={() => switchMode('import')}
             />
             <Chip
               label="更多选项"
               selected={detentOptionsOpen}
+              explicitTouchTarget
               onPress={() => {
                 setDetentOptionsOpen((previous) => !previous);
               }}
@@ -948,7 +976,7 @@ export const MultiDetentSpringSheet = forwardRef<
                 flexDirection: 'row',
                 columnGap: 8,
                 flexWrap: 'wrap',
-                marginTop: 8,
+                marginTop: 0,
               }}
             >
               {DETENT_CHIPS.map((label, i) => (
@@ -956,6 +984,7 @@ export const MultiDetentSpringSheet = forwardRef<
                   key={label}
                   label={label}
                   selected={sheetIndex === i}
+                  explicitTouchTarget
                   onPress={() => sheetRef.current?.snapToIndex(i)}
                 />
               ))}
@@ -1039,6 +1068,34 @@ export const MultiDetentSpringSheet = forwardRef<
                 onPress={handleSaveCheckin}
                 style={{ marginTop: 12 }}
               />
+              {isCheckin && (dismissedBuiltinPackCount ?? 0) > 0 ? (
+                <Pressable
+                  onPress={() => {
+                    switchMode('import');
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`有 ${dismissedBuiltinPackCount ?? 0} 本已收起的内置书可离线找回，去找回`}
+                  style={({ pressed }) => [
+                    styles.checkinDismissedEntry,
+                    pressed ? styles.checkinDismissedEntryPressed : null,
+                  ]}
+                >
+                  <SansText
+                    variant="meta"
+                    numberOfLines={1}
+                    style={styles.checkinDismissedText}
+                  >
+                    {`有 ${dismissedBuiltinPackCount ?? 0} 本已收起的内置书可离线找回`}
+                  </SansText>
+                  <SansText
+                    variant="meta"
+                    numberOfLines={1}
+                    style={styles.checkinDismissedAction}
+                  >
+                    去找回
+                  </SansText>
+                </Pressable>
+              ) : null}
             </View>
           ) : pasteOpen ? (
             <View style={{ marginTop: 10 }}>

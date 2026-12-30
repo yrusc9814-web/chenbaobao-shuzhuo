@@ -273,6 +273,11 @@ export interface ChipProps {
   readonly showDropdownIndicator?: boolean;
   /** 文案单行尾部省略（默认 false，保持既有调用不变）。 */
   readonly singleLine?: boolean;
+  /**
+   * 是否显式铺开 48×48dp 真实触控热区（默认 false，保持既有调用与 hitSlop 不变）。
+   * 为 true 且可点击时：外层 Pressable 固定 48dp 热区，内层 View 保持 32dp 胶囊视觉。
+   */
+  readonly explicitTouchTarget?: boolean;
 }
 
 /** 32dp 高胶囊 Chip：选中态按 surface 反转配色；热区 hitSlop 8 补到 48。 */
@@ -284,6 +289,7 @@ export function Chip({
   style,
   showDropdownIndicator = false,
   singleLine = false,
+  explicitTouchTarget = false,
 }: ChipProps): ReactElement {
   const { colors } = useTheme();
   const felt = surface === 'felt';
@@ -362,6 +368,42 @@ export function Chip({
       >
         {content}
       </View>
+    );
+  }
+  if (explicitTouchTarget) {
+    return (
+      <Pressable
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        style={(state) => [
+          {
+            minHeight: layout.minTouchTarget,
+            minWidth: layout.minTouchTarget,
+            alignItems: 'center',
+            justifyContent: 'center',
+          },
+          pressedStyle(0.85)(state),
+        ]}
+      >
+        <View
+          style={[
+            {
+              height: layout.smallCapsuleHeight,
+              borderRadius: radii.full,
+              backgroundColor,
+              paddingHorizontal: 14,
+              alignItems: 'center',
+              justifyContent: 'center',
+              minWidth: 48,
+            },
+            selected && !felt ? { borderWidth: 1.2, borderColor: colors.ink } : null,
+            style,
+          ]}
+        >
+          {content}
+        </View>
+      </Pressable>
     );
   }
   return (

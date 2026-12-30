@@ -6,7 +6,7 @@
  * 全部使用 `useSafeAreaInsets()` 处理安全区；可选 `bottomGap` 若提供则作为
  * 唯一底部留白（外部已挂固定底栏时传 0），未提供时默认取 `insets.bottom`。
  */
-import type { ReactElement, ReactNode } from 'react';
+import type { ReactElement, ReactNode, RefObject } from 'react';
 import { ScrollView, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
@@ -159,6 +159,16 @@ export interface TableScreenProps {
    * 首屏垂直居中）传入 `{ flexGrow: 1 }`。缺省时不改变既有页面布局。
    */
   readonly contentContainerStyle?: StyleProp<ViewStyle>;
+  /**
+   * 可选：把内部 ScrollView 的 ref 交给调用方（如详情页展开确认卡后自动滚到底）。
+   * 缺省时不改变任何现有页面行为。
+   */
+  readonly scrollViewRef?: RefObject<ScrollView | null>;
+  /**
+   * 可选：透传内部 ScrollView 的 onContentSizeChange，供调用方在内容高度变化后滚动定位。
+   * 缺省时不改变任何现有页面行为。
+   */
+  readonly onContentSizeChange?: (width: number, height: number) => void;
 }
 
 /** 桌面姿态：顶 bar + 中部 ScrollView + 可选固定底部白面板。 */
@@ -170,6 +180,8 @@ export function TableScreen({
   statusBarStyle = 'light',
   keyboardShouldPersistTaps = 'never',
   contentContainerStyle,
+  scrollViewRef,
+  onContentSizeChange,
 }: TableScreenProps): ReactElement {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
@@ -180,6 +192,7 @@ export function TableScreen({
       <View style={{ flex: 1, paddingTop: insets.top + 6 }}>
         {bar === undefined ? null : bar}
         <ScrollView
+          ref={scrollViewRef}
           style={{ flex: 1 }}
           contentContainerStyle={[
             {
@@ -189,6 +202,7 @@ export function TableScreen({
             contentContainerStyle,
           ]}
           keyboardShouldPersistTaps={keyboardShouldPersistTaps}
+          onContentSizeChange={onContentSizeChange}
           showsVerticalScrollIndicator={false}
         >
           {children}

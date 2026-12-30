@@ -1832,13 +1832,14 @@ export function SettingsOverlay({
               <SansText variant="meta" style={styles.statusLine}>
                 在纸面日间阅读与深松夜墨界面间切换。
               </SansText>
-              <View style={styles.chipRow}>
+              <View style={styles.touchChipRow}>
                 {APP_THEME_MODE_OPTIONS.map((option) => (
                   <Chip
                     key={option.value}
                     surface="paper"
                     label={option.label}
                     selected={themeMode === option.value}
+                    explicitTouchTarget
                     onPress={() => {
                       setThemeMode(option.value);
                     }}
@@ -1857,13 +1858,14 @@ export function SettingsOverlay({
                     {`${describeReaderFontFamily(readerFontFamily)}，不点选内置字体将保留原选择。`}
                   </SansText>
                 ) : null}
-                <View style={styles.chipRow}>
+                <View style={styles.touchChipRow}>
                   {READER_FONT_OPTIONS.map((option) => (
                     <Chip
                       key={option.id}
                       surface="paper"
                       label={option.label}
                       selected={readerFontFamily === option.id}
+                      explicitTouchTarget
                       onPress={
                         readerFontReady
                           ? () => {
@@ -2336,6 +2338,17 @@ function createStyles(colors: ThemeColors) {
     columnGap: 8,
     rowGap: 8,
     marginTop: 10,
+  },
+  /**
+   * 显式 48dp 热区 Chip 行：外层 48dp 容器自带上下各 8dp 呼吸位，
+   * 这里收紧纵向行距与顶距，视觉行距与普通 Chip 行保持一致。
+   */
+  touchChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    columnGap: 8,
+    rowGap: 0,
+    marginTop: 2,
   },
   readerFontDivider: {
     marginVertical: 14,

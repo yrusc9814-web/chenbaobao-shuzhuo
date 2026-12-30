@@ -19,7 +19,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { SansText, SerifText, useTheme } from '../theme';
 import type { ThemeColors } from '../theme';
-import { CheckRing, Hairline, QuietCapsule, WashWell } from './primitives';
+import { CheckSelectRow, Hairline, QuietCapsule, WashWell } from './primitives';
 
 /** 可勾选找回的单本内置书条目。 */
 export interface DismissedBuiltinBookItem {
@@ -163,42 +163,22 @@ export function DismissedBuiltinBooksCard({
               <Hairline style={styles.itemHairline} />
               {safeItems.map((item) => {
                 const checked = selectedForRestore.includes(item.packId);
-                const trimmedAuthor =
-                  typeof item.author === 'string' ? item.author.trim() : '';
                 return (
                   <View key={item.packId}>
-                    <View style={styles.itemRow}>
-                      <View style={styles.itemBody}>
-                        <SerifText
-                          variant="name"
-                          numberOfLines={1}
-                          style={styles.itemTitle}
-                        >
-                          {item.title}
-                        </SerifText>
-                        {trimmedAuthor.length > 0 ? (
-                          <SansText
-                            variant="caption"
-                            numberOfLines={1}
-                            style={styles.itemAuthor}
-                          >
-                            {trimmedAuthor}
-                          </SansText>
-                        ) : null}
-                      </View>
-                      <CheckRing
-                        checked={checked}
-                        onPress={() => {
-                          handleToggleItem(item.packId);
-                        }}
-                        disabled={restoring}
-                        accessibilityLabel={
-                          checked
-                            ? `取消选择《${item.title}》`
-                            : `选择《${item.title}》`
-                        }
-                      />
-                    </View>
+                    <CheckSelectRow
+                      title={item.title}
+                      author={item.author}
+                      checked={checked}
+                      disabled={restoring}
+                      onToggle={() => {
+                        handleToggleItem(item.packId);
+                      }}
+                      accessibilityLabel={
+                        checked
+                          ? `取消选择《${item.title}》`
+                          : `选择《${item.title}》`
+                      }
+                    />
                     <Hairline style={styles.itemHairline} />
                   </View>
                 );
@@ -280,17 +260,6 @@ function createStyles(colors: ThemeColors) {
     },
     itemHairline: {
       marginVertical: 2,
-    },
-    itemRow: {
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center',
-      columnGap: 12,
-      paddingVertical: 2,
-    },
-    itemBody: {
-      flex: 1,
-      minWidth: 0,
     },
     itemTitle: {
       color: colors.ink,
