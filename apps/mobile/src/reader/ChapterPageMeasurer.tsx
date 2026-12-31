@@ -17,7 +17,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import type { NativeSyntheticEvent, TextLayoutEventData } from 'react-native';
 
 import type { ReaderFontFamily } from '../db/app-meta';
@@ -30,6 +30,7 @@ import {
   type MeasuredReaderLine,
   type ReaderPage,
 } from './reader-pagination';
+import { formatParagraphDisplayText, READER_FIRST_LINE_INDENT } from './reader-typography';
 
 /* ------------------------------------------------------------------ */
 /* 布局常量与纯工具                                                    */
@@ -74,6 +75,32 @@ export function resolvePagedHeaderHeight(fontSize: number): number {
   return 15 + 10 + resolvePagedTitleLineHeight(fontSize) + 12 + 1;
 }
 
+/**
+ * 隐藏段落签名：有效整数索引升序去重后以 `,` 连接；空 / undefined 返回 `''`。
+ * PagedReaderView 复用同一规则，两侧必须完全一致（缓存键敏感字段）。
+ */
+export function computeHiddenParagraphSignature(
+  indices: ReadonlySet<number> | undefined,
+): string {
+  if (indices === undefined || indices.size === 0) {
+    return '';
+  }
+  const sorted: number[] = [];
+  for (const value of indices) {
+    if (Number.isInteger(value)) {
+      sorted.push(value);
+    }
+  }
+  sorted.sort((a, b) => a - b);
+  const deduped: number[] = [];
+  for (const value of sorted) {
+    if (deduped[deduped.length - 1] !== value) {
+      deduped.push(value);
+    }
+  }
+  return deduped.join(',');
+}
+
 /* ------------------------------------------------------------------ */
 /* onTextLayout → MeasuredReaderLine                                   */
 /* ------------------------------------------------------------------ */
@@ -95,46 +122,77 @@ export interface TextLayoutLineLike {
  * - `top` 相对首行 `y` 归零，`bottom = top + height`，`width` 保留；
  * - 字符区间越界钳制到 `paragraphText.length`，超出的行忽略；
  * - 空段 / 空 `layoutLines` 返回 `[]`；缺 `text` 的行不推进游标（交由
- *   `normalizeMeasuredLines` 的段尾补齐兜底），保证与归一化协同零丢字零重字。
+ *   `normalizeMeasuredLines` 的段尾补齐兜底），保证与归一化协同零丢字零重字；
+ * - `prefixLen`（默认 0）：展示文本前置的缩进字符数（如 2 个全角空格）。
+ *   展示坐标按 `lineText.length` 推进后减去前缀映射回原始段落 UTF-16 区间，
+ *   `charStart/charEnd` 始终落在原始段落坐标系（绝不在 data 中塞入缩进字符）；
+ *   窄屏下物理行完全落在前缀内（纯缩进首行）时不丢弃其高度，累计后并入下一条
+ *   含真实正文的物理行的 `height` 与 `top`（保证 `bottom - top` = 物理行高之和）。
+ *   无前缀（`prefixLen = 0`）时逻辑与旧实现 100% 等价。
  */
 export function convertTextLayoutLinesToMeasuredLines(
   paragraphIndex: number,
   paragraphText: string,
   layoutLines: readonly TextLayoutLineLike[],
+  prefixLen = 0,
 ): MeasuredReaderLine[] {
   if (paragraphText.length === 0 || layoutLines.length === 0) {
     return [];
   }
+  const safePrefixLen =
+    Number.isFinite(prefixLen) && prefixLen > 0 ? Math.floor(prefixLen) : 0;
+  const displayLength = safePrefixLen + paragraphText.length;
   const firstLine = layoutLines[0];
   const baseY = firstLine !== undefined && Number.isFinite(firstLine.y) ? firstLine.y : 0;
   const output: MeasuredReaderLine[] = [];
-  let cursor = 0;
+  let displayCursor = 0;
+  let pendingPrefixHeight = 0;
+  let pendingPrefixTop: number | null = null;
   for (const layoutLine of layoutLines) {
-    if (cursor >= paragraphText.length) {
+    if (displayCursor >= displayLength) {
       break;
     }
     const lineText = typeof layoutLine.text === 'string' ? layoutLine.text : '';
     if (lineText.length <= 0) {
       continue;
     }
-    const charStart = cursor;
-    const charEnd = Math.min(paragraphText.length, cursor + lineText.length);
+    const displayStart = displayCursor;
+    const displayEnd = Math.min(displayLength, displayCursor + lineText.length);
+    displayCursor = displayEnd;
     const height =
       Number.isFinite(layoutLine.height) && layoutLine.height >= 0 ? layoutLine.height : 0;
     const width =
       Number.isFinite(layoutLine.width) && layoutLine.width >= 0 ? layoutLine.width : 0;
     const y = Number.isFinite(layoutLine.y) ? layoutLine.y : baseY;
-    const top = y - baseY;
+    const lineTop = y - baseY;
+    if (displayEnd <= safePrefixLen) {
+      // 物理行完全落在缩进前缀内（窄屏纯缩进首行）：保留其行高，累计待并入下一条正文行。
+      pendingPrefixHeight += height;
+      if (pendingPrefixTop === null) {
+        pendingPrefixTop = lineTop;
+      }
+      continue;
+    }
+    const origStart = Math.max(
+      0,
+      Math.min(paragraphText.length, displayStart - safePrefixLen),
+    );
+    const origEnd = Math.max(0, Math.min(paragraphText.length, displayEnd - safePrefixLen));
+    const charStart = Math.min(origStart, origEnd);
+    const charEnd = origEnd;
+    const mergedHeight = height + pendingPrefixHeight;
+    const top = pendingPrefixTop === null ? lineTop : pendingPrefixTop;
+    pendingPrefixHeight = 0;
+    pendingPrefixTop = null;
     output.push({
       paragraphIndex,
       charStart,
       charEnd,
       top,
-      bottom: top + height,
-      height,
+      bottom: top + mergedHeight,
+      height: mergedHeight,
       width,
     });
-    cursor = charEnd;
   }
   return output;
 }
@@ -150,6 +208,8 @@ export interface MeasuredChapterPages {
   readonly normalizedLines: readonly MeasuredReaderLine[];
   readonly cacheKey: string;
   readonly complete: boolean;
+  /** 测量时使用的 U+3000 表意空格能力（旧缓存条目无此字段时视为不匹配）。 */
+  readonly supportsIdeographicSpace: boolean;
 }
 
 const chapterPaginationCache = new Map<string, MeasuredChapterPages>();
@@ -202,6 +262,9 @@ interface BuildMeasuredPagesInput {
   readonly paragraphGap: number;
   readonly headerHeight: number;
   readonly footerHeight: number;
+  readonly hiddenParagraphIndices?: ReadonlySet<number>;
+  readonly indentedParagraphIndices?: ReadonlySet<number>;
+  readonly supportsIdeographicSpace: boolean;
 }
 
 function buildMeasuredChapterPages(
@@ -231,6 +294,9 @@ function buildMeasuredChapterPages(
     paragraphGap: input.paragraphGap,
     headerHeight: input.headerHeight,
     footerHeight: input.footerHeight,
+    hiddenParagraphIndices: input.hiddenParagraphIndices,
+    indentedParagraphIndices: input.indentedParagraphIndices,
+    contentWidth: resolveReaderContentWidth(input.viewportWidth),
   });
   return {
     chapterId: input.chapter.id,
@@ -239,6 +305,7 @@ function buildMeasuredChapterPages(
     normalizedLines,
     cacheKey: input.cacheKey,
     complete,
+    supportsIdeographicSpace: input.supportsIdeographicSpace,
   };
 }
 
@@ -281,6 +348,18 @@ export interface ChapterPageMeasurerProps {
   readonly fontScale?: number;
   readonly pixelRatio?: number;
   readonly anchorParagraphIndex?: number;
+  /** 正文行高（省略按 `resolveReaderLineHeight(fontSize)`）。 */
+  readonly lineHeight?: number;
+  /** 是否启用首行缩进（省略按 true）。 */
+  readonly firstLineIndent?: boolean;
+  /** 被隐藏的段落索引（不渲染、不测量、不等待）。 */
+  readonly hiddenParagraphIndices?: ReadonlySet<number>;
+  /** 需要首行缩进的段落索引。 */
+  readonly indentedParagraphIndices?: ReadonlySet<number>;
+  /** 正文字体是否支持 U+3000 表意空格（省略按 true）；false 时用透明 sans-serif 兜底缩进。 */
+  readonly supportsIdeographicSpace?: boolean;
+  /** 隐藏段落签名（省略时由 hiddenParagraphIndices 计算）。 */
+  readonly hiddenParagraphSignature?: string;
   readonly onMeasured: (result: MeasuredChapterPages) => void;
 }
 
@@ -300,10 +379,20 @@ export function ChapterPageMeasurer({
   fontScale,
   pixelRatio,
   anchorParagraphIndex,
+  lineHeight: lineHeightProp,
+  firstLineIndent: firstLineIndentProp,
+  hiddenParagraphIndices,
+  indentedParagraphIndices,
+  supportsIdeographicSpace: supportsIdeographicSpaceProp,
+  hiddenParagraphSignature: hiddenParagraphSignatureProp,
   onMeasured,
 }: ChapterPageMeasurerProps): ReactElement | null {
   const paragraphGap = paragraphGapProp ?? READER_PARAGRAPH_GAP;
-  const lineHeight = resolveReaderLineHeight(fontSize);
+  const lineHeight = lineHeightProp ?? resolveReaderLineHeight(fontSize);
+  const firstLineIndent = firstLineIndentProp ?? true;
+  const supportsIdeographicSpace = supportsIdeographicSpaceProp ?? true;
+  const hiddenParagraphSignature =
+    hiddenParagraphSignatureProp ?? computeHiddenParagraphSignature(hiddenParagraphIndices);
   const effectiveFontScale = fontScale ?? 1;
   const effectivePixelRatio = pixelRatio ?? 1;
   const cacheKey = buildPaginationCacheKey({
@@ -318,6 +407,8 @@ export function ChapterPageMeasurer({
     fontFamily,
     fontScale: effectiveFontScale,
     pixelRatio: effectivePixelRatio,
+    firstLineIndent,
+    hiddenParagraphSignature,
   });
 
   const [batchState, setBatchState] = useState<RenderedBatch>({ token: 0, indices: [] });
@@ -368,10 +459,15 @@ export function ChapterPageMeasurer({
         return;
       }
       const text = session.params.chapter.paragraphs[paragraphIndex] ?? '';
+      const indentPrefixLen =
+        session.params.indentedParagraphIndices?.has(paragraphIndex) === true
+          ? READER_FIRST_LINE_INDENT.length
+          : 0;
       const lines = convertTextLayoutLinesToMeasuredLines(
         paragraphIndex,
         text,
         event.nativeEvent.lines,
+        indentPrefixLen,
       );
       session.measured.set(paragraphIndex, lines);
       session.pending.delete(paragraphIndex);
@@ -426,10 +522,17 @@ export function ChapterPageMeasurer({
       paragraphGap,
       headerHeight,
       footerHeight,
+      hiddenParagraphIndices,
+      indentedParagraphIndices,
+      supportsIdeographicSpace,
     };
 
     const cached = getCachedChapterPages(cacheKey);
-    if (cached !== null && cached.complete) {
+    if (
+      cached !== null &&
+      cached.complete &&
+      cached.supportsIdeographicSpace === supportsIdeographicSpace
+    ) {
       onMeasuredRef.current(cached);
       return;
     }
@@ -437,6 +540,10 @@ export function ChapterPageMeasurer({
     const paragraphs = chapter.paragraphs;
     const allIndices: number[] = [];
     for (let index = 0; index < paragraphs.length; index += 1) {
+      // 隐藏段不渲染、不测量、不等待。
+      if (hiddenParagraphIndices?.has(index) === true) {
+        continue;
+      }
       if ((paragraphs[index] ?? '').length > 0) {
         allIndices.push(index);
       }
@@ -458,6 +565,9 @@ export function ChapterPageMeasurer({
     const windowStart = Math.max(0, anchor - MEASURE_PRIORITY_RADIUS);
     const windowEnd = Math.min(paragraphs.length - 1, anchor + MEASURE_PRIORITY_RADIUS);
     for (let index = windowStart; index <= windowEnd; index += 1) {
+      if (hiddenParagraphIndices?.has(index) === true) {
+        continue;
+      }
       if ((paragraphs[index] ?? '').length > 0) {
         priority.push(index);
       }
@@ -510,6 +620,11 @@ export function ChapterPageMeasurer({
     anchorParagraphIndex,
     cacheKey,
     lineHeight,
+    firstLineIndent,
+    hiddenParagraphSignature,
+    hiddenParagraphIndices,
+    indentedParagraphIndices,
+    supportsIdeographicSpace,
     handleParagraphLayout,
   ]);
 
@@ -521,17 +636,30 @@ export function ChapterPageMeasurer({
     <View style={[styles.measureLayer, { width: contentWidth }]}>
       {batchState.indices.map((paragraphIndex) => {
         const text = chapter.paragraphs[paragraphIndex] ?? '';
+        const indented = indentedParagraphIndices?.has(paragraphIndex) === true;
         return (
           <ReaderBodyText
             key={`${batchState.token}:${paragraphIndex}`}
             family={fontFamily}
             maxFontSizeMultiplier={0}
+            textBreakStrategy="simple"
             onTextLayout={(event) => {
               handleParagraphLayout(batchState.token, paragraphIndex, event);
             }}
             style={{ width: contentWidth, fontSize, lineHeight }}
           >
-            {text}
+            {indented && supportsIdeographicSpace === false ? (
+              <>
+                <Text style={{ fontFamily: 'sans-serif', opacity: 0 }}>
+                  {READER_FIRST_LINE_INDENT}
+                </Text>
+                {text}
+              </>
+            ) : indented ? (
+              formatParagraphDisplayText(text, true)
+            ) : (
+              text
+            )}
           </ReaderBodyText>
         );
       })}

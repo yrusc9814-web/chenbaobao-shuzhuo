@@ -10,7 +10,9 @@ import {
   addReaderCustomFont,
   APP_META_KEYS,
   clampReaderFontSize,
+  DEFAULT_READER_FIRST_LINE_INDENT,
   DEFAULT_READER_PREFERENCES,
+  DEFAULT_READER_SPACING_PRESET,
   DEFAULT_READER_TURN_MODE,
   ensureClientInstallId,
   ensureSyncCursorInitialized,
@@ -20,6 +22,7 @@ import {
   isPagedTurnMode,
   isReaderFontFamily,
   isReaderPaperThemeMode,
+  isReaderSpacingPreset,
   isReaderTurnMode,
   parseCustomFontRegistry,
   readAppMeta,
@@ -27,6 +30,7 @@ import {
   READER_CUSTOM_FONT_LIMIT,
   READER_FONT_SIZE_MAX,
   READER_FONT_SIZE_MIN,
+  READER_SPACING_PRESETS,
   READER_TURN_MODES,
   removeReaderCustomFont,
   resetReaderFontFamilyIfSelected,
@@ -35,6 +39,7 @@ import {
   type ReaderCustomFontFormat,
   type ReaderFontFamily,
   type ReaderPaperThemeMode,
+  type ReaderSpacingPreset,
   type ReaderTurnMode,
 } from '../app-meta';
 import { buildPackFixture } from './fixtures';
@@ -161,6 +166,8 @@ describe('阅读器偏好', () => {
         fontSize: 21,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
       const second = await setReaderPreferences(driver, { fontSize: 99 });
       expect(second).toEqual({
@@ -168,6 +175,8 @@ describe('阅读器偏好', () => {
         fontSize: READER_FONT_SIZE_MAX,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
       const third = await setReaderPreferences(driver, { paperTheme: 'warm' });
       expect(third).toEqual({
@@ -175,6 +184,8 @@ describe('阅读器偏好', () => {
         fontSize: READER_FONT_SIZE_MAX,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
       expect(await getReaderPreferences(driver)).toEqual(third);
       // 落库为文本整数。
@@ -358,6 +369,101 @@ describe('翻页模式三档（VAN-320 阶段 3B）', () => {
         ['not-a-turn-mode', APP_META_KEYS.readerTurnMode],
       );
       expect((await getReaderPreferences(driver)).turnMode).toBe('scroll');
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('阅读器排版偏好（M6-READER-TYPO / VAN-434）', () => {
+  it('默认偏好包含 spacingPreset standard 与 firstLineIndent true', async () => {
+    expect(READER_SPACING_PRESETS).toEqual(['compact', 'standard', 'relaxed']);
+    expect(DEFAULT_READER_SPACING_PRESET).toBe('standard');
+    expect(DEFAULT_READER_FIRST_LINE_INDENT).toBe(true);
+    expect(isReaderSpacingPreset('compact')).toBe(true);
+    expect(isReaderSpacingPreset('wide')).toBe(false);
+    expect(isReaderSpacingPreset(null)).toBe(false);
+    expect(DEFAULT_READER_PREFERENCES.spacingPreset).toBe('standard');
+    expect(DEFAULT_READER_PREFERENCES.firstLineIndent).toBe(true);
+
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const prefs = await getReaderPreferences(driver);
+      expect(prefs.spacingPreset).toBe('standard');
+      expect(prefs.firstLineIndent).toBe(true);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('setReaderPreferences 持久化 spacingPreset / firstLineIndent 并正确读回', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const next = await setReaderPreferences(driver, {
+        spacingPreset: 'relaxed',
+        firstLineIndent: false,
+      });
+      expect(next.spacingPreset).toBe('relaxed');
+      expect(next.firstLineIndent).toBe(false);
+      expect(await readAppMeta(driver, APP_META_KEYS.readerSpacingPreset)).toBe('relaxed');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerFirstLineIndent)).toBe('false');
+      const reloaded = await getReaderPreferences(driver);
+      expect(reloaded.spacingPreset).toBe('relaxed');
+      expect(reloaded.firstLineIndent).toBe(false);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('非法 spacingPreset / firstLineIndent 一律安全回落默认值', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const fallback = await setReaderPreferences(driver, {
+        spacingPreset: 'wide' as unknown as ReaderSpacingPreset,
+      });
+      expect(fallback.spacingPreset).toBe('standard');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerSpacingPreset)).toBe('standard');
+
+      await driver.run(
+        `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, 'maybe', 1)`,
+        [APP_META_KEYS.readerFirstLineIndent],
+      );
+      expect((await getReaderPreferences(driver)).firstLineIndent).toBe(true);
+
+      await driver.run(
+        `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, 'wide', 1)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [APP_META_KEYS.readerSpacingPreset],
+      );
+      expect((await getReaderPreferences(driver)).spacingPreset).toBe('standard');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('只传 spacingPreset 时不覆盖既有 firstLineIndent 与 fontSize / turnMode', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await setReaderPreferences(driver, {
+        fontSize: 22,
+        turnMode: 'slide',
+        firstLineIndent: false,
+      });
+      const next = await setReaderPreferences(driver, { spacingPreset: 'compact' });
+      expect(next).toEqual({
+        paperTheme: 'white',
+        fontSize: 22,
+        fontFamily: 'system',
+        turnMode: 'slide',
+        spacingPreset: 'compact',
+        firstLineIndent: false,
+      });
+      expect(await readAppMeta(driver, APP_META_KEYS.readerFirstLineIndent)).toBe('false');
+      expect(await readAppMeta(driver, APP_META_KEYS.readerSpacingPreset)).toBe('compact');
     } finally {
       await driver.close();
     }
@@ -597,6 +703,8 @@ describe('自定义字体注册表（VAN-319）', () => {
         fontSize: DEFAULT_READER_PREFERENCES.fontSize,
         fontFamily: `custom:${FONT_A.id}`,
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
     } finally {
       await driver.close();

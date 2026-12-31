@@ -464,6 +464,8 @@ export async function saveReaderPreferences(
     readonly fontSize?: number;
     readonly fontFamily?: ReaderFontFamily;
     readonly turnMode?: ReaderPreferences['turnMode'];
+    readonly spacingPreset?: ReaderPreferences['spacingPreset'];
+    readonly firstLineIndent?: boolean;
   },
   nowMs: number = Date.now(),
 ): Promise<ReaderPreferences> {

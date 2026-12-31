@@ -749,6 +749,81 @@ describe('resolvePageTurnTarget：跨章边界', () => {
   });
 });
 
+describe('隐藏段落 / 首行缩进 / 内容宽（VAN-435 / M6-TYPO-2）', () => {
+  it('hiddenParagraphIndices：隐藏段不产生切片，其余段保留原 paragraphIndex 编号', () => {
+    const paragraphs = ['章名', '正文'];
+    const pages = paginateMeasuredLines({
+      paragraphs,
+      lines: [...uniformLines(0, '章名', 1), ...uniformLines(1, '正文', 1)],
+      viewportWidth: 300,
+      viewportHeight: 200,
+      fontSize: 16,
+      lineHeight: 20,
+      paragraphGap: 8,
+      hiddenParagraphIndices: new Set([0]),
+    });
+    const allSlices = pages.flatMap((page) => page.slices);
+    expect(allSlices.some((slice) => slice.paragraphIndex === 0)).toBe(false);
+    expect(allSlices.every((slice) => slice.paragraphIndex === 1)).toBe(true);
+    const bodyText = allSlices.map((slice) => slice.text).join('');
+    expect(bodyText).toBe('正文');
+  });
+
+  it('indentedParagraphIndices：估算时首行 2 字占位导致多 1 行', () => {
+    // charsPerLine = floor(16 / 4) = 4；文本长度 3：无缩进 1 行，有缩进首行容量 2 → 2 行。
+    const base = {
+      paragraphs: ['abc'],
+      lines: [],
+      viewportWidth: 16,
+      viewportHeight: 20,
+      fontSize: 4,
+      lineHeight: 20,
+      paragraphGap: 0,
+    } as const;
+    const plain = paginateMeasuredLines({ ...base });
+    const indented = paginateMeasuredLines({
+      ...base,
+      indentedParagraphIndices: new Set([0]),
+    });
+    expect(plain).toHaveLength(1);
+    expect(indented).toHaveLength(2);
+    expect(indented.flatMap((page) => page.slices).map((slice) => slice.text).join('')).toBe('abc');
+  });
+
+  it('contentWidth 小于 viewportWidth 时影响估算每行字数', () => {
+    // 无 contentWidth：floor(40/4)=10 字/行 → 1 行；contentWidth=20：floor(20/4)=5 → 2 行。
+    const base = {
+      paragraphs: ['abcdefghij'],
+      lines: [],
+      viewportWidth: 40,
+      viewportHeight: 20,
+      fontSize: 4,
+      lineHeight: 20,
+      paragraphGap: 0,
+    } as const;
+    expect(paginateMeasuredLines({ ...base })).toHaveLength(1);
+    expect(paginateMeasuredLines({ ...base, contentWidth: 20 })).toHaveLength(2);
+  });
+
+  it('findPageIndexForParagraphOffset：隐藏首段时分页从段 1 起，(pages, 0, 0, titleLen) 稳定返回 0', () => {
+    const paragraphs = ['章名', '正文内容'];
+    const pages = paginateMeasuredLines({
+      paragraphs,
+      lines: uniformLines(1, '正文内容', 2),
+      viewportWidth: 300,
+      viewportHeight: 200,
+      fontSize: 16,
+      lineHeight: 20,
+      paragraphGap: 0,
+      hiddenParagraphIndices: new Set([0]),
+    });
+    expect(pages.flatMap((page) => page.slices).every((slice) => slice.paragraphIndex === 1)).toBe(
+      true,
+    );
+    expect(findPageIndexForParagraphOffset(pages, 0, 0, '章名'.length)).toBe(0);
+  });
+});
+
 describe('buildPaginationCacheKey', () => {
   const base: Parameters<typeof buildPaginationCacheKey>[0] = {
     bookId: 'book-1',
@@ -793,6 +868,18 @@ describe('buildPaginationCacheKey', () => {
   it('微小浮点抖动归一化后键稳定', () => {
     const jittered = { ...base, viewportWidth: 390.004, fontSize: 17.001, pixelRatio: 3.0001 };
     expect(buildPaginationCacheKey(jittered)).toBe(buildPaginationCacheKey(base));
+  });
+
+  it('firstLineIndent 与 hiddenParagraphSignature 参与缓存键且缺省值稳定', () => {
+    const baseKey = buildPaginationCacheKey(base);
+    // 缺省 = firstLineIndent ?? true、hiddenParagraphSignature ?? ''。
+    expect(
+      buildPaginationCacheKey({ ...base, firstLineIndent: true, hiddenParagraphSignature: '' }),
+    ).toBe(baseKey);
+    expect(buildPaginationCacheKey({ ...base, firstLineIndent: false })).not.toBe(baseKey);
+    expect(buildPaginationCacheKey({ ...base, hiddenParagraphSignature: '0' })).not.toBe(baseKey);
+    // 数组长度 13。
+    expect(JSON.parse(baseKey)).toHaveLength(13);
   });
 
   it('字符串含分隔符 / 引号也不冲突', () => {

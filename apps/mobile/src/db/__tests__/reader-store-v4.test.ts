@@ -139,6 +139,8 @@ describe('翻页模式偏好（reader_turn_mode）', () => {
         fontSize: 17,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
       expect(await getReaderPreferences(driver)).toEqual(DEFAULT_READER_PREFERENCES);
     } finally {
@@ -157,6 +159,8 @@ describe('翻页模式偏好（reader_turn_mode）', () => {
         fontSize: 17,
         fontFamily: 'system',
         turnMode: 'slide',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
 
       // 旧调用方只改纸色 / 字号 / 字体：不得覆盖已有 turnMode。
@@ -191,6 +195,8 @@ describe('翻页模式偏好（reader_turn_mode）', () => {
         fontSize: 22,
         fontFamily: 'kai',
         turnMode: 'slide',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
       expect(await getReaderPreferences(driver)).toEqual(saved);
     } finally {

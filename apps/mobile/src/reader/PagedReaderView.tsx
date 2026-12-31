@@ -21,7 +21,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, RefObject } from 'react';
-import { AppState, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { AppState, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { makeImageFromView, type SkImage, type SkRuntimeEffect } from '@shopify/react-native-skia';
 import Animated, {
@@ -53,6 +53,7 @@ import {
   PAGED_FOOTER_HEIGHT,
   READER_BODY_PADDING_H,
   READER_PARAGRAPH_GAP,
+  computeHiddenParagraphSignature,
   resolvePagedHeaderHeight,
   resolvePagedTitleFontSize,
   resolvePagedTitleLineHeight,
@@ -60,6 +61,13 @@ import {
   resolveReaderLineHeight,
   type MeasuredChapterPages,
 } from './ChapterPageMeasurer';
+import {
+  READER_FIRST_LINE_INDENT,
+  classifyChapterParagraphs,
+  formatParagraphDisplayText,
+  shouldIndentParagraph,
+  type ParagraphTypographyMeta,
+} from './reader-typography';
 import {
   buildPaginationCacheKey,
   findPageIndexForParagraphOffset,
@@ -508,6 +516,16 @@ export interface PagedReaderViewProps {
   readonly fontSize: number;
   readonly fontFamily: ReaderFontFamily;
   readonly paperTheme: ReaderPaperTheme;
+  /** 正文行高（省略按 `resolveReaderLineHeight(fontSize)`）。 */
+  readonly lineHeight?: number;
+  /** 段落间距（省略按 `READER_PARAGRAPH_GAP`）。 */
+  readonly paragraphGap?: number;
+  /** 是否启用首行缩进（省略按 true）。 */
+  readonly firstLineIndent?: boolean;
+  /** 查阅模式的目标段落下标（首段章名去重判定豁免）。 */
+  readonly evidenceParagraphIndex?: number | null;
+  /** 正文字体是否支持全角空格缩进（false 时改用透明 `<Text>` 前缀兜底）。 */
+  readonly supportsIdeographicSpace?: boolean;
   readonly turnMode?: 'slide' | 'curl';
   readonly gesturesEnabled: boolean;
   readonly annotatedParagraphs: ReadonlySet<number>;
@@ -591,6 +609,8 @@ interface LiveValues {
   readonly fontFamily: ReaderFontFamily;
   readonly fontScale: number;
   readonly pixelRatio: number;
+  readonly firstLineIndent: boolean;
+  readonly hiddenParagraphSignature: string;
   readonly headerHeight: number;
   readonly footerHeight: number;
   readonly reduceMotion: boolean;
@@ -623,6 +643,8 @@ function buildChapterCacheKey(input: {
   readonly fontFamily: ReaderFontFamily;
   readonly fontScale: number;
   readonly pixelRatio: number;
+  readonly firstLineIndent: boolean;
+  readonly hiddenParagraphSignature: string;
 }): string {
   return buildPaginationCacheKey({
     bookId: input.bookId,
@@ -636,6 +658,8 @@ function buildChapterCacheKey(input: {
     fontFamily: input.fontFamily,
     fontScale: input.fontScale,
     pixelRatio: input.pixelRatio,
+    firstLineIndent: input.firstLineIndent,
+    hiddenParagraphSignature: input.hiddenParagraphSignature,
   });
 }
 
@@ -728,6 +752,9 @@ function renderPageCard({
   fontFamily,
   paragraphGap,
   paperTheme,
+  indentedParagraphIndices,
+  paragraphMetas,
+  supportsIdeographicSpace,
   onBodyLayout,
   bodyLayoutKey,
   captureRef,
@@ -744,6 +771,9 @@ function renderPageCard({
   fontFamily: ReaderFontFamily;
   paragraphGap: number;
   paperTheme: ReaderPaperTheme;
+  indentedParagraphIndices: ReadonlySet<number>;
+  paragraphMetas: readonly ParagraphTypographyMeta[];
+  supportsIdeographicSpace: boolean;
   onBodyLayout?: (pageIndex: number, hasHeader: boolean, measuredHeight: number) => void;
   bodyLayoutKey?: string;
   captureRef?: RefObject<View | null>;
@@ -812,14 +842,36 @@ function renderPageCard({
                   prevSlice !== undefined && prevSlice.paragraphIndex !== slice.paragraphIndex
                     ? paragraphGap
                     : 0;
+                const showIndent =
+                  slice.isParagraphStart && indentedParagraphIndices.has(slice.paragraphIndex);
+                const isQuoteAttribution =
+                  paragraphMetas[slice.paragraphIndex]?.role === 'quote_attribution';
                 return (
                   <ReaderBodyText
                     key={`${slice.paragraphIndex}:${slice.charStart}:${slice.charEnd}`}
                     family={fontFamily}
                     maxFontSizeMultiplier={0}
-                    style={{ fontSize, lineHeight, color: paperTheme.ink, marginTop }}
+                    textBreakStrategy="simple"
+                    style={{
+                      fontSize,
+                      lineHeight,
+                      color: isQuoteAttribution ? paperTheme.ink2 : paperTheme.ink,
+                      marginTop,
+                      textAlign: isQuoteAttribution ? 'right' : 'left',
+                    }}
                   >
-                    {slice.text}
+                    {showIndent && supportsIdeographicSpace === false ? (
+                      <>
+                        <Text style={{ fontFamily: 'sans-serif', opacity: 0 }}>
+                          {READER_FIRST_LINE_INDENT}
+                        </Text>
+                        {slice.text}
+                      </>
+                    ) : showIndent ? (
+                      formatParagraphDisplayText(slice.text, true)
+                    ) : (
+                      slice.text
+                    )}
                   </ReaderBodyText>
                 );
               })}
@@ -860,6 +912,11 @@ export function PagedReaderView({
   fontSize,
   fontFamily,
   paperTheme,
+  lineHeight: lineHeightProp,
+  paragraphGap: paragraphGapProp,
+  firstLineIndent: firstLineIndentProp,
+  evidenceParagraphIndex: evidenceParagraphIndexProp,
+  supportsIdeographicSpace: supportsIdeographicSpaceProp,
   turnMode = 'slide',
   gesturesEnabled,
   annotatedParagraphs,
@@ -885,10 +942,13 @@ export function PagedReaderView({
   const viewportWidth = resolvePagedViewportWidth(window.width, insets.left, insets.right);
   const viewportHeight = resolvePagedViewportHeight(window.height, insets.top, insets.bottom);
   const contentWidth = resolveReaderContentWidth(viewportWidth);
-  const lineHeight = resolveReaderLineHeight(fontSize);
+  const lineHeight = lineHeightProp ?? resolveReaderLineHeight(fontSize);
   const headerHeight = resolvePagedHeaderHeight(fontSize);
   const footerHeight = PAGED_FOOTER_HEIGHT;
-  const paragraphGap = READER_PARAGRAPH_GAP;
+  const paragraphGap = paragraphGapProp ?? READER_PARAGRAPH_GAP;
+  const firstLineIndent = firstLineIndentProp ?? true;
+  const evidenceParagraphIndex = evidenceParagraphIndexProp ?? null;
+  const supportsIdeographicSpace = supportsIdeographicSpaceProp ?? true;
 
   const [activeSlot, setActiveSlot] = useState(propSlot);
   const [snapshot, setSnapshot] = useState<EngineSnapshot | null>(null);
@@ -943,6 +1003,38 @@ export function PagedReaderView({
   const pendingBookEndKeyRef = useRef<string | null>(null);
   const verifiedBookEndLayoutKeyRef = useRef<string | null>(null);
   const layoutsRef = useRef<readonly PagedSliceLayout[]>([]);
+  const activeChapter = chapterCount === 0 ? undefined : chapters[activeSlot];
+  const paragraphMetas = useMemo<readonly ParagraphTypographyMeta[]>(
+    () =>
+      classifyChapterParagraphs(
+        activeChapter?.title ?? '',
+        activeChapter?.paragraphs ?? [],
+        { evidenceParagraphIndex },
+      ),
+    [activeChapter, evidenceParagraphIndex],
+  );
+  const hiddenParagraphIndices = useMemo<ReadonlySet<number>>(() => {
+    const hidden = new Set<number>();
+    for (const meta of paragraphMetas) {
+      if (meta.hidden) {
+        hidden.add(meta.index);
+      }
+    }
+    return hidden;
+  }, [paragraphMetas]);
+  const indentedParagraphIndices = useMemo<ReadonlySet<number>>(() => {
+    const indented = new Set<number>();
+    for (const meta of paragraphMetas) {
+      if (shouldIndentParagraph(meta, firstLineIndent)) {
+        indented.add(meta.index);
+      }
+    }
+    return indented;
+  }, [paragraphMetas, firstLineIndent]);
+  const hiddenParagraphSignature = useMemo(
+    () => computeHiddenParagraphSignature(hiddenParagraphIndices),
+    [hiddenParagraphIndices],
+  );
   const liveRef = useRef<LiveValues>({
     bookId,
     chapters,
@@ -957,6 +1049,8 @@ export function PagedReaderView({
     fontFamily,
     fontScale,
     pixelRatio,
+    firstLineIndent,
+    hiddenParagraphSignature,
     headerHeight,
     footerHeight,
     reduceMotion,
@@ -983,6 +1077,8 @@ export function PagedReaderView({
     fontFamily,
     fontScale,
     pixelRatio,
+    firstLineIndent,
+    hiddenParagraphSignature,
     headerHeight,
     footerHeight,
     reduceMotion,
@@ -1020,7 +1116,6 @@ export function PagedReaderView({
 
   /* ---------------- 当前章节与派生状态 ---------------- */
 
-  const activeChapter = chapterCount === 0 ? undefined : chapters[activeSlot];
   const activeCacheKey =
     activeChapter === undefined
       ? ''
@@ -1035,6 +1130,8 @@ export function PagedReaderView({
           fontFamily,
           fontScale,
           pixelRatio,
+          firstLineIndent,
+          hiddenParagraphSignature,
         });
   const visibleSnapshot =
     snapshot !== null &&
@@ -1076,7 +1173,7 @@ export function PagedReaderView({
   const slotBudget = canCapture ? resolveSnapshotSlotBudget(viewportWidth, viewportHeight, pixelRatio) : 0;
   const curlEffect = useMemo(() => slotBudget > 0 ? compileCurlRuntimeEffect() : null, [slotBudget]);
   const snapshotPool = useMemo(() => createPageSnapshotPool<SkImage>(slotBudget), [slotBudget]);
-  const curlIdentity = `${activeSlot}:${activeChapter?.id ?? ''}:${activeCacheKey}:${paperTheme.key}`;
+  const curlIdentity = `${activeSlot}:${activeChapter?.id ?? ''}:${activeCacheKey}:${paperTheme.key}:${supportsIdeographicSpace ? 1 : 0}`;
   const curlPages = visibleSnapshot?.pages;
   const visibleCurl = canCapture && appState !== 'background' && activeCurl?.identity === curlIdentity &&
     activeCurl.snapshot.pages === curlPages ? activeCurl : null;
@@ -1290,6 +1387,8 @@ export function PagedReaderView({
         fontFamily: live.fontFamily,
         fontScale: live.fontScale,
         pixelRatio: live.pixelRatio,
+        firstLineIndent: live.firstLineIndent,
+        hiddenParagraphSignature: live.hiddenParagraphSignature,
       });
       if (result.cacheKey !== expectedCacheKey) {
         return;
@@ -1993,6 +2092,8 @@ export function PagedReaderView({
       fontFamily: live.fontFamily,
       fontScale: live.fontScale,
       pixelRatio: live.pixelRatio,
+      firstLineIndent: live.firstLineIndent,
+      hiddenParagraphSignature: live.hiddenParagraphSignature,
     });
     if (
       snap.chapterId !== chapter.id ||
@@ -2294,6 +2395,9 @@ export function PagedReaderView({
     fontFamily,
     paragraphGap,
     paperTheme,
+    indentedParagraphIndices,
+    paragraphMetas,
+    supportsIdeographicSpace,
   };
   const liveBodyLayoutKey =
     !showCurlNext &&
@@ -2428,6 +2532,12 @@ export function PagedReaderView({
           anchorParagraphIndex={measurerAnchorParagraphIndex}
           fontScale={fontScale}
           pixelRatio={pixelRatio}
+          lineHeight={lineHeight}
+          firstLineIndent={firstLineIndent}
+          hiddenParagraphIndices={hiddenParagraphIndices}
+          indentedParagraphIndices={indentedParagraphIndices}
+          hiddenParagraphSignature={hiddenParagraphSignature}
+          supportsIdeographicSpace={supportsIdeographicSpace}
           onMeasured={handleMeasured}
         />
       ) : null}

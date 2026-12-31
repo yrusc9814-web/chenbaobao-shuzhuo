@@ -37,6 +37,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Text,
   View,
   type AppStateStatus,
   type ListRenderItemInfo,
@@ -96,6 +97,7 @@ import {
 import {
   createReaderFontsController,
   customReaderFontId,
+  doesReaderFontSupportIdeographicSpace,
   INITIAL_READER_FONTS,
   isBundledReaderFontLoaded,
   preloadBundledReaderFont,
@@ -110,9 +112,13 @@ import {
 } from '../components/motion/ReducedMotionContext';
 import { getMobileDatabase } from '../db/init';
 import {
+  DEFAULT_READER_SPACING_PRESET,
+  READER_SPACING_PRESETS,
   getReaderPagedGuideSeen,
+  isReaderSpacingPreset,
   markReaderPagedGuideSeen,
   type ReaderFontFamily,
+  type ReaderSpacingPreset,
 } from '../db/app-meta';
 import { isPagedTurnMode, type ReaderTurnMode } from '../db/app-meta';
 import {
@@ -172,6 +178,15 @@ import {
   approximateCharOffsetFromScrollRatio,
 } from './reader-pagination';
 import {
+  READER_FIRST_LINE_INDENT,
+  READER_SPACING_CONFIG,
+  classifyChapterParagraphs,
+  findScrollSlotForParagraphIndex,
+  formatParagraphDisplayText,
+  resolveReaderSpacingMetrics,
+  shouldIndentParagraph,
+} from './reader-typography';
+import {
   createScrollRestoreController,
   type ScrollRestoreController,
 } from './scroll-restore';
@@ -187,12 +202,8 @@ const PAPER_OPTIONS: readonly { readonly key: ReaderPaperKey; readonly label: st
 const FONT_MIN = READER_FONT_MIN;
 const FONT_MAX = READER_FONT_MAX;
 const FONT_DEFAULT = READER_FONT_DEFAULT;
-/** 正文行高比例。 */
-const LINE_HEIGHT_RATIO = 1.68;
 /** 正文左右页边距。 */
 const BODY_PADDING_H = 22;
-/** 段落间距。 */
-const PARAGRAPH_GAP = 18;
 /** 纸色交叉淡化时长。 */
 const CROSSFADE_MS = 200;
 /** 滚动偏移落盘节流。 */
@@ -548,6 +559,115 @@ function ReaderTurnModeControls({
   );
 }
 
+/** 段首缩进两档（开启 / 关闭，默认开启）。 */
+const READER_FIRST_LINE_INDENT_OPTIONS: readonly {
+  readonly value: boolean;
+  readonly label: string;
+}[] = [
+  { value: true, label: '开启' },
+  { value: false, label: '关闭' },
+];
+
+/**
+ * 「排版间距」三档 + 「段首缩进」开关（VAN-436 / M6-TYPO-3）。
+ *
+ * 位于 `<ReaderFontControls>` 下方（外层由 hairline 分隔）；胶囊复用
+ * `styles.bodyFontPill`，选中态只切换 `borderColor` / `backgroundColor`，
+ * 绝不动态增删 `borderWidth`，也绝不放进 `ReaderFontControls` 内部
+ * （该组件内部被守护测试限定只有 1 个 `Pressable`）。
+ */
+function ReaderTypographyControls({
+  spacingPreset,
+  firstLineIndent,
+  theme,
+  onChangeSpacingPreset,
+  onChangeFirstLineIndent,
+}: {
+  readonly spacingPreset: ReaderSpacingPreset;
+  readonly firstLineIndent: boolean;
+  readonly theme: ReaderPaperTheme;
+  readonly onChangeSpacingPreset: (next: ReaderSpacingPreset) => void;
+  readonly onChangeFirstLineIndent: (next: boolean) => void;
+}): ReactElement {
+  return (
+    <View style={styles.bodyFontControls}>
+      <View style={styles.bodyFontHeading}>
+        <SansText style={{ fontSize: 12.5, lineHeight: 17, color: theme.ink2 }}>
+          排版间距
+        </SansText>
+      </View>
+      <View style={styles.bodyFontOptions}>
+        {READER_SPACING_PRESETS.map((preset) => {
+          const selected = preset === spacingPreset;
+          const label = READER_SPACING_CONFIG[preset].label;
+          return (
+            <Pressable
+              key={preset}
+              onPress={() => {
+                onChangeSpacingPreset(preset);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`切换到${label}排版间距`}
+              accessibilityState={{ selected }}
+              style={({ pressed }) => [
+                styles.bodyFontPill,
+                {
+                  borderColor: selected ? theme.ink : theme.ink2,
+                  backgroundColor: selected ? theme.ink : theme.paper,
+                },
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText
+                numberOfLines={1}
+                style={{ fontSize: 13, lineHeight: 18, color: selected ? theme.paper : theme.ink }}
+              >
+                {label}
+              </SansText>
+            </Pressable>
+          );
+        })}
+      </View>
+      <View style={styles.bodyFontHeading}>
+        <SansText style={{ fontSize: 12.5, lineHeight: 17, color: theme.ink2 }}>
+          段首缩进
+        </SansText>
+      </View>
+      <View style={styles.bodyFontOptions}>
+        {READER_FIRST_LINE_INDENT_OPTIONS.map((option) => {
+          const selected = option.value === firstLineIndent;
+          return (
+            <Pressable
+              key={option.label}
+              onPress={() => {
+                onChangeFirstLineIndent(option.value);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`${option.label}段首缩进`}
+              accessibilityState={{ selected }}
+              style={({ pressed }) => [
+                styles.bodyFontPill,
+                {
+                  borderColor: selected ? theme.ink : theme.ink2,
+                  backgroundColor: selected ? theme.ink : theme.paper,
+                },
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText
+                numberOfLines={1}
+                style={{ fontSize: 13, lineHeight: 18, color: selected ? theme.paper : theme.ink }}
+              >
+                {option.label}
+              </SansText>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
 /** 面板通用容器：底部实底纸色 + 顶部大圆角 + hairline。 */
 function PanelShell({
   title,
@@ -649,6 +769,22 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       !initialHasManualPaperOverride,
     );
     const [fontSize, setFontSize] = useState(() => clampReaderFontSize(session.preferences.fontSize));
+    /**
+     * 行距档位与首行缩进（VAN-435 / VAN-436）：初始取持久化偏好，Aa 面板可切换并落库。
+     */
+    const [spacingPreset, setSpacingPreset] = useState<ReaderSpacingPreset>(() =>
+      isReaderSpacingPreset(session.preferences.spacingPreset)
+        ? session.preferences.spacingPreset
+        : DEFAULT_READER_SPACING_PRESET,
+    );
+    const [firstLineIndent, setFirstLineIndent] = useState<boolean>(
+      () => session.preferences.firstLineIndent !== false,
+    );
+    const spacingMetrics = resolveReaderSpacingMetrics(fontSize, spacingPreset);
+    const lineHeight = spacingMetrics.lineHeight;
+    const paragraphGap = spacingMetrics.paragraphGap;
+    const paragraphGapRef = useRef(paragraphGap);
+    paragraphGapRef.current = paragraphGap;
     const [bodyFonts, setBodyFonts] = useState(INITIAL_READER_FONTS);
     /**
      * 翻页方式偏好（VAN-320 阶段 3B）：初始取持久化偏好（scroll / slide / curl）；
@@ -2227,36 +2363,37 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       readonly y: number;
       readonly height: number;
     } | null => {
-      const slot = chapterSlotRef.current;
-      const paragraphs = chapters[slot]?.paragraphs ?? [];
-      if (paragraphs.length === 0) {
+      const items = paragraphItemsRef.current;
+      if (items.length === 0) {
         return null;
       }
       const offset = Math.max(0, offsetRef.current);
       const header = headerLayoutRef.current;
+      const gap = paragraphGapRef.current;
       let y = header.y + header.height;
-      for (let index = 0; index < paragraphs.length; index += 1) {
-        const metric = paragraphMetricsRef.current.get(index);
+      for (const item of items) {
+        const metric = paragraphMetricsRef.current.get(item.index);
         if (metric === undefined || !(metric.height > 0)) {
           return null;
         }
-        const nextY = y + metric.height + PARAGRAPH_GAP;
+        const nextY = y + metric.height + gap;
         if (offset >= y && offset < nextY) {
-          return { paragraphIndex: index, y, height: metric.height };
+          return { paragraphIndex: item.index, y, height: metric.height };
         }
         y = nextY;
       }
-      const lastIndex = paragraphs.length - 1;
-      const lastMetric = paragraphMetricsRef.current.get(lastIndex);
-      if (lastMetric !== undefined && lastMetric.height > 0) {
+      const lastItem = items[items.length - 1];
+      const lastMetric =
+        lastItem === undefined ? undefined : paragraphMetricsRef.current.get(lastItem.index);
+      if (lastItem !== undefined && lastMetric !== undefined && lastMetric.height > 0) {
         return {
-          paragraphIndex: lastIndex,
-          y: Math.max(0, y - lastMetric.height - PARAGRAPH_GAP),
+          paragraphIndex: lastItem.index,
+          y: Math.max(0, y - lastMetric.height - gap),
           height: lastMetric.height,
         };
       }
       return null;
-    }, [chapters]);
+    }, []);
 
     /**
      * 滚动 → 分页（R03）：常规段按段首落页；超长跨屏段（段高 > 视口高）按
@@ -2789,7 +2926,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       // 字号改变会重排正文：等下一帧再按段落索引锚回顶部。
       const handle = requestAnimationFrame(() => {
         try {
-          listRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0 });
+          const slot = findScrollSlotForParagraphIndex(
+            paragraphItemsRef.current,
+            paragraphIndexRef.current,
+          );
+          // slot === 0 表示已在章首可见段：保留顶部章标题不被滚出屏幕。
+          if (slot <= 0) {
+            return;
+          }
+          listRef.current?.scrollToIndex({ index: slot, animated: false, viewPosition: 0 });
         } catch {
           // 未测量项由 onScrollToIndexFailed 兜底。
         }
@@ -2871,44 +3016,163 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     }, [chapters, clearScrollRestore, onPanelChange, session.bookId]);
 
     /* ---------------- 正文列表 ---------------- */
+    /**
+     * 查阅模式依据段位：只在「当前章确为目标章」时才生效，防止切章后残留依据标识。
+     * 比对一律用真实章号（`chapter.chapterIndex`），绝不用数组槽位。
+     */
+    const activeEvidenceParagraphIndex =
+      isPreview &&
+      evidenceChapterIndex !== null &&
+      (chapter?.chapterIndex ?? null) === evidenceChapterIndex
+        ? evidenceParagraphIndex
+        : null;
+    const paragraphMetas = useMemo(
+      () =>
+        classifyChapterParagraphs(chapter?.title ?? '', chapter?.paragraphs ?? [], {
+          evidenceParagraphIndex: activeEvidenceParagraphIndex,
+        }),
+      [activeEvidenceParagraphIndex, chapter],
+    );
     const paragraphItems = useMemo<readonly ParagraphItem[]>(() => {
       const paragraphs = chapter?.paragraphs ?? [];
-      return paragraphs.map((text, index) => ({
-        id: `${chapter?.id ?? 'chapter'}-${index}`,
-        index,
-        text,
-      }));
-    }, [chapter]);
+      const items: ParagraphItem[] = [];
+      for (let index = 0; index < paragraphs.length; index += 1) {
+        if (paragraphMetas[index]?.hidden === true) {
+          continue;
+        }
+        items.push({
+          id: `${chapter?.id ?? 'chapter'}-${index}`,
+          index,
+          text: paragraphs[index] ?? '',
+        });
+      }
+      return items;
+    }, [chapter, paragraphMetas]);
+    const paragraphItemsRef = useRef<readonly ParagraphItem[]>(paragraphItems);
+    paragraphItemsRef.current = paragraphItems;
 
-    const lineHeight = Math.round(fontSize * LINE_HEIGHT_RATIO);
+    /** Aa 面板「排版间距」三档切换：先更新本会话渲染态并落库，再按翻页模式重排落点。 */
+    const changeSpacingPreset = useCallback(
+      (next: ReaderSpacingPreset): void => {
+        // 同值早退：重复点选当前档位不再落库，也不触发下一帧回锚抢滚。
+        if (next === spacingPreset) {
+          return;
+        }
+        setSpacingPreset(next);
+        // 偏好持久化：写入失败不阻断当前会话（本会话内已实时切换）。
+        const driver = getMobileDatabase();
+        if (driver !== null) {
+          void saveReaderPreferences(driver, { spacingPreset: next }).catch(() => {
+            // 偏好写入失败不阻断当前会话。
+          });
+        }
+        if (isPagedTurnMode(effectiveTurnMode)) {
+          // 分页模式：冻结页首切片 + 递增导航 token 精准落页（自带分页守卫）。
+          remapPagedForTypography();
+          return;
+        }
+        // 滚动模式：等下一帧按段落索引把当前可见段锚回顶部。
+        requestAnimationFrame(() => {
+          if (!mountedRef.current) {
+            return;
+          }
+          const slot = findScrollSlotForParagraphIndex(
+            paragraphItemsRef.current,
+            paragraphIndexRef.current,
+          );
+          // slot === 0 表示已在章首可见段：保留顶部章标题不被滚出屏幕。
+          if (slot <= 0) {
+            return;
+          }
+          try {
+            listRef.current?.scrollToIndex({ index: slot, animated: false, viewPosition: 0 });
+          } catch {
+            // 未测量项由 onScrollToIndexFailed 兜底。
+          }
+        });
+      },
+      [effectiveTurnMode, remapPagedForTypography, spacingPreset],
+    );
+
+    /** Aa 面板「段首缩进」开关：先更新本会话渲染态并落库，再按翻页模式重排落点。 */
+    const changeFirstLineIndent = useCallback(
+      (next: boolean): void => {
+        // 同值早退：重复点选当前档位不再落库，也不触发下一帧回锚抢滚。
+        if (next === firstLineIndent) {
+          return;
+        }
+        setFirstLineIndent(next);
+        // 偏好持久化：写入失败不阻断当前会话（本会话内已实时切换）。
+        const driver = getMobileDatabase();
+        if (driver !== null) {
+          void saveReaderPreferences(driver, { firstLineIndent: next }).catch(() => {
+            // 偏好写入失败不阻断当前会话。
+          });
+        }
+        if (isPagedTurnMode(effectiveTurnMode)) {
+          // 分页模式：冻结页首切片 + 递增导航 token 精准落页（自带分页守卫）。
+          remapPagedForTypography();
+          return;
+        }
+        // 滚动模式：等下一帧按段落索引把当前可见段锚回顶部。
+        requestAnimationFrame(() => {
+          if (!mountedRef.current) {
+            return;
+          }
+          const slot = findScrollSlotForParagraphIndex(
+            paragraphItemsRef.current,
+            paragraphIndexRef.current,
+          );
+          // slot === 0 表示已在章首可见段：保留顶部章标题不被滚出屏幕。
+          if (slot <= 0) {
+            return;
+          }
+          try {
+            listRef.current?.scrollToIndex({ index: slot, animated: false, viewPosition: 0 });
+          } catch {
+            // 未测量项由 onScrollToIndexFailed 兜底。
+          }
+        });
+      },
+      [effectiveTurnMode, firstLineIndent, remapPagedForTypography],
+    );
+
     const titleFontSize = Math.round(fontSize * 1.28);
     const titleLineHeight = Math.round(titleFontSize * 1.36);
 
     const handleViewableItemsChanged = useRef(
-      (info: { readonly viewableItems: readonly { readonly index: number | null }[] }): void => {
+      (info: {
+        readonly viewableItems: readonly {
+          readonly index: number | null;
+          readonly item?: ParagraphItem;
+        }[];
+      }): void => {
         const guardActive = Date.now() < restoreGuardUntilRef.current;
         // R03：长段进入视口即记录一个非零内容偏移（onLayout 在 cell 内拿不到内容区 y），
         // 后续若前面各段高度齐全，会由 resolveScrollParagraphAtOffset 用累计高度精确覆盖。
+        // 隐藏段过滤后 FlatList 槽位 ≠ 真实段号，一律以 item.index 读写段落指标。
         for (const viewable of info.viewableItems) {
-          if (viewable.index === null) {
+          const item = viewable.item;
+          if (item === undefined) {
             continue;
           }
-          const existing = paragraphMetricsRef.current.get(viewable.index);
+          const paragraphIndex = item.index;
+          const existing = paragraphMetricsRef.current.get(paragraphIndex);
           if (existing === undefined) {
-            paragraphMetricsRef.current.set(viewable.index, {
+            paragraphMetricsRef.current.set(paragraphIndex, {
               y: Math.max(0, offsetRef.current),
               height: 0,
             });
-          } else if (existing.y <= 0 && viewable.index > 0) {
-            paragraphMetricsRef.current.set(viewable.index, {
+          } else if (existing.y <= 0 && paragraphIndex > 0) {
+            paragraphMetricsRef.current.set(paragraphIndex, {
               y: Math.max(0, offsetRef.current),
               height: existing.height,
             });
           }
         }
-        const first = info.viewableItems.find((item) => item.index !== null);
-        if (first !== undefined && first.index !== null) {
-          const nextIndex = first.index;
+        const firstItem = info.viewableItems.find((viewable) => viewable.item !== undefined)?.item;
+        if (firstItem !== undefined) {
+          const nextIndex = firstItem.index;
           // 首帧恢复窗口内，比续读更靠前的可视项是恢复前的中间态，绝不写回。
           const rewind =
             guardActive &&
@@ -3028,7 +3292,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       if (index > 0) {
         requestAnimationFrame(() => {
           try {
-            listRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0 });
+            const slot = findScrollSlotForParagraphIndex(
+              paragraphItemsRef.current,
+              paragraphIndexRef.current,
+            );
+            // slot === 0 表示已在章首可见段：保留顶部章标题不被滚出屏幕。
+            if (slot <= 0) {
+              return;
+            }
+            listRef.current?.scrollToIndex({ index: slot, animated: false, viewPosition: 0 });
           } catch {
             // 未测量项由 onScrollToIndexFailed 兜底。
           }
@@ -3051,6 +3323,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       ({ item }: ListRenderItemInfo<ParagraphItem>): ReactElement => {
         // 只读查阅只呈现「原书依据」目标段，绝不把个人划线叠进依据视图。
         // 目标章比对一律用真实章号（`chapters[slot].chapterIndex`），绝不拿数组槽位比对。
+        const meta = paragraphMetas[item.index];
+        const showIndent = meta !== undefined && shouldIndentParagraph(meta, firstLineIndent);
+        const isQuoteAttribution = meta?.role === 'quote_attribution';
+        const supportsIdeographicSpace = doesReaderFontSupportIdeographicSpace(selectedBodyFont);
         const highlight = isPreview ? null : (anchoredByParagraph.get(item.index) ?? null);
         const peerNotes = isPreview ? [] : (peerBuckets.anchoredByParagraph.get(item.index) ?? []);
         const isEvidenceTarget =
@@ -3111,13 +3387,26 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               <ReaderBodyText
                 family={selectedBodyFont}
                 maxFontSizeMultiplier={0}
+                textBreakStrategy="simple"
                 style={{
                   fontSize,
                   lineHeight,
-                  color: paperTheme.ink,
+                  color: isQuoteAttribution ? paperTheme.ink2 : paperTheme.ink,
+                  textAlign: isQuoteAttribution ? 'right' : 'left',
                 }}
               >
-                {item.text}
+                {showIndent && supportsIdeographicSpace === false ? (
+                  <>
+                    <Text style={{ fontFamily: 'sans-serif', opacity: 0 }}>
+                      {READER_FIRST_LINE_INDENT}
+                    </Text>
+                    {item.text}
+                  </>
+                ) : showIndent ? (
+                  formatParagraphDisplayText(item.text, true)
+                ) : (
+                  item.text
+                )}
               </ReaderBodyText>
               {isEvidenceTarget && evidenceQuote !== undefined && evidenceQuote.trim().length > 0 ? (
                 <SansText
@@ -3174,7 +3463,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         );
 
         if (isPreview) {
-          return <View style={styles.paragraphGap}>{body}</View>;
+          return (
+            <View style={[styles.paragraphGap, { marginBottom: paragraphGap }]}>{body}</View>
+          );
         }
         return (
           <Pressable
@@ -3188,6 +3479,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             accessibilityLabel={`第 ${item.index + 1} 段，打开段落操作`}
             style={({ pressed }) => [
               styles.paragraphGap,
+              { marginBottom: paragraphGap },
               pressed ? styles.paragraphPressed : null,
             ]}
           >
@@ -3202,6 +3494,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         evidenceChapterIndex,
         evidenceParagraphIndex,
         evidenceQuote,
+        firstLineIndent,
         fontSize,
         handleOpenParagraph,
         isPreview,
@@ -3210,6 +3503,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         paperTheme.ink,
         paperTheme.ink2,
         paperTheme.key,
+        paragraphGap,
+        paragraphMetas,
         selectedBodyFont,
       ],
     );
@@ -3523,6 +3818,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             fontSize={fontSize}
             fontFamily={selectedBodyFont}
             paperTheme={paperTheme}
+            lineHeight={lineHeight}
+            paragraphGap={paragraphGap}
+            firstLineIndent={firstLineIndent}
+            evidenceParagraphIndex={activeEvidenceParagraphIndex}
+            supportsIdeographicSpace={doesReaderFontSupportIdeographicSpace(selectedBodyFont)}
             turnMode={effectiveTurnMode === 'curl' ? 'curl' : 'slide'}
             gesturesEnabled={panel === 'none'}
             annotatedParagraphs={annotatedParagraphSet}
@@ -3823,9 +4123,18 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   controller={bodyFontController.current}
                   loadedBuiltinFonts={loadedBuiltinFonts}
                 />
-                {/* 翻页方式三档（VAN-320 阶段 3B）：hairline 分隔，查阅模式不展示。 */}
+                {/* 排版间距 / 段首缩进（VAN-436 阶段 2）与翻页方式三档（VAN-320 阶段 3B）：
+                    hairline 分隔，查阅模式不展示。 */}
                 {isPreview ? null : (
                   <>
+                    <View style={[styles.panelHairlineInner, { backgroundColor: paperTheme.hairline }]} />
+                    <ReaderTypographyControls
+                      spacingPreset={spacingPreset}
+                      firstLineIndent={firstLineIndent}
+                      theme={paperTheme}
+                      onChangeSpacingPreset={changeSpacingPreset}
+                      onChangeFirstLineIndent={changeFirstLineIndent}
+                    />
                     <View style={[styles.panelHairlineInner, { backgroundColor: paperTheme.hairline }]} />
                     <ReaderTurnModeControls
                       turnMode={turnMode}
@@ -4233,9 +4542,7 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     lineHeight: 16,
   },
-  paragraphGap: {
-    marginBottom: PARAGRAPH_GAP,
-  },
+  paragraphGap: {},
   paragraphPressed: {
     opacity: 0.86,
   },

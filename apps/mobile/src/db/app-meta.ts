@@ -13,7 +13,10 @@
  *   二进制本体不进 SQLite，这里只存 `{id,displayName,format,sizeBytes,addedAtMs}`
  *   元数据，上限 8 条）；
  * - `reader_turn_mode`：阅读翻页模式（VAN-320 阶段 3B；`scroll` / `slide` / `curl`
- *   三档，缺省或非法值一律安全回落 `scroll`；`slide` 与 `curl` 同属分页翻阅）。
+ *   三档，缺省或非法值一律安全回落 `scroll`；`slide` 与 `curl` 同属分页翻阅）；
+ * - `reader_spacing_preset` / `reader_first_line_indent`：阅读器排版偏好
+ *   （M6-READER-TYPO / VAN-434；行距档位 `compact` / `standard` / `relaxed` 与首行缩进
+ *   布尔值，缺省或非法值分别安全回落 `standard` 与 `true`）。
  *
  * 所有写入都是幂等 upsert；并发调用由驱动的事务串行队列兜底。
  */
@@ -43,6 +46,11 @@ export const APP_META_KEYS = {
   readerFontFamily: 'reader_font_family',
   readerCustomFonts: 'reader_custom_fonts',
   readerTurnMode: 'reader_turn_mode',
+  // ---- 阅读器排版偏好（M6-READER-TYPO / VAN-434）----
+  // 行距档位 compact / standard / relaxed（缺省或非法回落 standard）；
+  // 首行缩进布尔序列化为 'true' / 'false'（缺省或非法回落 true）。
+  readerSpacingPreset: 'reader_spacing_preset',
+  readerFirstLineIndent: 'reader_first_line_indent',
   // ---- 翻页阅读器首次操作指引（T-VAN-387-B2）----
   // 值 '1' 表示已看过；缺失或脏值一律安全回落未看过。
   readerPagedGuideSeen: 'reader_paged_guide_seen',
@@ -179,6 +187,27 @@ export function isPagedTurnMode(mode: ReaderTurnMode): mode is 'slide' | 'curl' 
   return mode !== 'scroll';
 }
 
+/** 阅读器行距档位（M6-READER-TYPO / VAN-434：紧凑 / 标准 / 宽松三档）。 */
+export type ReaderSpacingPreset = 'compact' | 'standard' | 'relaxed';
+
+/** 合法行距档位清单（顺序与 UI 档位一致）。 */
+export const READER_SPACING_PRESETS: readonly ReaderSpacingPreset[] = [
+  'compact',
+  'standard',
+  'relaxed',
+];
+
+/** 默认行距档位。 */
+export const DEFAULT_READER_SPACING_PRESET: ReaderSpacingPreset = 'standard';
+
+/** 行距档位合法性校验：只认 `'compact' | 'standard' | 'relaxed'`。 */
+export function isReaderSpacingPreset(value: unknown): value is ReaderSpacingPreset {
+  return value === 'compact' || value === 'standard' || value === 'relaxed';
+}
+
+/** 默认首行缩进开关（开启）。 */
+export const DEFAULT_READER_FIRST_LINE_INDENT = true;
+
 /** 阅读器内置字体档（VAN-319）。 */
 export type ReaderFontBuiltin = 'system' | 'song' | 'kai' | 'fangsong';
 
@@ -210,6 +239,8 @@ export interface ReaderPreferences {
   readonly fontSize: number;
   readonly fontFamily: ReaderFontFamily;
   readonly turnMode: ReaderTurnMode;
+  readonly spacingPreset: ReaderSpacingPreset;
+  readonly firstLineIndent: boolean;
 }
 
 /** 字号允许区间与默认值（16 进制无关，纯产品参数）。 */
@@ -223,6 +254,8 @@ export const DEFAULT_READER_PREFERENCES: ReaderPreferences = Object.freeze({
   fontSize: READER_FONT_SIZE_DEFAULT,
   fontFamily: 'system',
   turnMode: DEFAULT_READER_TURN_MODE,
+  spacingPreset: DEFAULT_READER_SPACING_PRESET,
+  firstLineIndent: DEFAULT_READER_FIRST_LINE_INDENT,
 });
 
 /** 自定义字体注册表条数上限：超过后拒绝再导入。 */
@@ -473,7 +506,9 @@ export async function getReaderPreferences(driver: SqliteDriver): Promise<Reader
  *   （且仅在 patch 显式给出 fontFamily 时才校验），否则回落 `system`，
  *   绝不复活已删除的字体；
  * - `turnMode` 非法回落 `scroll`；仅 patch 显式传入 `turnMode` 时才写库，
- *   避免旧调用方只改纸色 / 字号时覆盖已有翻页模式。
+ *   避免旧调用方只改纸色 / 字号时覆盖已有翻页模式；
+ * - `spacingPreset` 非法回落 `standard`、`firstLineIndent` 非法回落 `true`；同样仅在
+ *   patch 显式传入对应字段时才写库，未传时保留已有值。
  */
 export async function setReaderPreferences(
   driver: SqliteDriver,
@@ -482,6 +517,8 @@ export async function setReaderPreferences(
     readonly fontSize?: number;
     readonly fontFamily?: ReaderFontFamily;
     readonly turnMode?: ReaderTurnMode;
+    readonly spacingPreset?: ReaderSpacingPreset;
+    readonly firstLineIndent?: boolean;
   },
   nowMs: number = Date.now(),
 ): Promise<ReaderPreferences> {
@@ -515,7 +552,26 @@ export async function setReaderPreferences(
         : patch.turnMode === undefined
           ? current.turnMode
           : DEFAULT_READER_TURN_MODE;
-    const next: ReaderPreferences = { paperTheme, fontSize, fontFamily, turnMode };
+    const spacingPreset =
+      patch.spacingPreset !== undefined && isReaderSpacingPreset(patch.spacingPreset)
+        ? patch.spacingPreset
+        : patch.spacingPreset === undefined
+          ? current.spacingPreset
+          : DEFAULT_READER_SPACING_PRESET;
+    const firstLineIndent =
+      patch.firstLineIndent === undefined
+        ? current.firstLineIndent
+        : typeof patch.firstLineIndent === 'boolean'
+          ? patch.firstLineIndent
+          : DEFAULT_READER_FIRST_LINE_INDENT;
+    const next: ReaderPreferences = {
+      paperTheme,
+      fontSize,
+      fontFamily,
+      turnMode,
+      spacingPreset,
+      firstLineIndent,
+    };
     if (patch.paperTheme !== undefined) {
       await writeAppMeta(tx, APP_META_KEYS.readerPaperTheme, next.paperTheme, nowMs);
       await writeAppMeta(tx, APP_META_KEYS.readerPaperThemeMode, 'manual', nowMs);
@@ -529,21 +585,35 @@ export async function setReaderPreferences(
     if (patch.turnMode !== undefined) {
       await writeAppMeta(tx, APP_META_KEYS.readerTurnMode, next.turnMode, nowMs);
     }
+    if (patch.spacingPreset !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.readerSpacingPreset, next.spacingPreset, nowMs);
+    }
+    if (patch.firstLineIndent !== undefined) {
+      await writeAppMeta(
+        tx,
+        APP_META_KEYS.readerFirstLineIndent,
+        next.firstLineIndent ? 'true' : 'false',
+        nowMs,
+      );
+    }
     return next;
   });
 }
 
 async function readPreferences(executor: SqliteTransactionExecutor): Promise<ReaderPreferences> {
   const rows = await executor.getAll<{ key: string; value: string }>(
-    'SELECT key, value FROM app_meta WHERE key IN (?, ?, ?, ?)',
+    'SELECT key, value FROM app_meta WHERE key IN (?, ?, ?, ?, ?, ?)',
     [
       APP_META_KEYS.readerPaperTheme,
       APP_META_KEYS.readerFontSize,
       APP_META_KEYS.readerFontFamily,
       APP_META_KEYS.readerTurnMode,
+      APP_META_KEYS.readerSpacingPreset,
+      APP_META_KEYS.readerFirstLineIndent,
     ],
   );
-  let { paperTheme, fontSize, fontFamily, turnMode } = DEFAULT_READER_PREFERENCES;
+  let { paperTheme, fontSize, fontFamily, turnMode, spacingPreset, firstLineIndent } =
+    DEFAULT_READER_PREFERENCES;
   for (const { key, value } of rows) {
     if (key === APP_META_KEYS.readerPaperTheme && isReaderPaperTheme(value)) {
       paperTheme = value;
@@ -553,9 +623,17 @@ async function readPreferences(executor: SqliteTransactionExecutor): Promise<Rea
       fontFamily = value;
     } else if (key === APP_META_KEYS.readerTurnMode && isReaderTurnMode(value)) {
       turnMode = value;
+    } else if (key === APP_META_KEYS.readerSpacingPreset && isReaderSpacingPreset(value)) {
+      spacingPreset = value;
+    } else if (key === APP_META_KEYS.readerFirstLineIndent) {
+      if (value === 'true') {
+        firstLineIndent = true;
+      } else if (value === 'false') {
+        firstLineIndent = false;
+      }
     }
   }
-  return { paperTheme, fontSize, fontFamily, turnMode };
+  return { paperTheme, fontSize, fontFamily, turnMode, spacingPreset, firstLineIndent };
 }
 
 /* ------------------------------------------------------------------ */

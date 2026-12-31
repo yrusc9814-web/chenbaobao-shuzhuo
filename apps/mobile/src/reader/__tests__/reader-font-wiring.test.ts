@@ -32,6 +32,22 @@ function functionDeclaration(name: string): ts.FunctionDeclaration {
   return found;
 }
 
+function variableInitializer(name: string): string {
+  const parsed = ts.createSourceFile(overlayPath, overlay, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let found: ts.Expression | undefined;
+  const visit = (node: ts.Node): void => {
+    if (found !== undefined) return;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      found = node.initializer;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed);
+  if (found === undefined) throw new Error(`缺少 ${name}`);
+  return found.getText(parsed);
+}
+
 function hasPressableAncestor(node: ts.Node): boolean {
   for (let current = node.parent; current; current = current.parent) {
     if (tagName(current) === 'Pressable') return true;
@@ -80,7 +96,13 @@ function readNameRecord(fontRelativePath: string, wantedNameId: number): string 
 describe('阅读器正文字体接线', () => {
   it('只有正文段落接收字体档位，章节标题与 UI 排印仍走原封装', () => {
     expect(overlay.match(/<ReaderBodyText\b/g)).toHaveLength(1);
-    expect(overlay).toMatch(/<ReaderBodyText\s+family=\{selectedBodyFont\}[\s\S]*?>\s*\{item\.text\}/);
+    const bodyElement = overlay.match(/<ReaderBodyText[\s\S]*?<\/ReaderBodyText>/)?.[0] ?? '';
+    expect(bodyElement).toMatch(/^<ReaderBodyText\s+family=\{selectedBodyFont\}/);
+    expect(bodyElement).toContain('maxFontSizeMultiplier={0}');
+    expect(bodyElement).toContain('textBreakStrategy="simple"');
+    expect(bodyElement).toContain('formatParagraphDisplayText(item.text, true)');
+    expect(bodyElement).toMatch(/\{\s*item\.text\s*\}/);
+    expect(bodyElement).toContain('READER_FIRST_LINE_INDENT');
     expect(overlay).toMatch(/<SerifText[\s\S]*?>\s*\{chapter\?\.title[\s\S]*?<\/SerifText>/);
     expect(overlay).toMatch(/<SansText[\s\S]*?>\s*原书依据\s*<\/SansText>/);
     const typography = source('../../theme/Typography.tsx');
@@ -114,6 +136,74 @@ describe('阅读器正文字体接线', () => {
     expect(overlay).toMatch(/const TOUCH = 48\b/);
     expect(overlay).toMatch(/bodyFontPill: \{\s*minWidth: TOUCH,\s*minHeight: TOUCH/);
     expect(overlay).toMatch(/deleteBodyFont: \{\s*width: TOUCH,\s*height: TOUCH/);
+  });
+
+  it('Aa 排版控件独立成组件：胶囊复用 bodyFontPill、无嵌套 Pressable、不放进 ReaderFontControls', () => {
+    const controls = functionDeclaration('ReaderTypographyControls');
+    const text = controls.getText();
+    expect(text).toContain('排版间距');
+    expect(text).toContain('段首缩进');
+    expect(text).toContain('styles.bodyFontPill');
+    expect(text).toContain('accessibilityState={{ selected }}');
+    expect(text).not.toContain('borderWidth');
+    const pressables = allNodes(controls).filter((node) => tagName(node) === 'Pressable');
+    // 两组胶囊各由 map 渲染一处平级 Pressable。
+    expect(pressables).toHaveLength(2);
+    for (const node of pressables) {
+      expect(hasPressableAncestor(node)).toBe(false);
+    }
+    expect(text).toMatch(/READER_SPACING_PRESETS\.map/);
+    expect(text).toMatch(/READER_FIRST_LINE_INDENT_OPTIONS\.map/);
+
+    const fontControls = functionDeclaration('ReaderFontControls');
+    expect(fontControls.getText()).not.toContain('ReaderTypographyControls');
+    expect(allNodes(fontControls).filter((node) => tagName(node) === 'Pressable')).toHaveLength(1);
+  });
+
+  it('appearance 面板按序接入 ReaderTypographyControls，前后均有 hairline 分隔', () => {
+    const appearance = overlay.slice(
+      overlay.indexOf("panel === 'appearance' ? ("),
+      overlay.indexOf("panel === 'paragraph' && paragraphTarget"),
+    );
+    const fontPos = appearance.indexOf('<ReaderFontControls');
+    const typographyPos = appearance.indexOf('<ReaderTypographyControls');
+    const turnPos = appearance.indexOf('<ReaderTurnModeControls');
+    expect(fontPos).toBeGreaterThan(0);
+    expect(typographyPos).toBeGreaterThan(fontPos);
+    expect(turnPos).toBeGreaterThan(typographyPos);
+    expect(appearance.slice(fontPos, typographyPos)).toMatch(/panelHairlineInner/);
+    expect(appearance.slice(typographyPos, turnPos)).toMatch(/panelHairlineInner/);
+    expect(overlay).toMatch(
+      /const \[spacingPreset, setSpacingPreset\] = useState<ReaderSpacingPreset>/,
+    );
+    expect(overlay).toMatch(/const \[firstLineIndent, setFirstLineIndent\] = useState<boolean>/);
+  });
+
+  it('排版切换 handler：落库 + 分页重映射 + 滚动回锚，不新增 turnModeRef 分页守卫', () => {
+    for (const name of ['changeSpacingPreset', 'changeFirstLineIndent']) {
+      const handler = variableInitializer(name);
+      expect(handler).toContain('saveReaderPreferences');
+      expect(handler).toContain('remapPagedForTypography');
+      expect(handler).toContain('findScrollSlotForParagraphIndex');
+      expect(handler).toContain('scrollToIndex');
+      expect(handler).toContain('isPagedTurnMode(effectiveTurnMode)');
+      expect(handler).not.toContain('if (isPagedTurnMode(turnModeRef.current))');
+      // 同值早退：回调体开头即拦截，避免重复落库与重复回锚。
+      const stateName = name === 'changeSpacingPreset' ? 'spacingPreset' : 'firstLineIndent';
+      expect(handler).toContain(`if (next === ${stateName}) {`);
+      // 依赖数组必须包含当前状态值，同值早退才读得到最新档位。
+      expect(handler.slice(handler.lastIndexOf('['))).toContain(stateName);
+      // 同档防重：rAF 回调先查挂载状态。
+      expect(handler).toMatch(
+        /requestAnimationFrame\(\(\) => \{\s*if \(!mountedRef\.current\) \{\s*return;\s*\}/,
+      );
+      // 章首防吞标题：slot === 0 必须保留顶部章标题，绝不再滚走。
+      expect(handler).toContain('if (slot <= 0)');
+      expect(handler).not.toContain('slot < 0');
+    }
+    expect(overlay).not.toContain('slot < 0');
+    expect(overlay.match(/if \(slot <= 0\)/g) ?? []).toHaveLength(4);
+    expect(overlay.match(/if \(isPagedTurnMode\(turnModeRef\.current\)\)/g) ?? []).toHaveLength(4);
   });
 
   it.each(['GlintReaderKai-Regular.ttf', 'GlintReaderFangSong-Regular.ttf'])('离线资源 %s 存在且只按需加载', (asset) => {

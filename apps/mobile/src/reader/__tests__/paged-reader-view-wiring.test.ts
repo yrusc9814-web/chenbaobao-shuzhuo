@@ -163,14 +163,28 @@ describe('PagedReaderView：相邻页跟手与提交复位', () => {
 });
 
 describe('PagedReaderView：正文 / 标题排印红线', () => {
-  it('正文切片统一 ReaderBodyText family={fontFamily} maxFontSizeMultiplier={0} + 纸色墨色', () => {
+  it('正文切片统一 ReaderBodyText family={fontFamily} maxFontSizeMultiplier={0} + 纸色墨色 + 段落角色排版', () => {
     const bodyTags = jsxTags().filter((node) => tagName(node) === 'ReaderBodyText');
     expect(bodyTags).toHaveLength(1);
     const text = bodyTags[0]?.getText(sf) ?? '';
     expect(text).toContain('family={fontFamily}');
     expect(text).toContain('maxFontSizeMultiplier={0}');
-    expect(text).toMatch(/style=\{\{ fontSize, lineHeight, color: paperTheme\.ink, marginTop \}\}/);
-    expect(source).toMatch(/<ReaderBodyText[\s\S]*?>\s*\{slice\.text\}\s*<\/ReaderBodyText>/);
+    expect(text).toContain('textBreakStrategy="simple"');
+    expect(text).toMatch(/color: isQuoteAttribution \? paperTheme\.ink2 : paperTheme\.ink,/);
+    expect(text).toMatch(/textAlign: isQuoteAttribution \? 'right' : 'left',/);
+    expect(text).toMatch(/marginTop,/);
+    const bodyElement = source.match(/<ReaderBodyText[\s\S]*?<\/ReaderBodyText>/)?.[0] ?? '';
+    expect(bodyElement).toMatch(/\{\s*showIndent && supportsIdeographicSpace === false \? \(/);
+    expect(bodyElement).toContain('READER_FIRST_LINE_INDENT');
+    expect(bodyElement).toContain('formatParagraphDisplayText(slice.text, true)');
+    expect(bodyElement).toMatch(/\{\s*slice\.text\s*\}/);
+    expect(source).toMatch(
+      /const showIndent =\s*slice\.isParagraphStart && indentedParagraphIndices\.has\(slice\.paragraphIndex\);/,
+    );
+    expect(source).toMatch(
+      /const isQuoteAttribution =\s*paragraphMetas\[slice\.paragraphIndex\]\?\.role === 'quote_attribution';/,
+    );
+    expect(source).not.toMatch(/textAlign:\s*'justify'/);
   });
 
   it('第 1 页 hasHeader 渲染 SerifText 章节标题且不传 fontWeight', () => {
@@ -186,7 +200,11 @@ describe('PagedReaderView：正文 / 标题排印红线', () => {
   it('零 as any、无手写衬线 fontFamily、不动态增删 borderWidth', () => {
     expect(source).not.toMatch(/\bas any\b/);
     expect(source).not.toMatch(/:\s*any\b/);
-    expect(source).not.toMatch(/fontFamily:\s*['"`]/);
+    // 仅允许透明缩进兜底用的唯一 `'sans-serif'` 字面量，绝不出现任何手写衬线字族。
+    const families = [...source.matchAll(/fontFamily:\s*(['"`])([^'"`]*)\1/g)].map(
+      (match) => match[2],
+    );
+    expect(families).toEqual(['sans-serif']);
     expect(source).not.toMatch(/borderWidth/);
   });
 
@@ -343,8 +361,14 @@ describe('PagedReaderView：页高校验、重映射与进度上报', () => {
     expect(source).not.toMatch(/chromeVisible|chromeHeight|topBarHeight/);
   });
 
-  it('内部接线 ChapterPageMeasurer，透传同一套布局参数', () => {
+  it('内部接线 ChapterPageMeasurer，透传同一套布局参数与 U+3000 能力', () => {
     expect(source).toMatch(/<ChapterPageMeasurer[\s\S]*?bookId=\{bookId\}[\s\S]*?chapter=\{activeChapter\}[\s\S]*?viewportWidth=\{viewportWidth\}[\s\S]*?viewportHeight=\{viewportHeight\}[\s\S]*?fontSize=\{fontSize\}[\s\S]*?fontFamily=\{fontFamily\}[\s\S]*?paragraphGap=\{paragraphGap\}[\s\S]*?headerHeight=\{headerHeight\}[\s\S]*?footerHeight=\{footerHeight\}[\s\S]*?fontScale=\{fontScale\}[\s\S]*?pixelRatio=\{pixelRatio\}[\s\S]*?onMeasured=\{handleMeasured\}/);
+    expect(source).toMatch(
+      /pixelRatio=\{pixelRatio\}[\s\S]*?supportsIdeographicSpace=\{supportsIdeographicSpace\}[\s\S]*?onMeasured=\{handleMeasured\}/,
+    );
+    expect(source).toContain(
+      'const curlIdentity = `${activeSlot}:${activeChapter?.id ?? \'\'}:${activeCacheKey}:${paperTheme.key}:${supportsIdeographicSpace ? 1 : 0}`;',
+    );
   });
 
   it('系统字级和像素密度经校验后进入所有分页缓存键', () => {

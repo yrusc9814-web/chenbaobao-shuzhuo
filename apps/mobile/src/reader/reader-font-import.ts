@@ -44,6 +44,8 @@ export interface SfntFontProbe {
 
 const SFNT_HEADER_BYTES = 12;
 const SFNT_TABLE_RECORD_BYTES = 16;
+/** 按需读取模式单次 `cmap` 表字节上限（防御异常声明）。 */
+const SFNT_CMAP_MAX_BYTES = 4 * 1024 * 1024;
 const SFNT_MAGIC_TRUETYPE = 0x00010000;
 const SFNT_MAGIC_TRUE = 0x74727565; // 'true'（旧版 Apple TrueType）
 const SFNT_MAGIC_OTTO = 0x4f54544f; // 'OTTO'（OpenType CFF）
@@ -179,6 +181,277 @@ export async function validateSfntFont(probe: SfntFontProbe): Promise<void> {
   }
 }
 
+/**
+ * 纯 SFNT `cmap` 字形覆盖探测（VAN-435）：
+ * 解析 12 字节 Offset Table、16 字节表目录与 `cmap` 表，判断指定码点是否有非 0 字形。
+ *
+ * - 仅接受 `platformID === 3`（Windows）或 `0`（Unicode）的编码记录；
+ * - 支持 Format 12（补充平面，优先）与 Format 4（BMP 段映射，含 idRangeOffset 寻址）；
+ * - 任何越界、结构非法、非 SFNT 输入一律返回 `false`，绝不抛异常。
+ */
+export function hasSfntGlyphForCodePoint(bytes: Uint8Array, codePoint: number): boolean {
+  try {
+    return lookupSfntGlyphId(bytes, codePoint) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function lookupSfntGlyphId(bytes: Uint8Array, codePoint: number): number {
+  if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+    return 0;
+  }
+  const size = bytes.length;
+  if (size < SFNT_HEADER_BYTES) {
+    return 0;
+  }
+  const magic = readU32(bytes, 0);
+  if (
+    magic !== SFNT_MAGIC_TRUETYPE &&
+    magic !== SFNT_MAGIC_TRUE &&
+    magic !== SFNT_MAGIC_OTTO
+  ) {
+    return 0;
+  }
+  const numTables = readU16(bytes, 4);
+  if (numTables < 1) {
+    return 0;
+  }
+  const directoryEnd = SFNT_HEADER_BYTES + numTables * SFNT_TABLE_RECORD_BYTES;
+  if (directoryEnd > size) {
+    return 0;
+  }
+  let cmapOffset = -1;
+  let cmapLength = 0;
+  for (let index = 0; index < numTables; index += 1) {
+    const recordOffset = SFNT_HEADER_BYTES + index * SFNT_TABLE_RECORD_BYTES;
+    if (readTag(bytes, recordOffset) !== 'cmap') {
+      continue;
+    }
+    const offset = readU32(bytes, recordOffset + 8);
+    const length = readU32(bytes, recordOffset + 12);
+    if (offset < directoryEnd || offset > size || length > size - offset || length < 4) {
+      return 0;
+    }
+    cmapOffset = offset;
+    cmapLength = length;
+    break;
+  }
+  if (cmapOffset < 0) {
+    return 0;
+  }
+  const cmapEnd = cmapOffset + cmapLength;
+  if (cmapEnd > size) {
+    return 0;
+  }
+  return lookupCmapGlyphId(bytes.subarray(cmapOffset, cmapEnd), codePoint);
+}
+
+/**
+ * 解析独立 `cmap` 表字节（从表偏移 0 开始，要求长度 >= 4）并返回码点对应的字形 ID。
+ * 只采信 platformID 为 3（Windows）或 0（Unicode）的编码记录，Format 12 优先、Format 4 兜底。
+ */
+function lookupCmapGlyphId(cmapBytes: Uint8Array, codePoint: number): number {
+  if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+    return 0;
+  }
+  const cmapLength = cmapBytes.length;
+  if (cmapLength < 4) {
+    return 0;
+  }
+  const numSubtables = readU16(cmapBytes, 2);
+  const recordsStart = 4;
+  if (recordsStart + numSubtables * 8 > cmapLength) {
+    return 0;
+  }
+  let format12Offset = -1;
+  let format4Offset = -1;
+  for (let index = 0; index < numSubtables; index += 1) {
+    const recordOffset = recordsStart + index * 8;
+    const platformId = readU16(cmapBytes, recordOffset);
+    if (platformId !== 3 && platformId !== 0) {
+      continue;
+    }
+    const subtableOffset = readU32(cmapBytes, recordOffset + 4);
+    if (subtableOffset > cmapLength || subtableOffset + 2 > cmapLength) {
+      continue;
+    }
+    const format = readU16(cmapBytes, subtableOffset);
+    if (format === 12 && format12Offset < 0) {
+      format12Offset = subtableOffset;
+    } else if (format === 4 && format4Offset < 0) {
+      format4Offset = subtableOffset;
+    }
+  }
+  if (format12Offset >= 0) {
+    const glyphId = lookupFormat12GlyphId(cmapBytes, format12Offset, cmapLength, codePoint);
+    if (glyphId !== 0) {
+      return glyphId;
+    }
+  }
+  if (format4Offset >= 0 && codePoint <= 0xffff) {
+    return lookupFormat4GlyphId(cmapBytes, format4Offset, cmapLength, codePoint);
+  }
+  return 0;
+}
+
+function lookupFormat12GlyphId(
+  bytes: Uint8Array,
+  subtableOffset: number,
+  cmapEnd: number,
+  codePoint: number,
+): number {
+  if (subtableOffset + 16 > cmapEnd) {
+    return 0;
+  }
+  const numGroups = readU32(bytes, subtableOffset + 12);
+  const groupsStart = subtableOffset + 16;
+  if (numGroups > Math.floor((cmapEnd - groupsStart) / 12)) {
+    return 0;
+  }
+  for (let index = 0; index < numGroups; index += 1) {
+    const groupOffset = groupsStart + index * 12;
+    const startCharCode = readU32(bytes, groupOffset);
+    const endCharCode = readU32(bytes, groupOffset + 4);
+    const startGlyphId = readU32(bytes, groupOffset + 8);
+    if (codePoint < startCharCode) {
+      return 0;
+    }
+    if (codePoint <= endCharCode) {
+      return startGlyphId + (codePoint - startCharCode);
+    }
+  }
+  return 0;
+}
+
+function lookupFormat4GlyphId(
+  bytes: Uint8Array,
+  subtableOffset: number,
+  cmapEnd: number,
+  codePoint: number,
+): number {
+  if (subtableOffset + 14 > cmapEnd) {
+    return 0;
+  }
+  const subtableLength = readU16(bytes, subtableOffset + 2);
+  const subtableEnd = subtableOffset + subtableLength;
+  if (subtableLength < 16 || subtableEnd > cmapEnd) {
+    return 0;
+  }
+  const segCountX2 = readU16(bytes, subtableOffset + 6);
+  if (segCountX2 < 2 || segCountX2 % 2 !== 0) {
+    return 0;
+  }
+  const segCount = segCountX2 / 2;
+  const endCodesOffset = subtableOffset + 14;
+  const startCodesOffset = endCodesOffset + segCount * 2 + 2;
+  const idDeltasOffset = startCodesOffset + segCount * 2;
+  const idRangeOffsetsOffset = idDeltasOffset + segCount * 2;
+  if (idRangeOffsetsOffset + segCount * 2 > subtableEnd) {
+    return 0;
+  }
+  for (let index = 0; index < segCount; index += 1) {
+    const endCode = readU16(bytes, endCodesOffset + index * 2);
+    if (endCode < codePoint) {
+      continue;
+    }
+    const startCode = readU16(bytes, startCodesOffset + index * 2);
+    if (startCode > codePoint) {
+      return 0;
+    }
+    const idDelta = readU16(bytes, idDeltasOffset + index * 2);
+    const idRangeOffset = readU16(bytes, idRangeOffsetsOffset + index * 2);
+    if (idRangeOffset === 0) {
+      return (codePoint + idDelta) & 0xffff;
+    }
+    const glyphOffset =
+      idRangeOffsetsOffset + index * 2 + idRangeOffset + (codePoint - startCode) * 2;
+    if (glyphOffset + 2 > subtableEnd) {
+      return 0;
+    }
+    const rawGlyphId = readU16(bytes, glyphOffset);
+    if (rawGlyphId === 0) {
+      return 0;
+    }
+    return (rawGlyphId + idDelta) & 0xffff;
+  }
+  return 0;
+}
+
+/**
+ * 按需分块探测 SFNT 字体是否覆盖指定码点的字形：
+ * 只通过 `probe.read` 依次读取 12 字节 Offset Table、`16 * numTables` 字节表目录与
+ * 单张 `cmap` 表（上限 4 MiB），绝不请求整个文件字节。
+ *
+ * - 尺寸 / 码点 / 魔数 / 表目录 / `cmap` 边界 / 短读任一非法或读取抛错，一律返回 `false`，绝不抛异常。
+ */
+export async function probeSfntGlyphFromReader(
+  probe: SfntFontProbe,
+  codePoint: number,
+): Promise<boolean> {
+  try {
+    if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+      return false;
+    }
+    const { size } = probe;
+    if (!Number.isSafeInteger(size) || size < SFNT_HEADER_BYTES || size > MAX_READER_FONT_BYTES) {
+      return false;
+    }
+    const header = await probe.read(0, SFNT_HEADER_BYTES);
+    if (header.length < SFNT_HEADER_BYTES) {
+      return false;
+    }
+    const magic = readU32(header, 0);
+    if (magic !== SFNT_MAGIC_TRUETYPE && magic !== SFNT_MAGIC_TRUE && magic !== SFNT_MAGIC_OTTO) {
+      return false;
+    }
+    const numTables = readU16(header, 4);
+    if (numTables < 1) {
+      return false;
+    }
+    const directoryBytes = numTables * SFNT_TABLE_RECORD_BYTES;
+    const directoryEnd = SFNT_HEADER_BYTES + directoryBytes;
+    if (directoryEnd > size) {
+      return false;
+    }
+    const directory = await probe.read(SFNT_HEADER_BYTES, directoryBytes);
+    if (directory.length < directoryBytes) {
+      return false;
+    }
+    let cmapOffset = -1;
+    let cmapLength = 0;
+    for (let index = 0; index < numTables; index += 1) {
+      const recordOffset = index * SFNT_TABLE_RECORD_BYTES;
+      if (readTag(directory, recordOffset) !== 'cmap') {
+        continue;
+      }
+      const offset = readU32(directory, recordOffset + 8);
+      const length = readU32(directory, recordOffset + 12);
+      if (
+        offset < directoryEnd ||
+        offset + length > size ||
+        length < 4 ||
+        length > SFNT_CMAP_MAX_BYTES
+      ) {
+        return false;
+      }
+      cmapOffset = offset;
+      cmapLength = length;
+      break;
+    }
+    if (cmapOffset < 0) {
+      return false;
+    }
+    const cmapBytes = await probe.read(cmapOffset, cmapLength);
+    if (cmapBytes.length < cmapLength) {
+      return false;
+    }
+    return lookupCmapGlyphId(cmapBytes.subarray(0, cmapLength), codePoint) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 function normalizeFontId(id: unknown): string {
   if (!isValidUuid(id)) {
     throw new Error(ERROR_FONT_ID_INVALID);
@@ -308,6 +581,53 @@ export async function loadCustomReaderFont(font: ReaderCustomFont): Promise<void
     await Font.loadAsync({ [family]: file.uri });
   } catch {
     throw new Error(ERROR_FONT_LOAD_FAILED);
+  }
+}
+
+/**
+ * 探测自定义字体文件是否覆盖指定码点的字形（VAN-435，用于 U+3000 表意空格能力缓存）。
+ *
+ * 通过只读句柄按偏移按需读取（12 字节头 + 表目录 + 单张 `cmap` 表，绝不整文件读入 JS 堆），
+ * 再走纯函数 `probeSfntGlyphFromReader` 判定；文件缺失、读取失败或解析异常一律保守返回 `false`。
+ */
+export async function probeCustomReaderFontGlyphSupport(
+  font: ReaderCustomFont,
+  codePoint: number,
+): Promise<boolean> {
+  try {
+    const file = await resolveCustomFontFile(font);
+    if (!file.exists) return false;
+    const { FileMode } = await import('expo-file-system');
+    const size = file.size;
+    if (!Number.isSafeInteger(size) || size < 1) return false;
+    let handle: FileHandle | null = null;
+    try {
+      handle = file.open(FileMode.ReadOnly);
+    } catch {
+      return false;
+    }
+    if (handle === null) return false;
+    const activeHandle = handle;
+    try {
+      return await probeSfntGlyphFromReader(
+        {
+          size,
+          async read(offset: number, length: number): Promise<Uint8Array> {
+            activeHandle.offset = offset;
+            return activeHandle.readBytes(length);
+          },
+        },
+        codePoint,
+      );
+    } finally {
+      try {
+        activeHandle.close();
+      } catch {
+        // 关闭句柄失败不覆盖探测结果。
+      }
+    }
+  } catch {
+    return false;
   }
 }
 

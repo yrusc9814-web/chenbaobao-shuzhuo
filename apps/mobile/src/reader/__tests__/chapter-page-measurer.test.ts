@@ -25,6 +25,7 @@ import {
   READER_LINE_HEIGHT_RATIO,
   READER_PARAGRAPH_GAP,
   clearChapterPaginationCache,
+  computeHiddenParagraphSignature,
   convertTextLayoutLinesToMeasuredLines,
   getCachedChapterPages,
   getChapterPaginationCacheSize,
@@ -179,6 +180,60 @@ describe('convertTextLayoutLinesToMeasuredLines：UTF-16 对齐', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* VAN-435 / M6-TYPO-2：首行缩进前缀与窄屏防吞行高                     */
+/* ------------------------------------------------------------------ */
+
+describe('computeHiddenParagraphSignature：隐藏段落签名', () => {
+  it('undefined / 空集合返回空串；有效整数索引升序去重后逗号连接', () => {
+    expect(computeHiddenParagraphSignature(undefined)).toBe('');
+    expect(computeHiddenParagraphSignature(new Set<number>())).toBe('');
+    expect(computeHiddenParagraphSignature(new Set([3, 0, 1]))).toBe('0,1,3');
+    expect(computeHiddenParagraphSignature(new Set([2, 2, 0]))).toBe('0,2');
+    // 非整数索引忽略。
+    expect(computeHiddenParagraphSignature(new Set([2, 1.5, Number.NaN]))).toBe('2');
+  });
+});
+
+describe('convertTextLayoutLinesToMeasuredLines：prefixLen 缩进前缀映射', () => {
+  it('展示行前置 2 字缩进前缀时映射回原始段落区间', () => {
+    const text = 'abcdefgh';
+    const lines = convertTextLayoutLinesToMeasuredLines(
+      0,
+      text,
+      [layoutLine('　　abcd', 0), layoutLine('efgh', 20)],
+      2,
+    );
+    expect(lines).toEqual([
+      { paragraphIndex: 0, charStart: 0, charEnd: 4, top: 0, bottom: 20, height: 20, width: 90 },
+      { paragraphIndex: 0, charStart: 4, charEnd: 8, top: 20, bottom: 40, height: 20, width: 90 },
+    ]);
+    expect(lines.map((line) => text.slice(line.charStart, line.charEnd)).join('')).toBe(text);
+  });
+
+  it('窄屏 28 号纯缩进首行：行高并入下一条正文行，不吞行高', () => {
+    const text = 'abcdefgh';
+    const lines = convertTextLayoutLinesToMeasuredLines(
+      0,
+      text,
+      [layoutLine('　　', 0, 24), layoutLine('abcd', 24, 24), layoutLine('efgh', 48, 24)],
+      2,
+    );
+    expect(lines).toEqual([
+      { paragraphIndex: 0, charStart: 0, charEnd: 4, top: 0, bottom: 48, height: 48, width: 90 },
+      { paragraphIndex: 0, charStart: 4, charEnd: 8, top: 48, bottom: 72, height: 24, width: 90 },
+    ]);
+    const normalized = normalizeMeasuredLines([text], lines);
+    expect(normalized.map((line) => [line.charStart, line.charEnd])).toEqual([
+      [0, 4],
+      [4, 8],
+    ]);
+    expect(normalized.map((line) => text.slice(line.charStart, line.charEnd)).join('')).toBe(text);
+    const last = normalized[normalized.length - 1];
+    expect(last?.bottom).toBe(72);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /* 与 normalizeMeasuredLines 协同                                       */
 /* ------------------------------------------------------------------ */
 
@@ -250,6 +305,7 @@ function makeResult(key: string): MeasuredChapterPages {
     normalizedLines: [],
     cacheKey: key,
     complete: true,
+    supportsIdeographicSpace: true,
   };
 }
 
@@ -341,5 +397,16 @@ describe('ChapterPageMeasurer：隐藏测量层源码守护', () => {
     expect(source).toMatch(/clearTimeout\(/);
     expect(source).toMatch(/complete:\s*false/);
     expect(source).toMatch(/complete:\s*true|buildMeasuredChapterPages\(session\.params, session\.measured, true\)/);
+  });
+
+  it('接收 supportsIdeographicSpace 并在字体缺 U+3000 时渲染与正文同构的透明缩进兜底', () => {
+    expect(source).toMatch(/readonly supportsIdeographicSpace\?: boolean;/);
+    expect(source).toMatch(/indented && supportsIdeographicSpace === false/);
+    expect(source).toMatch(
+      /<Text style=\{\{ fontFamily: 'sans-serif', opacity: 0 \}\}>\s*\{READER_FIRST_LINE_INDENT\}\s*<\/Text>/,
+    );
+    // 测量缓存按 U+3000 能力区分，旧模式结果不得误当新模式命中。
+    expect(source).toMatch(/cached\.supportsIdeographicSpace === supportsIdeographicSpace/);
+    expect(source).toMatch(/supportsIdeographicSpace,\s*handleParagraphLayout,/);
   });
 });

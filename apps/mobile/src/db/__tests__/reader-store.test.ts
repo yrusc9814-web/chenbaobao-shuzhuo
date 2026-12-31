@@ -149,6 +149,8 @@ describe('loadReaderSession', () => {
         fontSize: 17,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
     } finally {
       await driver.close();
@@ -960,6 +962,8 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
         fontSize: 22,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
 
       await setReaderPreferences(driver, { fontSize: 13 });
@@ -972,6 +976,8 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
         fontSize: 28,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
       await setReaderPreferences(driver, { fontSize: 17, paperTheme: 'white' });
       expect((await loadReaderSession(driver, BOOK_ID))?.preferences).toEqual({
@@ -979,7 +985,22 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
         fontSize: 17,
         fontFamily: 'system',
         turnMode: 'scroll',
+        spacingPreset: 'standard',
+        firstLineIndent: true,
       });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('saveReaderPreferences 透传排版间距与段首缩进偏好', async () => {
+    const driver = await openReaderFixture();
+    try {
+      const { saveReaderPreferences } = await import('../reader-store');
+      await saveReaderPreferences(driver, { spacingPreset: 'relaxed', firstLineIndent: false });
+      const session = await loadReaderSession(driver, BOOK_ID);
+      expect(session?.preferences.spacingPreset).toBe('relaxed');
+      expect(session?.preferences.firstLineIndent).toBe(false);
     } finally {
       await driver.close();
     }

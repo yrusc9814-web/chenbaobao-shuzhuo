@@ -69,6 +69,10 @@ export interface PaginationCacheKeyInput {
   readonly fontFamily: string;
   readonly fontScale: number;
   readonly pixelRatio: number;
+  /** 首行缩进开关（省略按 true，与既有调用兼容）。 */
+  readonly firstLineIndent?: boolean;
+  /** 隐藏段落签名（省略按 ''，与既有调用兼容）。 */
+  readonly hiddenParagraphSignature?: string;
 }
 
 /** `paginateMeasuredLines` 入参。 */
@@ -84,6 +88,12 @@ export interface PaginateMeasuredLinesInput {
   readonly headerHeight?: number;
   /** 每页底部页脚 / 微信息条预留高度（默认 0）。 */
   readonly footerHeight?: number;
+  /** 被隐藏的段落索引（不产生切片、不占页高，保留原 paragraphIndex 编号）。 */
+  readonly hiddenParagraphIndices?: ReadonlySet<number>;
+  /** 需要首行缩进的段落索引（仅影响保守估算行首行容量）。 */
+  readonly indentedParagraphIndices?: ReadonlySet<number>;
+  /** 正文内容宽（省略回退 viewportWidth；仅影响保守估算每行字数）。 */
+  readonly contentWidth?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -125,6 +135,8 @@ export function buildPaginationCacheKey(input: PaginationCacheKeyInput): string 
     input.fontFamily,
     num(input.fontScale),
     num(input.pixelRatio),
+    input.firstLineIndent ?? true,
+    input.hiddenParagraphSignature ?? '',
   ]);
 }
 
@@ -220,22 +232,25 @@ export function normalizeMeasuredLines(
   return output;
 }
 
-/** 未测段落的保守估算行：按 `viewportWidth / fontSize` 估算每行字数。 */
+/** 未测段落的保守估算行：按内容宽 / 字号估算每行字数；缩进段首行额外预留 2 字。 */
 function estimateParagraphLines(
   text: string,
   paragraphIndex: number,
   input: PaginateMeasuredLinesInput,
 ): MeasuredReaderLine[] {
-  const charsPerLine = Math.max(
-    1,
-    Math.floor(input.viewportWidth / Math.max(1, input.fontSize)),
-  );
+  const width = input.contentWidth ?? input.viewportWidth;
+  const charsPerLine = Math.max(1, Math.floor(width / Math.max(1, input.fontSize)));
+  const indented = input.indentedParagraphIndices?.has(paragraphIndex) === true;
   const height = Math.max(0, input.lineHeight);
   const lines: MeasuredReaderLine[] = [];
   let cursor = 0;
   let top = 0;
+  let lineIndex = 0;
   while (cursor < text.length) {
-    const charEnd = Math.min(text.length, cursor + charsPerLine);
+    // 缩进段首行按额外 2 字占位：只收窄首行容量，字符仍在原始段落坐标系内。
+    const capacity =
+      indented && lineIndex === 0 ? Math.max(1, charsPerLine - 2) : charsPerLine;
+    const charEnd = Math.min(text.length, cursor + capacity);
     lines.push({
       paragraphIndex,
       charStart: cursor,
@@ -243,10 +258,11 @@ function estimateParagraphLines(
       top,
       bottom: top + height,
       height,
-      width: input.viewportWidth,
+      width,
     });
     top += height;
     cursor = charEnd;
+    lineIndex += 1;
   }
   return lines;
 }
@@ -334,6 +350,10 @@ export function paginateMeasuredLines(input: PaginateMeasuredLinesInput): Reader
   };
 
   for (let paragraphIndex = 0; paragraphIndex < paragraphs.length; paragraphIndex += 1) {
+    // 隐藏段（如重复章名）：不产生切片、不占页高；其余段保留原本 paragraphIndex 编号。
+    if (input.hiddenParagraphIndices?.has(paragraphIndex) === true) {
+      continue;
+    }
     const text = paragraphs[paragraphIndex] ?? '';
     if (text.length === 0) {
       // 空段：不产生字符行，也不占用页高（段索引语义由切片覆盖范围保留）。
@@ -615,6 +635,18 @@ export function findPageIndexForParagraphOffset(
     if (page.slices.some((slice) => slice.paragraphIndex === paragraphIndex)) {
       return pageIndex;
     }
+  }
+  // 隐藏段落兜底：目标段未出现在任何切片中（例如首段是重复章名被隐藏，目录跳章仍传
+  // paragraphIndex = 0，而所有页首切片 paragraphIndex > 0）。此时分页从更靠后的段开始，
+  // 目标段位于章首之前的隐藏位置 → 显式稳定落到首页 0。
+  const everyPageStartsAfterTarget =
+    pages.length > 0 &&
+    pages.every((page) => {
+      const firstSlice = page?.slices[0];
+      return firstSlice !== undefined && firstSlice.paragraphIndex > paragraphIndex;
+    });
+  if (everyPageStartsAfterTarget) {
+    return 0;
   }
   return 0;
 }

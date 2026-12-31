@@ -64,6 +64,14 @@ All dimensions in the nine baseline sections below are iOS points (1pt = 1dp on 
 - **UI 无衬线**：UI 无衬线描述统一使用 **Android 系统默认无衬线字体**，保证 100% 零缺字并跟随系统字体设置。
 - 原规范中「Medium 500 only below 15pt」等 iOS 字重细则在 Android 侧由 `<SerifText>` 的单一 Regular 字重取代；层级只靠字号与颜色表达。
 
+### PO-1b · 轻阅读器书本精排规则（`VAN-435` / `VAN-436`）
+
+- **段首空两格**：正文段落首行追加两个全角空格（`\u3000\u3000`），只存在于渲染 / 测量的展示文本，原始段落文本与划线 / 引文坐标不变。
+- **章首重复标题静态去重**：与章名重复的段首静态隐藏；单段章与 `evidenceParagraphIndex === 0` 的查阅目标段绝不隐藏。
+- **独立短署名**：独立成段的短署名（如 `——xxx`）右对齐并使用次要墨色。
+- **全章统一排印**：全章统一字号 / 行高 / 段距；正文显式 `textBreakStrategy="simple"`，禁用 `textAlign: 'justify'`。
+- **`Aa` 面板排版控件**：新增「排版间距」三档（紧凑 / 标准 / 宽松）与「段首缩进」开关（开启 / 关闭，默认开启），切换后即时落库并重排落点。
+
 ### PO-2 · 全局深浅色模式与轻阅读器护眼三色协同
 
 - **全局深浅色模式（`light` / `dark` / `system`）**：设置页「外观与深浅色」支持在 **浅色**、**深色**、**跟随系统** 三档间无闪烁瞬切，偏好写入本地 `app_meta`（`app_theme_mode`），默认 `light`（纸面日间 Baize Folio），零改变既有浅色视觉；深色采用 **Baize Nocturne（深松台呢 + 夜墨纸面）** 语义色板，禁用纯黑与死白，海报色（11 键 `poster`）与浅色完全一致、不改书封色相。

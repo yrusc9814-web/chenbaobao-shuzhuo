@@ -18,6 +18,7 @@ import {
   getCustomReaderFontFamily,
   importReaderFont,
   loadCustomReaderFont,
+  probeCustomReaderFontGlyphSupport,
 } from './reader-font-import';
 
 export const READER_FONT_OPTIONS = [
@@ -68,6 +69,56 @@ export function isBundledReaderFontLoaded(id: 'kai' | 'fangsong'): boolean {
 /** 按需预载内置楷体 / 仿宋（串行调用由调用方保证；失败由调用方静默处理）。 */
 export async function preloadBundledReaderFont(id: 'kai' | 'fangsong'): Promise<void> {
   await loadBundledFont(id);
+}
+
+/**
+ * 表意空格（U+3000）字形能力缓存（VAN-435）。
+ *
+ * - 4 档内置字体（`system` / `song` / `kai` / `fangsong`）恒返回 `true`：
+ *   系统字体与内置宋体 / 楷体 / 仿宋均覆盖 U+3000；
+ * - 自定义字体为异步探测结果；未探测、探测失败或解析异常一律保守返回 `false`，
+ *   渲染层据此做透明兜底，防止自定义字体缺字时出现豆腐块。
+ */
+const ideographicSpaceSupport = new Map<ReaderFontFamily, boolean>();
+const customFontRecords = new Map<ReaderFontFamily, ReaderCustomFont>();
+
+function isBuiltinReaderFontFamily(family: ReaderFontFamily): boolean {
+  return !family.startsWith('custom:');
+}
+
+function rememberCustomReaderFont(font: ReaderCustomFont): void {
+  customFontRecords.set(customReaderFontId(font.id), font);
+}
+
+/** 同步查询字体是否支持 U+3000 表意空格（内置恒 true，自定义未探测保守 false）。 */
+export function doesReaderFontSupportIdeographicSpace(family: ReaderFontFamily): boolean {
+  if (isBuiltinReaderFontFamily(family)) {
+    return true;
+  }
+  return ideographicSpaceSupport.get(family) ?? false;
+}
+
+/** 异步探测并缓存自定义字体的 U+3000 字形能力；内置字体直接返回 `true`。 */
+export async function probeReaderFontIdeographicSpace(family: ReaderFontFamily): Promise<boolean> {
+  if (isBuiltinReaderFontFamily(family)) {
+    return true;
+  }
+  const font = customFontRecords.get(family);
+  if (font === undefined) {
+    return ideographicSpaceSupport.get(family) ?? false;
+  }
+  const supported = await probeCustomReaderFontGlyphSupport(font, 0x3000);
+  ideographicSpaceSupport.set(family, supported);
+  return supported;
+}
+
+/** 记录自定义字体元数据并等待 U+3000 能力探测完成（M6-READER-TYPO 返修 1）：
+ * 切换 `selected` 前必须拿到真实探测结果，保证首帧渲染即与测量层几何同构；
+ * 探测失败一律按 `false`（保守走透明兜底），绝不让字体选择失败。
+ */
+async function prepareCustomReaderFontGlyphSupport(font: ReaderCustomFont): Promise<void> {
+  rememberCustomReaderFont(font);
+  await probeReaderFontIdeographicSpace(customReaderFontId(font.id)).catch(() => false);
 }
 
 export interface ReaderFontsState {
@@ -401,6 +452,7 @@ export function createReaderFontsController({
   }
 
   const fontsReady = writeReaderFont(driver, () => getReaderCustomFonts(driver)).then((fonts) => {
+    for (const font of fonts) rememberCustomReaderFont(font);
     update({ fonts });
     return true;
   }, () => false);
@@ -423,6 +475,7 @@ export function createReaderFontsController({
           const font = state.fonts.find((item) => item.id === customId);
           if (font === undefined) throw new Error('找不到字体');
           await loadCustomReaderFont(font);
+          await prepareCustomReaderFontGlyphSupport(font);
         } else if (id === 'kai' || id === 'fangsong') {
           await loadBundledFont(id);
         }
@@ -506,6 +559,7 @@ export function createReaderFontsController({
           return 'failed';
         }
         await loadCustomReaderFont(font);
+        await prepareCustomReaderFontGlyphSupport(font);
       }
       if (!isCurrent(token)) return 'superseded';
       update({ selected: family });
@@ -537,6 +591,7 @@ export function createReaderFontsController({
             beginReaderFontSelection(driver);
           }
           await addReaderCustomFont(driver, font, { select: shouldSelect });
+          await prepareCustomReaderFontGlyphSupport(font);
           if (shouldSelect) {
             let token = requestAtStart;
             if (isCurrent(token)) {
@@ -582,6 +637,8 @@ export function createReaderFontsController({
           selected: state.selected === id ? 'system' : state.selected,
           fonts: state.fonts.filter((item) => item.id !== font.id),
         });
+        customFontRecords.delete(id);
+        ideographicSpaceSupport.delete(id);
       });
       try {
         await deleteCustomReaderFontFile(font);
