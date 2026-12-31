@@ -42,7 +42,7 @@ import {
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
 import { useEffectiveReducedMotion } from '../components/motion';
-import { layout, radii, SansText, SerifText, spacing, useTheme } from '../theme';
+import { extractTouchOrigin, layout, radii, SansText, SerifText, spacing, useTheme } from '../theme';
 import type { ThemeColors } from '../theme';
 import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
 import { getReaderPreferences, type ReaderFontFamily } from '../db/app-meta';
@@ -1840,8 +1840,11 @@ export function SettingsOverlay({
                     label={option.label}
                     selected={themeMode === option.value}
                     explicitTouchTarget
-                    onPress={() => {
-                      setThemeMode(option.value);
+                    onPress={(event) => {
+                      setThemeMode(option.value, {
+                        origin: extractTouchOrigin(event),
+                        reducedMotion: reduceMotion,
+                      });
                     }}
                   />
                 ))}

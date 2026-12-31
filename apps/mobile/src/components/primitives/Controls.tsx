@@ -6,7 +6,13 @@
  */
 import type { ReactElement } from 'react';
 import { Pressable, View } from 'react-native';
-import type { PressableStateCallbackType, StyleProp, TextStyle, ViewStyle } from 'react-native';
+import type {
+  GestureResponderEvent,
+  PressableStateCallbackType,
+  StyleProp,
+  TextStyle,
+  ViewStyle,
+} from 'react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { Check } from 'lucide-react-native';
 
@@ -69,6 +75,7 @@ export function KeyCapsule({
           ? {
               alignSelf: 'stretch',
               height: felt ? layout.keyCapsuleFeltHeight : layout.keyCapsuleHeight,
+              paddingHorizontal: 20,
             }
           : {
               height: layout.smallCapsuleHeight,
@@ -81,11 +88,14 @@ export function KeyCapsule({
       hitSlop={big ? undefined : HIT_SLOP_8}
     >
       <SansText
+        numberOfLines={1}
+        ellipsizeMode="tail"
         style={{
           fontSize: big ? 15 : 13,
           lineHeight: big ? 19 : 17,
           fontWeight: '600',
           color: felt ? colors.feltKeyText : colors.keyText,
+          textAlign: 'center',
         }}
       >
         {label}
@@ -137,6 +147,7 @@ export function QuietCapsule({
           ? {
               alignSelf: 'stretch',
               height: felt ? layout.keyCapsuleFeltHeight : layout.keyCapsuleHeight,
+              paddingHorizontal: 20,
             }
           : {
               height: layout.smallCapsuleHeight,
@@ -149,11 +160,14 @@ export function QuietCapsule({
       hitSlop={big ? undefined : HIT_SLOP_8}
     >
       <SansText
+        numberOfLines={1}
+        ellipsizeMode="tail"
         style={{
           fontSize: big ? 15 : 13,
           lineHeight: big ? 19 : 17,
           fontWeight: felt ? '500' : '600',
           color: felt ? colors.baizeChipText : colors.ink,
+          textAlign: 'center',
         }}
       >
         {label}
@@ -208,7 +222,7 @@ export function TextLink({
 /** RoundKey 的 props。 */
 export interface RoundKeyProps {
   readonly icon: LucideIcon;
-  readonly onPress: () => void;
+  readonly onPress: (event: GestureResponderEvent) => void;
   readonly accessibilityLabel: string;
   readonly surface?: 'paper' | 'felt';
   readonly size?: number;
@@ -265,7 +279,7 @@ export function RoundKey({
 /** Chip 的 props：无 onPress 时渲染为普通 View。 */
 export interface ChipProps {
   readonly label: string;
-  readonly onPress?: () => void;
+  readonly onPress?: (event: GestureResponderEvent) => void;
   readonly selected?: boolean;
   readonly surface?: 'paper' | 'felt';
   readonly style?: StyleProp<ViewStyle>;

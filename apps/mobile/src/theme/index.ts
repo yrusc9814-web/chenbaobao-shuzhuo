@@ -49,6 +49,17 @@ export { ThemeProvider, useTheme } from './ThemeContext';
 
 export type { ThemeContextValue, ThemeProviderProps } from './ThemeContext';
 
+export type { ThemeTransitionOrigin, ThemeTransitionOptions } from './theme-transition';
+
+export {
+  runThemeTransition,
+  extractTouchOrigin,
+  isThemeTransitionLocked,
+  cancelThemeTransition,
+  THEME_REVEAL_DURATION_MS,
+  THEME_TRANSITION_LOCK_FALLBACK_MS,
+} from './theme-transition';
+
 export type { AppThemeMode } from '../db/app-meta';
 
 export { SerifText, SansText } from './Typography';

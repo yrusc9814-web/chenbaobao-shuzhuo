@@ -16,8 +16,9 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useColorScheme } from 'react-native';
+import * as ReactNative from 'react-native';
 
+import { isNativeThemeRevealAvailable } from '../../modules/glint-theme-reveal/src';
 import {
   DEFAULT_APP_THEME_MODE,
   getAppThemeMode,
@@ -26,7 +27,15 @@ import {
   type AppThemeMode,
 } from '../db/app-meta';
 import { getThemeColors, resolveThemeMode, type ResolvedThemeScheme } from './theme-mode';
+import {
+  cancelThemeTransition,
+  isThemeTransitionLocked,
+  runThemeTransition,
+  type ThemeTransitionOptions,
+} from './theme-transition';
 import { lightColors, type ThemeColors } from './tokens';
+
+export type { ThemeTransitionOptions, ThemeTransitionOrigin } from './theme-transition';
 
 /** 主题 Context 对外暴露的值。 */
 export interface ThemeContextValue {
@@ -37,7 +46,7 @@ export interface ThemeContextValue {
   readonly paperStatusBarStyle: 'light' | 'dark';
   /** 首次从本地持久化完成读取（或失败降级完成）后为 true。 */
   readonly hydrated: boolean;
-  readonly setThemeMode: (nextMode: AppThemeMode) => void;
+  readonly setThemeMode: (nextMode: AppThemeMode, options?: ThemeTransitionOptions) => void;
 }
 
 const DEFAULT_THEME_CONTEXT_VALUE: ThemeContextValue = {
@@ -65,7 +74,7 @@ export function ThemeProvider({
   persistMode,
   children,
 }: ThemeProviderProps): React.JSX.Element {
-  const systemScheme = useColorScheme();
+  const systemScheme = ReactNative.useColorScheme();
   const safeInitialMode =
     initialMode !== undefined && isAppThemeMode(initialMode)
       ? initialMode
@@ -106,41 +115,97 @@ export function ThemeProvider({
     };
   }, [initialMode]);
 
-  const setThemeMode = useCallback(
-    (nextMode: AppThemeMode) => {
-      const safeMode = isAppThemeMode(nextMode) ? nextMode : DEFAULT_APP_THEME_MODE;
-      userOverrodeRef.current = true;
-      setHydrated(true);
-      const seq = ++writeSeqRef.current;
-      setThemeModeState(safeMode);
-      if (persistMode !== undefined) {
-        if (seq !== writeSeqRef.current) {
-          return;
+  useEffect(() => {
+    let subscription: { remove?: () => void } | undefined;
+    try {
+      // 惰性读取 AppState：单测 mock 未提供该导出时直接跳过订阅。
+      const appState = (
+        ReactNative as {
+          AppState?: {
+            addEventListener?: (
+              type: 'change',
+              handler: (nextState: string) => void,
+            ) => { remove?: () => void } | undefined;
+          };
         }
-        void Promise.resolve(persistMode(safeMode)).catch(() => undefined);
+      ).AppState;
+      subscription = appState?.addEventListener?.('change', (nextState) => {
+        if (nextState !== 'active') {
+          cancelThemeTransition();
+        }
+      });
+    } catch {
+      subscription = undefined;
+    }
+    return () => {
+      try {
+        subscription?.remove?.();
+      } catch {
+        // 退订失败静默忽略。
+      }
+    };
+  }, []);
+
+  const setThemeMode = useCallback(
+    (nextMode: AppThemeMode, options?: ThemeTransitionOptions) => {
+      const safeMode = isAppThemeMode(nextMode) ? nextMode : DEFAULT_APP_THEME_MODE;
+      const locked = isThemeTransitionLocked();
+      if (options !== undefined && locked) {
+        // 350ms 揭幕窗口内的带 options UI 连点：忽略重入，不更新状态、不持久化。
         return;
       }
-      void (async () => {
-        try {
-          const { getMobileDatabase, initMobileLocalDatabase } = await import('../db/init');
+      userOverrodeRef.current = true;
+      setHydrated(true);
+      // 提交 React 状态并异步持久化（与既有单参行为完全等价）。
+      const commit = () => {
+        const seq = ++writeSeqRef.current;
+        setThemeModeState(safeMode);
+        if (persistMode !== undefined) {
           if (seq !== writeSeqRef.current) {
             return;
           }
-          const existing = getMobileDatabase();
-          if (existing !== null) {
-            await setAppThemeMode(existing, safeMode);
-            return;
-          }
-          const initResult = await initMobileLocalDatabase();
-          if (initResult.ok && seq === writeSeqRef.current) {
-            await setAppThemeMode(initResult.driver, safeMode);
-          }
-        } catch {
-          // 持久化异常静默吞掉，绝不影响界面交互。
+          void Promise.resolve(persistMode(safeMode)).catch(() => undefined);
+          return;
         }
-      })();
+        void (async () => {
+          try {
+            const { getMobileDatabase, initMobileLocalDatabase } = await import('../db/init');
+            if (seq !== writeSeqRef.current) {
+              return;
+            }
+            const existing = getMobileDatabase();
+            if (existing !== null) {
+              await setAppThemeMode(existing, safeMode);
+              return;
+            }
+            const initResult = await initMobileLocalDatabase();
+            if (initResult.ok && seq === writeSeqRef.current) {
+              await setAppThemeMode(initResult.driver, safeMode);
+            }
+          } catch {
+            // 持久化异常静默吞掉，绝不影响界面交互。
+          }
+        })();
+      };
+      if (options === undefined && locked) {
+        // 无 options 的编程式切换：取消在途揭幕并同步落定最新状态，不再发起新揭幕。
+        cancelThemeTransition();
+        commit();
+        return;
+      }
+      const prevResolved = resolveThemeMode(themeMode, systemScheme);
+      const nextResolved = resolveThemeMode(safeMode, systemScheme);
+      const canReveal =
+        prevResolved !== nextResolved &&
+        options?.reducedMotion !== true &&
+        isNativeThemeRevealAvailable();
+      if (canReveal) {
+        void runThemeTransition({ origin: options?.origin, commit });
+        return;
+      }
+      commit();
     },
-    [persistMode],
+    [persistMode, themeMode, systemScheme],
   );
 
   const value = useMemo<ThemeContextValue>(() => {

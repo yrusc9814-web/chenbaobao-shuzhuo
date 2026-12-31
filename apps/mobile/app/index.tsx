@@ -11,10 +11,11 @@
  * 绝不改动探针页本身。整页只从 theme 与 components 两个公开入口取件。
  */
 import { Link } from 'expo-router';
-import { StatusBar } from 'expo-status-bar';
+import { StatusBar, setStatusBarStyle } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
+  AppState,
   BackHandler,
   InteractionManager,
   Keyboard,
@@ -1684,19 +1685,76 @@ export default function ShowcaseScreen(): React.JSX.Element {
     };
   }, [library.pendingBinding]);
 
+  /** 状态栏唯一来源的样式：阅读器打开期间随纸色联动，其余一律浅色。 */
+  const statusBarStyle =
+    reader.session !== null && !settingsOpen && !clubAdminOpen && sprintQuizId === null
+      ? readerPaperThemes[effectiveReaderPaperKey].barStyle
+      : 'light';
+
+  // 状态栏样式命令式同步：部分 Android 机型上仅靠声明式 StatusBar 不生效，这里主动推一次；
+  // 冷启 Splash 异步退场或全局深浅色切换后，交互队列空闲 180ms 再兜底重推一次。
+  useEffect(() => {
+    let cancelled = false;
+    let scheduled: { cancel?: () => void } | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const pushStatusBarStyle = () => {
+      try {
+        setStatusBarStyle(statusBarStyle, true);
+      } catch {
+        // 非原生 / 单测环境安全忽略
+      }
+    };
+    pushStatusBarStyle();
+    try {
+      scheduled = InteractionManager.runAfterInteractions(() => {
+        if (cancelled) {
+          return;
+        }
+        retryTimer = setTimeout(() => {
+          if (!cancelled) {
+            pushStatusBarStyle();
+          }
+        }, 180);
+      });
+    } catch {
+      // 非原生 / 单测环境安全忽略
+    }
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+      }
+      try {
+        scheduled?.cancel?.();
+      } catch {
+        // 非原生 / 单测环境安全忽略
+      }
+    };
+  }, [statusBarStyle, isDark]);
+
+  // 应用回到前台时再次同步状态栏样式，防止系统恢复默认样式。
+  useEffect(() => {
+    const subscription = AppState?.addEventListener?.('change', (nextState) => {
+      if (nextState === 'active') {
+        try {
+          setStatusBarStyle(statusBarStyle, true);
+        } catch {
+          // 非原生 / 单测环境安全忽略
+        }
+      }
+    });
+    return () => {
+      subscription?.remove?.();
+    };
+  }, [statusBarStyle]);
+
   return (
     <ReducedMotionOverrideProvider forceReducedMotion={forceReducedMotion}>
       <View collapsable={false} style={styles.root} onLayout={handleLayout}>
         {/* 状态栏单一来源：四页签姿态全部传 statusBarStyle={null}。
             阅读器打开期间随纸色联动（纸色主题自带 barStyle：white/warm → dark，night → light）；
             退出阅读器回到 Baize Folio 立即切回 light。 */}
-        <StatusBar
-          style={
-            reader.session !== null && !settingsOpen && !clubAdminOpen && sprintQuizId === null
-              ? readerPaperThemes[effectiveReaderPaperKey].barStyle
-              : 'light'
-          }
-        />
+        <StatusBar style={statusBarStyle} />
         <View style={styles.content}>
           {visitedTabs.has('today') ? (
             <TabPane active={activeTab === 'today'}>

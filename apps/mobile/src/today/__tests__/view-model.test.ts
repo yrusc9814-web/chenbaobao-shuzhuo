@@ -237,7 +237,110 @@ describe('buildPrimaryCta', () => {
   it('空书名回落「这本书」', () => {
     expect(buildPrimaryCta({ ...RECOMMENDATION, bookTitle: '  ' })).toBe('继续读《这本书》· 第 3 章');
   });
+
+  it('19 码点长书名在续读下截断为前 9 码点 + 省略号并保留章节', () => {
+    expect(
+      buildPrimaryCta({
+        ...RECOMMENDATION,
+        kind: 'continue_reading',
+        bookTitle: '关键对话：如何高效能沟通（原书第2版）',
+        chapterIndex: 0,
+      }),
+    ).toBe('继续读《关键对话：如何高效…》· 第 1 章');
+  });
+
+  it('19 码点长书名在起读下截断为前 12 码点 + 省略号', () => {
+    expect(
+      buildPrimaryCta({
+        ...RECOMMENDATION,
+        kind: 'start_reading',
+        bookTitle: '关键对话：如何高效能沟通（原书第2版）',
+        chapterIndex: 0,
+      }),
+    ).toBe('开始读《关键对话：如何高效能沟通…》');
+  });
+
+  it('恰好等于阈值不截断：10 码点在续读、12 码点在起读完整保留', () => {
+    expect(
+      buildPrimaryCta({
+        ...RECOMMENDATION,
+        kind: 'continue_reading',
+        bookTitle: '关键对话如何高效沟通',
+        chapterIndex: 0,
+      }),
+    ).toBe('继续读《关键对话如何高效沟通》· 第 1 章');
+    expect(
+      buildPrimaryCta({
+        ...RECOMMENDATION,
+        kind: 'start_reading',
+        bookTitle: '关键对话如何高效沟通全书',
+        chapterIndex: 0,
+      }),
+    ).toBe('开始读《关键对话如何高效沟通全书》');
+  });
+
+  it('超过阈值：11 码点续读截断为前 9 + 省略号，13 码点起读截断为前 12 + 省略号', () => {
+    const continueCta = buildPrimaryCta({
+      ...RECOMMENDATION,
+      kind: 'continue_reading',
+      bookTitle: '关键对话如何高效能沟通',
+      chapterIndex: 0,
+    });
+    expect(continueCta).toBe('继续读《关键对话如何高效能…》· 第 1 章');
+    expect(continueCta.endsWith('》· 第 1 章')).toBe(true);
+
+    const startCta = buildPrimaryCta({
+      ...RECOMMENDATION,
+      kind: 'start_reading',
+      bookTitle: '关键对话如何高效能沟通全书',
+      chapterIndex: 0,
+    });
+    expect(startCta).toBe('开始读《关键对话如何高效能沟通全…》');
+    expect(startCta.endsWith('》')).toBe(true);
+  });
+
+  it('代理对安全：非 BMP 字符超长书名按码点截断，无孤立代理项且书名号闭合', () => {
+    const astral = String.fromCodePoint(0x20000);
+    const longTitle = `关键对话${astral.repeat(9)}如何高效能沟通`;
+
+    const continueCta = buildPrimaryCta({
+      ...RECOMMENDATION,
+      kind: 'continue_reading',
+      bookTitle: longTitle,
+      chapterIndex: 0,
+    });
+    expect(continueCta).toBe(`继续读《关键对话${astral.repeat(5)}…》· 第 1 章`);
+    expect(hasLoneSurrogate(continueCta)).toBe(false);
+    expect(continueCta.endsWith('》· 第 1 章')).toBe(true);
+
+    const startCta = buildPrimaryCta({
+      ...RECOMMENDATION,
+      kind: 'start_reading',
+      bookTitle: longTitle,
+      chapterIndex: 0,
+    });
+    expect(startCta).toBe(`开始读《关键对话${astral.repeat(8)}…》`);
+    expect(hasLoneSurrogate(startCta)).toBe(false);
+    expect(startCta.endsWith('》')).toBe(true);
+  });
 });
+
+/** 逐 UTF-16 码元检查是否存在未配对的代理项（孤立 0xD800-0xDFFF）。 */
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true;
+      }
+      i += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 describe('buildSecondaryCta', () => {
   it('有到期错题先复习', () => {

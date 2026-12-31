@@ -244,7 +244,9 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
     expect(appearanceSection).toContain('APP_THEME_MODE_OPTIONS.map');
     expect(appearanceSection).toContain('surface="paper"');
     expect(appearanceSection).toContain('selected={themeMode === option.value}');
-    expect(appearanceSection).toContain('setThemeMode(option.value);');
+    expect(appearanceSection).toContain('setThemeMode(option.value, {');
+    expect(appearanceSection).toContain('origin: extractTouchOrigin(event),');
+    expect(appearanceSection).toContain('reducedMotion: reduceMotion,');
   });
 
   it('Chevron 图标与减弱动态真正接入展开过渡', () => {

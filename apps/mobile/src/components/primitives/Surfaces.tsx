@@ -238,19 +238,34 @@ export interface FeltTitleBlockProps {
   readonly title: string;
   readonly subtitle?: string;
   readonly trailing?: ReactNode;
+  /** 副标题位置：inline 与标题同排（默认，保持既有布局）；below 独立通栏排在顶排下方。 */
+  readonly subtitlePlacement?: 'inline' | 'below';
 }
 
 /** 台呢侧边标题块：响应式大标题白字 + 可选副标题 + 右侧插槽（流式，守 24dp 页边距）。 */
-export function FeltTitleBlock({ title, subtitle, trailing }: FeltTitleBlockProps): ReactElement {
+export function FeltTitleBlock({
+  title,
+  subtitle,
+  trailing,
+  subtitlePlacement = 'inline',
+}: FeltTitleBlockProps): ReactElement {
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const screenTitle = resolveResponsiveTypography(width).screenTitle;
+  const subtitleBelow = subtitlePlacement === 'below';
   return (
     <View style={{ paddingHorizontal: 24 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'flex-start', columnGap: 12 }}>
-        <View style={{ flex: 1 }}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: subtitleBelow ? 'center' : 'flex-start',
+          justifyContent: subtitleBelow ? 'space-between' : 'flex-start',
+          columnGap: subtitleBelow ? 8 : 12,
+        }}
+      >
+        <View style={subtitleBelow ? { flexShrink: 0 } : { flex: 1 }}>
           <SerifText
-            numberOfLines={2}
+            numberOfLines={subtitleBelow ? 1 : 2}
             style={{
               fontSize: screenTitle.fontSize,
               lineHeight: screenTitle.lineHeight,
@@ -259,7 +274,7 @@ export function FeltTitleBlock({ title, subtitle, trailing }: FeltTitleBlockProp
           >
             {title}
           </SerifText>
-          {subtitle === undefined ? null : (
+          {subtitleBelow || subtitle === undefined ? null : (
             <SansText style={{ marginTop: 4, fontSize: 13, lineHeight: 18, color: colors.onBaize2 }}>
               {subtitle}
             </SansText>
@@ -267,6 +282,11 @@ export function FeltTitleBlock({ title, subtitle, trailing }: FeltTitleBlockProp
         </View>
         {trailing === undefined ? null : trailing}
       </View>
+      {subtitleBelow && subtitle !== undefined ? (
+        <SansText style={{ marginTop: 6, fontSize: 13, lineHeight: 18, color: colors.onBaize2 }}>
+          {subtitle}
+        </SansText>
+      ) : null}
     </View>
   );
 }

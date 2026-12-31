@@ -136,6 +136,24 @@ export function buildFigureItems(
   ];
 }
 
+/**
+ * 按 Unicode 码点截断书名，避免截断代理对（VAN-422）。
+ *
+ * - 码点数 `<= maxCodePoints` 时原样返回；
+ * - 超过时取前 `keepCodePoints` 个码点并补全角省略号 `…`。
+ */
+export function truncateBookTitleForCta(
+  title: string,
+  maxCodePoints: number,
+  keepCodePoints: number = maxCodePoints,
+): string {
+  const codePoints = Array.from(title);
+  if (codePoints.length <= maxCodePoints) {
+    return title;
+  }
+  return `${codePoints.slice(0, keepCodePoints).join('')}…`;
+}
+
 /** 主线主按钮文案：续读带章节，起读只带书名，无推荐引导去书房。 */
 export function buildPrimaryCta(recommendation: TodayRecommendation | null): string {
   if (recommendation === null) {
@@ -143,12 +161,14 @@ export function buildPrimaryCta(recommendation: TodayRecommendation | null): str
   }
   const bookTitle = trimmedOrNull(recommendation.bookTitle) ?? '这本书';
   if (recommendation.kind === 'start_reading') {
-    return `开始读《${bookTitle}》`;
+    const ctaTitle = truncateBookTitleForCta(bookTitle, 12, 12);
+    return `开始读《${ctaTitle}》`;
   }
   const chapterIndex = Number.isInteger(recommendation.chapterIndex)
     ? Math.max(0, recommendation.chapterIndex)
     : 0;
-  return `继续读《${bookTitle}》· 第 ${chapterIndex + 1} 章`;
+  const ctaTitle = truncateBookTitleForCta(bookTitle, 10, 9);
+  return `继续读《${ctaTitle}》· 第 ${chapterIndex + 1} 章`;
 }
 
 /** 主线副按钮：有到期错题先复习，否则做 5 题随堂微练。 */

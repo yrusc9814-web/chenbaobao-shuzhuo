@@ -21,7 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { Keyboard, ScrollView, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Settings } from 'lucide-react-native';
+import { Moon, Settings, Sun } from 'lucide-react-native';
 
 import {
   CheckRing,
@@ -41,9 +41,10 @@ import {
   WashWell,
   showPillToast,
   useCheckinOnlyMe,
+  useEffectiveReducedMotion,
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
-import { SansText, SerifText, useTheme } from '../theme';
+import { SansText, SerifText, extractTouchOrigin, useTheme } from '../theme';
 import { CheckinHistoryPanel } from './CheckinHistoryPanel';
 import {
   buildActionRows,
@@ -200,7 +201,8 @@ export function TodayTab({
   onCheckinExpandedChange,
   closeCheckinToken,
 }: TodayTabProps): React.JSX.Element {
-  const { colors } = useTheme();
+  const { colors, isDark, setThemeMode } = useTheme();
+  const reduceMotion = useEffectiveReducedMotion();
   const insets = useSafeAreaInsets();
   /** 宿主回调走 ref：`useToday` 的 options 保持稳定引用，避免每次渲染重订阅。 */
   const onDataChangedRef = useRef<(() => void) | null>(null);
@@ -411,14 +413,26 @@ export function TodayTab({
         <FeltTitleBlock
           title="今日"
           subtitle={subtitle}
+          subtitlePlacement="below"
           trailing={
-            <View style={{ flexDirection: 'row', alignItems: 'center', columnGap: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', columnGap: 4 }}>
               <KeyCapsule
                 surface="felt"
                 size="small"
                 label={favoriteCount > 0 ? `我的金句 · ${favoriteCount}` : '我的金句'}
                 accessibilityLabel="打开我的金句"
                 onPress={onOpenFavorites}
+              />
+              <RoundKey
+                surface="felt"
+                icon={isDark ? Sun : Moon}
+                accessibilityLabel={isDark ? '切换到浅色模式' : '切换到深色模式'}
+                onPress={(event) => {
+                  setThemeMode(isDark ? 'light' : 'dark', {
+                    origin: extractTouchOrigin(event),
+                    reducedMotion: reduceMotion,
+                  });
+                }}
               />
               <RoundKey
                 surface="felt"
