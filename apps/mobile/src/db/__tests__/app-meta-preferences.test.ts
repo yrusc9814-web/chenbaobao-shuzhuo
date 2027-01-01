@@ -14,11 +14,13 @@ import {
   DEFAULT_READER_PREFERENCES,
   DEFAULT_READER_SPACING_PRESET,
   DEFAULT_READER_TURN_MODE,
+  DEFAULT_TTS_PREFERENCES,
   ensureClientInstallId,
   ensureSyncCursorInitialized,
   getReaderCustomFonts,
   getReaderPaperThemeMode,
   getReaderPreferences,
+  getTtsPreferences,
   isPagedTurnMode,
   isReaderFontFamily,
   isReaderPaperThemeMode,
@@ -36,12 +38,15 @@ import {
   resetReaderFontFamilyIfSelected,
   setReaderPaperThemeMode,
   setReaderPreferences,
+  setTtsPreferences,
   type ReaderCustomFontFormat,
   type ReaderFontFamily,
   type ReaderPaperThemeMode,
   type ReaderSpacingPreset,
   type ReaderTurnMode,
+  writeAppMeta,
 } from '../app-meta';
+import type { TtsSleepTimerPreset, TtsSpeed, TtsVoiceId } from '../../tts/tts-voices';
 import { buildPackFixture } from './fixtures';
 import { runLocalMigrations } from '../migrations';
 import { upsertBookPack } from '../book-pack-store';
@@ -782,6 +787,101 @@ describe('upsertBookPack 来源与计数', () => {
         'SELECT book_id FROM reading_progress',
       );
       expect(progress).toEqual([{ book_id: result.bookId }]);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('TTS 偏好（VAN-429）', () => {
+  it('默认值：空库读取回落 suqing / 1.0 / off', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      expect(await getTtsPreferences(driver)).toEqual({
+        voiceId: 'suqing',
+        speed: 1.0,
+        sleepTimer: 'off',
+      });
+      expect(await getTtsPreferences(driver)).toEqual(DEFAULT_TTS_PREFERENCES);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('部分更新：只写显式给出的字段，其余保留', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      expect(
+        await setTtsPreferences(driver, { voiceId: 'linxi', speed: 1.2, sleepTimer: '15m' }, 1_000),
+      ).toEqual({ voiceId: 'linxi', speed: 1.2, sleepTimer: '15m' });
+
+      const onlySpeed = await setTtsPreferences(driver, { speed: 1.5 }, 2_000);
+      expect(onlySpeed).toEqual({ voiceId: 'linxi', speed: 1.5, sleepTimer: '15m' });
+      expect(await getTtsPreferences(driver)).toEqual(onlySpeed);
+
+      const onlyTimer = await setTtsPreferences(driver, { sleepTimer: 'end_of_chapter' }, 3_000);
+      expect(onlyTimer).toEqual({
+        voiceId: 'linxi',
+        speed: 1.5,
+        sleepTimer: 'end_of_chapter',
+      });
+
+      const onlyVoice = await setTtsPreferences(driver, { voiceId: 'luchuan' }, 4_000);
+      expect(onlyVoice).toEqual({
+        voiceId: 'luchuan',
+        speed: 1.5,
+        sleepTimer: 'end_of_chapter',
+      });
+
+      // 空 patch 不写库、不改任何值。
+      expect(await setTtsPreferences(driver, {}, 5_000)).toEqual(onlyVoice);
+      expect(await getTtsPreferences(driver)).toEqual(onlyVoice);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('非法值回落默认：speed 9 → 1.0、voiceId unknown → suqing、sleepTimer 10m → off', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await setTtsPreferences(driver, { voiceId: 'linxi', speed: 1.2, sleepTimer: '30m' }, 1_000);
+
+      const next = await setTtsPreferences(
+        driver,
+        {
+          voiceId: 'unknown' as TtsVoiceId,
+          speed: 9 as TtsSpeed,
+          sleepTimer: '10m' as TtsSleepTimerPreset,
+        },
+        2_000,
+      );
+      expect(next).toEqual({ voiceId: 'suqing', speed: 1.0, sleepTimer: 'off' });
+      expect(await getTtsPreferences(driver)).toEqual(next);
+
+      // 落库值已归一化。
+      expect(await readAppMeta(driver, APP_META_KEYS.ttsVoiceId)).toBe('suqing');
+      expect(Number(await readAppMeta(driver, APP_META_KEYS.ttsSpeed))).toBe(1);
+      expect(await readAppMeta(driver, APP_META_KEYS.ttsSleepTimer)).toBe('off');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('app_meta 脏数据：非法值读取安全回落默认', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await writeAppMeta(driver, APP_META_KEYS.ttsVoiceId, 'unknown-voice', 1);
+      await writeAppMeta(driver, APP_META_KEYS.ttsSpeed, 'not-a-number', 1);
+      await writeAppMeta(driver, APP_META_KEYS.ttsSleepTimer, '10m', 1);
+      expect(await getTtsPreferences(driver)).toEqual(DEFAULT_TTS_PREFERENCES);
+
+      // 数字字符串语速合法值可正常读出。
+      await writeAppMeta(driver, APP_META_KEYS.ttsSpeed, '1.5', 2);
+      expect((await getTtsPreferences(driver)).speed).toBe(1.5);
     } finally {
       await driver.close();
     }

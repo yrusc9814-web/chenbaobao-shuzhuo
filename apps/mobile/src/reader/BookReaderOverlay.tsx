@@ -115,8 +115,10 @@ import {
   DEFAULT_READER_SPACING_PRESET,
   READER_SPACING_PRESETS,
   getReaderPagedGuideSeen,
+  getTtsPreferences,
   isReaderSpacingPreset,
   markReaderPagedGuideSeen,
+  setTtsPreferences,
   type ReaderFontFamily,
   type ReaderSpacingPreset,
 } from '../db/app-meta';
@@ -190,6 +192,82 @@ import {
   createScrollRestoreController,
   type ScrollRestoreController,
 } from './scroll-restore';
+import {
+  EMPTY_TTS_DOWNLOADS,
+  ReaderAudioKey,
+  ReaderTtsFollowPill,
+  ReaderTtsMiniBar,
+  ReaderTtsPanel,
+  TTS_MINI_BAR_HEIGHT,
+  type TtsVoiceDownloadState,
+} from './ReaderTtsComponents';
+import {
+  buildTtsChapterParagraphs,
+  isTargetInPagedRange,
+  isTtsScrollFollowPaused,
+  pauseTtsScrollFollow,
+  resolveNextChapterSlotForTts,
+  resolveRestoredTtsPosition,
+  resolveTtsScrollTargetSlot,
+  resolveTtsSleepTimerMinutes,
+  resolveTtsStartPosition,
+  resumeTtsScrollFollow,
+  shouldRestoreFromTtsSnapshot,
+  splitParagraphForTtsHighlight,
+  TTS_SCROLL_FOLLOW_PAUSE_MS,
+  type TtsScrollFollowState,
+} from './tts-reading-session';
+import { resolveTtsHighlightColor, type TtsActiveHighlight } from './tts-highlight-geometry';
+import {
+  addTtsChapterCompletedListener,
+  addTtsErrorListener,
+  addTtsProgressListener,
+  addTtsSleepTimerFinishedListener,
+  addTtsStateChangedListener,
+  addTtsVoiceDownloadProgressListener,
+  cancelVoiceDownload,
+  deleteVoice,
+  downloadVoice,
+  drainTtsListeningSecondsByBook,
+  getTtsPlaybackSnapshot,
+  getVoiceStatuses,
+  isGlintTtsAvailable,
+  nextTtsSentence,
+  pausePlayback,
+  prevTtsSentence,
+  restoreTtsListeningSeconds,
+  resumePlayback,
+  setTtsSleepTimer as setNativeTtsSleepTimer,
+  setTtsSpeed as setNativeTtsSpeed,
+  setTtsVoice as setNativeTtsVoice,
+  startPlayback,
+  stopPlayback,
+  stopTtsIfChapterEndGrace,
+  type TtsEventSubscription,
+  type TtsPlaybackPayload,
+  type TtsPlaybackState,
+  type TtsSleepTimerPreset,
+  type TtsSpeed,
+  type TtsVoiceId,
+  type TtsVoiceStatus,
+} from '../../modules/glint-tts/src';
+import {
+  normalizeTtsSleepTimer,
+  normalizeTtsSpeed,
+  normalizeTtsVoiceId,
+  resolveVoiceDeletionFallback,
+  resolveVoiceSpec,
+} from '../tts/tts-voices';
+import {
+  clearReaderExitingForTts,
+  clearTtsFollowIntent,
+  flushTtsListeningSecondsByBook,
+  inheritTtsFollowIntentSession,
+  isTtsFollowDetachedForBook,
+  markReaderExitingForTts,
+  markTtsFollowAttached,
+  markTtsFollowDetached,
+} from '../tts/background-tts-coordinator';
 
 /** 三档纸色展示顺序与中文标签。 */
 const PAPER_OPTIONS: readonly { readonly key: ReaderPaperKey; readonly label: string }[] = [
@@ -273,7 +351,13 @@ type ReaderPanel =
   | 'appearance'
   | 'paragraph'
   | 'chapter_summary'
-  | 'ai_companion';
+  | 'ai_companion'
+  | 'tts';
+
+/** 听书活跃态判定（播放 / 暂停 / 准备中都属于可恢复的活跃会话）。 */
+function isActiveTtsState(state: TtsPlaybackState): boolean {
+  return state === 'playing' || state === 'paused' || state === 'loading';
+}
 
 /** AI 伴读的选中目标（与段落面板解耦：段落面板关闭后仍可继续问答）。 */
 interface CompanionTarget {
@@ -816,6 +900,66 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const navigationTokenRef = useRef(0);
     /** 分页模式最近一次上报的页首切片快照（切字号 / 切字体 / 切回滚动时冻结锚点）。 */
     const pagedPageInfoRef = useRef<PagedReaderPageInfo | null>(null);
+    /** 离线听书（VAN-430 / VAN-431）：非查阅模式下全部状态与引用。 */
+    const [ttsState, setTtsState] = useState<TtsPlaybackState>('idle');
+    const [ttsVoiceId, setTtsVoiceId] = useState<TtsVoiceId>('suqing');
+    const [ttsSpeed, setTtsSpeed] = useState<TtsSpeed>(1.0);
+    const [ttsSleepTimer, setTtsSleepTimerState] = useState<TtsSleepTimerPreset>('off');
+    const [ttsSleepRemainingMs, setTtsSleepRemainingMs] = useState<number | null>(null);
+    const [ttsHighlight, setTtsHighlight] = useState<TtsActiveHighlight | null>(null);
+    const [ttsMiniBarVisible, setTtsMiniBarVisible] = useState(false);
+    const [ttsFollowVisible, setTtsFollowVisible] = useState(false);
+    /** 当前朗读会话的真实章号（用于面板展示真实在播章名与同章高亮守卫）。 */
+    const [ttsSessionChapterIndex, setTtsSessionChapterIndex] = useState<number | null>(null);
+    /** 用户主动切到别的章（脱离跟随）的 UI 镜像。 */
+    const [ttsManualDetached, setTtsManualDetached] = useState(false);
+    const [ttsVoiceStatuses, setTtsVoiceStatuses] = useState<readonly TtsVoiceStatus[]>([]);
+    const [ttsDownloads, setTtsDownloads] = useState<
+      Readonly<Record<TtsVoiceId, TtsVoiceDownloadState>>
+    >(EMPTY_TTS_DOWNLOADS);
+    const ttsStateRef = useRef<TtsPlaybackState>('idle');
+    const ttsVoiceIdRef = useRef<TtsVoiceId>('suqing');
+    const ttsSpeedRef = useRef<TtsSpeed>(1.0);
+    const ttsSleepTimerRef = useRef<TtsSleepTimerPreset>('off');
+    const ttsSleepDeadlineMsRef = useRef(0);
+    const ttsHighlightRef = useRef<TtsActiveHighlight | null>(null);
+    const ttsMiniBarVisibleRef = useRef(false);
+    const ttsBookIdRef = useRef<string | null>(null);
+    const ttsVoiceStatusesRef = useRef<readonly TtsVoiceStatus[]>([]);
+    const ttsLastSaveKeyRef = useRef('');
+    /** 原生播放状态事件序号：用于区分启动失败期间是否已收到有效状态事件。 */
+    const ttsStateEventSeqRef = useRef(0);
+    const ttsLastPagedNavKeyRef = useRef('');
+    const ttsLastScrollParagraphRef = useRef<number | null>(null);
+    const ttsMountLoadedRef = useRef(false);
+    /** 原生会话代际（来自快照/状态事件）：丢弃落后于当前会话的过期进度事件。 */
+    const ttsActiveSessionIdRef = useRef<number | null>(null);
+    /** 用户主动切到别的章时置位：朗读进度不得把阅读器拉回旧章或覆写进度。 */
+    const ttsManualChapterDetachedRef = useRef(false);
+    /** 当前朗读会话所在的真实章号（用于判断手动切章是否切回朗读章）。 */
+    const ttsSessionChapterIndexRef = useRef<number | null>(null);
+    const scrollFollowRef = useRef<TtsScrollFollowState>(resumeTtsScrollFollow());
+    const scrollFollowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    /** 语速 / 定时切换操作序号：只提交最新一次原生确认结果。 */
+    const ttsSpeedOpSeqRef = useRef(0);
+    const ttsSleepOpSeqRef = useRef(0);
+    /** 切听（非续播）启动操作序号：只允许最新一次启动提交解除脱离。 */
+    const ttsStartOpSeqRef = useRef(0);
+    /** 主动切听在途时被替换的旧会话号（null 表示无切听在途）。 */
+    const ttsSwitchingFromSessionRef = useRef<number | null>(null);
+    /** 切听在途待确认的新章号：确认新会话到达后才正式解除脱离。 */
+    const ttsPendingAttachChapterRef = useRef<number | null>(null);
+    /** 滚动定位 / 切章跳转操作序号：取消过期的 rAF 跳转回调。 */
+    const ttsJumpOpSeqRef = useRef(0);
+    /** 原生错误事件序号：错误回调已给出具体原因时不再弹通用启动失败提示。 */
+    const ttsErrorEventSeqRef = useRef(0);
+    /** 正在下载中的音色（同步防重入，不依赖异步 state）。 */
+    const ttsDownloadingVoicesRef = useRef<Set<TtsVoiceId>>(new Set());
+    /**
+     * 手动切章 / 从头重读时同步 TTS 脱离态与跟随意图（经 ref 调用，
+     * 避免改动 `goToChapter` 既有依赖数组）。
+     */
+    const syncTtsChapterDetachRef = useRef<(targetChapterIndex: number) => void>(() => {});
     /**
      * 滚动模式段落布局指标（R03 长段重映射）：`renderParagraph` 根节点 `onLayout`
      * 记录每段相对内容区的 y 与高度，供滚动 → 分页时把超长跨屏段按可视比例换算
@@ -1159,6 +1303,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     });
     /** 卸载兜底 flush 用的稳定引用（卸载清理里不能依赖 useCallback 的最新绑定）。 */
     const flushSecondsRef = useRef<() => Promise<void>>(async () => {});
+    const flushTtsListeningSecondsRef = useRef<(forceForCurrentBook?: boolean) => Promise<void>>(
+      async () => {},
+    );
     const paperKeyRef = useRef(initialPaperKey);
     /** 当前阅读器会话是否已由用户在 Aa 面板手动选择过纸色（手动锁定后不被全局深色覆盖）。 */
     const hasManualPaperOverrideRef = useRef(initialHasManualPaperOverride);
@@ -2248,6 +2395,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         // M04-R2：页信息变化只做进度与状态同步（测量重排 / 页高退行 / 程序切章都会触发），
         // 真实用户翻页消费指引统一由 PagedReaderView 的显式 onUserTurn 驱动，绝不在此误消。
         pagedPageInfoRef.current = info;
+        // 页码变化后允许朗读句在必要时再次触发自动翻页。
+        ttsLastPagedNavKeyRef.current = '';
         reachedEndRef.current = info.reachedBookEnd;
         chapterSlotRef.current = info.chapterSlot;
         paragraphIndexRef.current = info.paragraphIndex;
@@ -2275,10 +2424,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         if (slot === chapterSlotRef.current) {
           return;
         }
+        const targetChapterIndex = chapters[slot]?.chapterIndex ?? slot;
+        // 手动分页跨章：切到非朗读章则防拉回；切回朗读章则解除。
+        syncTtsChapterDetachRef.current(targetChapterIndex);
         chapterSlotRef.current = slot;
         setChapterSlot(slot);
       },
-      [],
+      [chapters, session.bookId],
     );
 
     /**
@@ -2617,27 +2769,1452 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       };
     }, [mode]);
 
+    /* ---------------- 离线听书（VAN-430 / VAN-431） ---------------- */
+    useEffect(() => {
+      ttsStateRef.current = ttsState;
+    }, [ttsState]);
+    useEffect(() => {
+      ttsMiniBarVisibleRef.current = ttsMiniBarVisible;
+    }, [ttsMiniBarVisible]);
+    useEffect(() => {
+      ttsVoiceStatusesRef.current = ttsVoiceStatuses;
+    }, [ttsVoiceStatuses]);
+
+    /**
+     * 有效听书时长同步入账：复用应用根共享的 `flushTtsListeningSecondsByBook`，
+     * 按原生上报的真实 bookId 逐书分片写入 `recordActiveReadingTime`（写库失败退回原生书桶），
+     * 彻底消除跨书错账与丢账；只读查阅模式不触发。
+     */
+    const flushTtsListeningSeconds = useCallback(
+      (_forceForCurrentBook = false): Promise<void> => {
+        if (isPreview) {
+          return Promise.resolve();
+        }
+        return flushTtsListeningSecondsByBook({
+          getDatabase: getMobileDatabase,
+          drainListeningSecondsByBook: drainTtsListeningSecondsByBook,
+          restoreListeningSeconds: restoreTtsListeningSeconds,
+          recordActiveReadingTime,
+          onReward: () => {
+            showPillToast({ message: '今日有效阅读满三分钟', kind: 'score', points: '+2' });
+          },
+        });
+      },
+      [isPreview],
+    );
+
+    useEffect(() => {
+      flushTtsListeningSecondsRef.current = flushTtsListeningSeconds;
+    }, [flushTtsListeningSeconds]);
+
+    const refreshVoiceStatuses = useCallback((): Promise<void> => {
+      return getVoiceStatuses().then((statuses) => {
+        if (mountedRef.current) {
+          setTtsVoiceStatuses(statuses);
+        }
+      });
+    }, []);
+
+    const applyDownloadState = useCallback(
+      (voiceId: TtsVoiceId, patch: Partial<TtsVoiceDownloadState>): void => {
+        setTtsDownloads((previous) => ({
+          ...previous,
+          [voiceId]: { ...previous[voiceId], ...patch },
+        }));
+      },
+      [],
+    );
+
+    // 手动切章 / 从头重读：同步脱离态、跟随意图与残留高亮 / 跟随状态。
+    syncTtsChapterDetachRef.current = (targetChapterIndex: number): void => {
+      ttsJumpOpSeqRef.current += 1;
+      if (
+        ttsPendingAttachChapterRef.current !== null &&
+        ttsPendingAttachChapterRef.current !== targetChapterIndex
+      ) {
+        // 切听在途用户又翻去别的章：立即作废待确认跟随目标，防止迟到的确认事件拉回。
+        ttsPendingAttachChapterRef.current = null;
+      }
+      if (!isActiveTtsState(ttsStateRef.current) || ttsBookIdRef.current !== session.bookId) {
+        return;
+      }
+      const nextDetached = ttsSessionChapterIndexRef.current !== targetChapterIndex;
+      const boundSessionId =
+        ttsStateRef.current === 'loading' ? null : ttsActiveSessionIdRef.current;
+      ttsManualChapterDetachedRef.current = nextDetached;
+      setTtsManualDetached(nextDetached);
+      if (nextDetached) {
+        markTtsFollowDetached(session.bookId, boundSessionId);
+        ttsHighlightRef.current = null;
+        setTtsHighlight(null);
+        setTtsFollowVisible(false);
+        if (scrollFollowTimerRef.current !== null) {
+          clearTimeout(scrollFollowTimerRef.current);
+          scrollFollowTimerRef.current = null;
+        }
+        scrollFollowRef.current = resumeTtsScrollFollow();
+        ttsLastPagedNavKeyRef.current = '';
+        ttsLastScrollParagraphRef.current = null;
+        ttsLastSaveKeyRef.current = '';
+        return;
+      }
+      markTtsFollowAttached(session.bookId, boundSessionId);
+    };
+
+    /** 以当前阅读位置（章 / 段 / 段内偏移）启动本章朗读；跨章续播可覆盖章槽并携带来源会话号。 */
+    const startTtsForCurrentChapter = useCallback(async (
+      options?: {
+        readonly isChapterContinuation?: boolean;
+        readonly chapterSlotOverride?: number;
+        readonly expectedPlaybackSessionId?: number;
+        readonly expectedSourceChapterIndex?: number;
+        readonly keepDetached?: boolean;
+      },
+    ): Promise<boolean> => {
+      if (isPreview) {
+        return false;
+      }
+      const isContinuation = options?.isChapterContinuation === true;
+      const slot = clampChapterIndex(
+        options?.chapterSlotOverride !== undefined ? options.chapterSlotOverride : chapterSlotRef.current,
+        chapters.length,
+      );
+      const chapter = chapters[slot];
+      if (chapter === undefined) {
+        return false;
+      }
+      const paragraphs = buildTtsChapterParagraphs(chapter.title, chapter.paragraphs);
+      if (paragraphs.length === 0) {
+        if (!isContinuation) {
+          showPillToast({ message: '这一章还没有可朗读的正文', kind: 'poke' });
+        }
+        return false;
+      }
+      const start = resolveTtsStartPosition({
+        paragraphs,
+        currentParagraphIndex: isContinuation ? 0 : paragraphIndexRef.current,
+        currentLocalCharOffset: isContinuation ? 0 : localCharOffsetRef.current,
+      });
+      if (start === null) {
+        return false;
+      }
+      const sleepMode = ttsSleepTimerRef.current;
+      const payload: TtsPlaybackPayload = {
+        bookId: session.bookId,
+        bookTitle: session.title,
+        chapterIndex: chapter.chapterIndex,
+        chapterSlot: slot,
+        chapterTitle: chapter.title,
+        paragraphs,
+        startParagraphIndex: start.startParagraphIndex,
+        startUtf16Offset: start.startUtf16Offset,
+        voiceId: ttsVoiceIdRef.current,
+        speed: ttsSpeedRef.current,
+        sleepTimerMode: sleepMode,
+        sleepTimerMinutes: resolveTtsSleepTimerMinutes(sleepMode),
+        isChapterContinuation: isContinuation,
+        ...(typeof options?.expectedPlaybackSessionId === 'number'
+          ? { expectedPlaybackSessionId: options.expectedPlaybackSessionId }
+          : {}),
+        ...(typeof options?.expectedSourceChapterIndex === 'number'
+          ? { expectedSourceChapterIndex: options.expectedSourceChapterIndex }
+          : {}),
+      };
+      // 乐观态切换必须发生在 startPlayback 之前：原生会在 Promise resolve 前
+      // 依次派发 loading / playing 事件，绝不能在其后把已进入的 playing 覆盖回 loading。
+      const prevBookId = ttsBookIdRef.current;
+      const prevVisible = ttsMiniBarVisibleRef.current;
+      const prevState = ttsStateRef.current;
+      const prevSessionChapterIndex = ttsSessionChapterIndexRef.current;
+      const prevActiveSessionId = ttsActiveSessionIdRef.current;
+      const stateSeqAtStart = ttsStateEventSeqRef.current;
+      const errorSeqAtStart = ttsErrorEventSeqRef.current;
+      const pendingAttach = !isContinuation && options?.keepDetached !== true;
+      let startOpSeq = 0;
+      if (pendingAttach) {
+        startOpSeq = (ttsStartOpSeqRef.current += 1);
+        ttsJumpOpSeqRef.current += 1;
+        // 三阶段切听：确认新会话前绝不提前解除脱离标记与跟随意图（启动失败仍完整保留原脱离保护）。
+        ttsPendingAttachChapterRef.current = chapter.chapterIndex;
+        if (prevBookId === session.bookId && isActiveTtsState(prevState)) {
+          // 本书正在切听另一章 / 新起点：屏蔽旧会话在途 60ms 进度与旧活跃态事件。
+          ttsSwitchingFromSessionRef.current = prevActiveSessionId ?? 0;
+        } else {
+          ttsSwitchingFromSessionRef.current = null;
+          if (scrollFollowTimerRef.current !== null) {
+            clearTimeout(scrollFollowTimerRef.current);
+            scrollFollowTimerRef.current = null;
+          }
+          scrollFollowRef.current = resumeTtsScrollFollow();
+          ttsHighlightRef.current = null;
+          setTtsHighlight(null);
+          setTtsFollowVisible(false);
+          ttsLastPagedNavKeyRef.current = '';
+          ttsLastScrollParagraphRef.current = null;
+          ttsLastSaveKeyRef.current = '';
+        }
+      }
+      ttsBookIdRef.current = session.bookId;
+      ttsMiniBarVisibleRef.current = true;
+      setTtsMiniBarVisible(true);
+      ttsSessionChapterIndexRef.current = chapter.chapterIndex;
+      setTtsSessionChapterIndex(chapter.chapterIndex);
+      if (prevState !== 'playing') {
+        ttsStateRef.current = 'loading';
+        setTtsState('loading');
+      }
+      const ok = await startPlayback(payload);
+      if (!ok) {
+        if (pendingAttach && startOpSeq === ttsStartOpSeqRef.current) {
+          // 启动失败：撤销在途切听标记，原有的脱离标记与跟随意图自始至终未被破坏。
+          ttsSwitchingFromSessionRef.current = null;
+          ttsPendingAttachChapterRef.current = null;
+        }
+        if (ttsStateEventSeqRef.current === stateSeqAtStart) {
+          ttsBookIdRef.current = prevBookId;
+          ttsMiniBarVisibleRef.current = prevVisible;
+          ttsStateRef.current = prevState;
+          ttsSessionChapterIndexRef.current = prevSessionChapterIndex;
+          if (mountedRef.current) {
+            setTtsMiniBarVisible(prevVisible);
+            setTtsState(prevState);
+            setTtsSessionChapterIndex(prevSessionChapterIndex);
+          }
+        }
+        if (!isContinuation) {
+          // 原生错误回调已给出具体原因时，不再用通用文案覆盖；
+          // 跨章续播被原生拒绝（定时到期 / 重复事件 / 并发认领）属正常收敛，绝不误报启动失败。
+          if (ttsErrorEventSeqRef.current === errorSeqAtStart) {
+            showPillToast({ message: '离线朗读没能启动，请稍后再试', kind: 'poke' });
+          }
+        }
+        return false;
+      }
+      if (pendingAttach && startOpSeq === ttsStartOpSeqRef.current) {
+        ttsSwitchingFromSessionRef.current = null;
+        if (
+          ttsPendingAttachChapterRef.current === chapter.chapterIndex &&
+          chapterSlotRef.current === slot
+        ) {
+          // 新会话已确认且用户等待期间未再次手动切走：正式提交解除脱离。
+          ttsPendingAttachChapterRef.current = null;
+          if (scrollFollowTimerRef.current !== null) {
+            clearTimeout(scrollFollowTimerRef.current);
+            scrollFollowTimerRef.current = null;
+          }
+          scrollFollowRef.current = resumeTtsScrollFollow();
+          ttsHighlightRef.current = null;
+          setTtsHighlight(null);
+          setTtsFollowVisible(false);
+          ttsLastPagedNavKeyRef.current = '';
+          ttsLastScrollParagraphRef.current = null;
+          ttsLastSaveKeyRef.current = '';
+          ttsManualChapterDetachedRef.current = false;
+          setTtsManualDetached(false);
+          markTtsFollowAttached(session.bookId, ttsActiveSessionIdRef.current);
+        }
+      }
+      if (
+        isContinuation &&
+        options?.keepDetached === true &&
+        typeof options.expectedPlaybackSessionId === 'number'
+      ) {
+        // 脱离态跨章续播成功：跟随意图（脱离）无缝延续到新会话。
+        inheritTtsFollowIntentSession(session.bookId, options.expectedPlaybackSessionId, null);
+      }
+      if (ttsStateRef.current === 'idle') {
+        ttsStateRef.current = 'loading';
+        setTtsState('loading');
+      }
+      return true;
+    }, [chapters, isPreview, session.bookId, session.title]);
+
+    const handleAudioKeyPress = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      if (!isGlintTtsAvailable()) {
+        showPillToast({ message: '当前版本暂未内置离线语音引擎', kind: 'poke' });
+        return;
+      }
+      if (isActiveTtsState(ttsStateRef.current) && ttsBookIdRef.current === session.bookId) {
+        togglePanel('tts');
+        return;
+      }
+      void startTtsForCurrentChapter();
+    }, [isPreview, session.bookId, startTtsForCurrentChapter, togglePanel]);
+
+    const handleToggleTtsPlayPause = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      const state = ttsStateRef.current;
+      if (state === 'loading') {
+        // 准备中防重入：绝不在启动等待窗口内重复触发 startTtsForCurrentChapter。
+        return;
+      }
+      if (state === 'playing') {
+        void pausePlayback();
+        return;
+      }
+      if (state === 'paused') {
+        void resumePlayback();
+        return;
+      }
+      void startTtsForCurrentChapter();
+    }, [isPreview, startTtsForCurrentChapter]);
+
+    const handleTtsNext = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      void nextTtsSentence();
+    }, [isPreview]);
+
+    const handleTtsPrev = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      void prevTtsSentence();
+    }, [isPreview]);
+
+    const handleSelectSpeed = useCallback(
+      (speed: TtsSpeed): void => {
+        if (isPreview) {
+          return;
+        }
+        const opSeq = (ttsSpeedOpSeqRef.current += 1);
+        const hasActiveSession =
+          isActiveTtsState(ttsStateRef.current) && ttsBookIdRef.current === session.bookId;
+        if (!hasActiveSession) {
+          // 当前无活跃会话：直接提交偏好供下次开播使用。
+          ttsSpeedRef.current = speed;
+          if (mountedRef.current) {
+            setTtsSpeed(speed);
+          }
+          const driver = getMobileDatabase();
+          if (driver !== null) {
+            void setTtsPreferences(driver, { speed }).catch(() => {
+              // 偏好写入失败不阻断当前会话。
+            });
+          }
+          return;
+        }
+        void (async () => {
+          const ok = await setNativeTtsSpeed(speed, ttsActiveSessionIdRef.current);
+          if (opSeq !== ttsSpeedOpSeqRef.current) {
+            // 过期操作结果：只认最新一次点选。
+            return;
+          }
+          if (ok !== true) {
+            // 原生确认失败：保持旧语速不动，温和提示。
+            if (mountedRef.current) {
+              showPillToast({ message: '语速切换没有成功，请稍后再试', kind: 'poke' });
+            }
+            return;
+          }
+          ttsSpeedRef.current = speed;
+          if (mountedRef.current) {
+            setTtsSpeed(speed);
+          }
+          const driver = getMobileDatabase();
+          if (driver !== null) {
+            void setTtsPreferences(driver, { speed }).catch(() => {
+              // 偏好写入失败不阻断当前会话。
+            });
+          }
+        })();
+      },
+      [isPreview, session.bookId],
+    );
+
+    const handleSelectSleepTimer = useCallback(
+      (preset: TtsSleepTimerPreset): void => {
+        if (isPreview) {
+          return;
+        }
+        const opSeq = (ttsSleepOpSeqRef.current += 1);
+        const minutes = resolveTtsSleepTimerMinutes(preset);
+        const hasActiveSession =
+          isActiveTtsState(ttsStateRef.current) && ttsBookIdRef.current === session.bookId;
+        if (!hasActiveSession) {
+          if (preset === 'off') {
+            ttsSleepTimerRef.current = 'off';
+            if (mountedRef.current) {
+              setTtsSleepTimerState('off');
+              setTtsSleepRemainingMs(null);
+            }
+            ttsSleepDeadlineMsRef.current = 0;
+            return;
+          }
+          // 无活跃会话时绝不在界面上造假倒计时。
+          if (mountedRef.current) {
+            showPillToast({ message: '开始听书后可设置定时关闭', kind: 'poke' });
+          }
+          return;
+        }
+        void (async () => {
+          const ok = await setNativeTtsSleepTimer(preset, minutes, ttsActiveSessionIdRef.current);
+          if (opSeq !== ttsSleepOpSeqRef.current) {
+            // 过期操作结果：只认最新一次点选。
+            return;
+          }
+          if (ok !== true) {
+            // 原生确认失败：保持旧定时不动，温和提示。
+            if (mountedRef.current) {
+              showPillToast({ message: '定时关闭没有设置成功，请稍后再试', kind: 'poke' });
+            }
+            return;
+          }
+          ttsSleepTimerRef.current = preset;
+          if (mountedRef.current) {
+            setTtsSleepTimerState(preset);
+          }
+          if (minutes > 0) {
+            const remainingMs = minutes * 60 * 1000;
+            if (mountedRef.current) {
+              setTtsSleepRemainingMs(remainingMs);
+            }
+            ttsSleepDeadlineMsRef.current = Date.now() + remainingMs;
+          } else {
+            if (mountedRef.current) {
+              setTtsSleepRemainingMs(null);
+            }
+            ttsSleepDeadlineMsRef.current = 0;
+          }
+        })();
+      },
+      [isPreview, session.bookId],
+    );
+
+    const handleSelectVoice = useCallback(
+      (voiceId: TtsVoiceId): void => {
+        if (isPreview) {
+          return;
+        }
+        void (async () => {
+          const ok = await setNativeTtsVoice(voiceId);
+          if (ok !== true) {
+            // 原生切换失败：保持原音色，绝不提前改写状态与偏好。
+            if (mountedRef.current) {
+              showPillToast({ message: '切换音色没有成功，请稍后再试', kind: 'poke' });
+            }
+            return;
+          }
+          ttsVoiceIdRef.current = voiceId;
+          if (mountedRef.current) {
+            setTtsVoiceId(voiceId);
+          }
+          const driver = getMobileDatabase();
+          if (driver !== null) {
+            void setTtsPreferences(driver, { voiceId }).catch(() => {
+              // 偏好写入失败不阻断当前会话。
+            });
+          }
+        })();
+      },
+      [isPreview],
+    );
+
+    const handleDownloadVoice = useCallback(
+      (voiceId: TtsVoiceId): void => {
+        if (isPreview) {
+          return;
+        }
+        if (ttsDownloadingVoicesRef.current.has(voiceId)) {
+          return;
+        }
+        ttsDownloadingVoicesRef.current.add(voiceId);
+        applyDownloadState(voiceId, { downloading: true, percent: 0, error: null });
+        void downloadVoice(voiceId)
+          .then((result) => {
+            if (!mountedRef.current) {
+              return;
+            }
+            if (result.success) {
+              applyDownloadState(voiceId, { downloading: false, percent: 100, error: null });
+              void refreshVoiceStatuses();
+              return;
+            }
+            if (result.status === 'cancelled') {
+              applyDownloadState(voiceId, { downloading: false, percent: 0, error: null });
+              return;
+            }
+            applyDownloadState(voiceId, {
+              downloading: false,
+              percent: 0,
+              error: result.error ?? 'download_failed',
+            });
+            showPillToast({ message: '音色下载没有成功，请重试', kind: 'poke' });
+          })
+          .finally(() => {
+            ttsDownloadingVoicesRef.current.delete(voiceId);
+          });
+      },
+      [applyDownloadState, isPreview, refreshVoiceStatuses],
+    );
+
+    const handleCancelVoiceDownload = useCallback(
+      (voiceId: TtsVoiceId): void => {
+        if (isPreview) {
+          return;
+        }
+        void cancelVoiceDownload(voiceId).then(() => {
+          if (!mountedRef.current) {
+            return;
+          }
+          applyDownloadState(voiceId, { downloading: false, percent: 0, error: null });
+        });
+      },
+      [applyDownloadState, isPreview],
+    );
+
+    const handleDeleteVoice = useCallback(
+      (voiceId: TtsVoiceId): void => {
+        if (isPreview) {
+          return;
+        }
+        const activeBeforeDelete = ttsVoiceIdRef.current;
+        void deleteVoice(voiceId).then((result) => {
+          if (!result.deleted) {
+            if (mountedRef.current) {
+              void refreshVoiceStatuses();
+              showPillToast({
+                message:
+                  typeof result.error === 'string' && result.error.length > 0
+                    ? result.error
+                    : '这个音色没能删除，请稍后再试',
+                kind: 'poke',
+              });
+            }
+            return;
+          }
+          const fallback = resolveVoiceDeletionFallback(activeBeforeDelete, voiceId);
+          if (
+            result.fallbackVoiceId === 'suqing' ||
+            fallback !== activeBeforeDelete
+          ) {
+            // 不依赖事件到达顺序：无条件同步为默认音色并落库；
+            // 偏好写回必须在 mountedRef 检查之前完成，删除后立即退出阅读器也不漏写。
+            ttsVoiceIdRef.current = 'suqing';
+            const driver = getMobileDatabase();
+            if (driver !== null) {
+              void setTtsPreferences(driver, { voiceId: 'suqing' }).catch(() => {
+                // 偏好写入失败不阻断当前会话。
+              });
+            }
+            if (mountedRef.current) {
+              setTtsVoiceId('suqing');
+              const deletedName = resolveVoiceSpec(voiceId).name;
+              showPillToast({
+                message: `已删除${deletedName}，已切回苏晴`,
+                kind: 'poke',
+              });
+            }
+          }
+          if (!mountedRef.current) {
+            return;
+          }
+          void refreshVoiceStatuses();
+        });
+      },
+      [isPreview, refreshVoiceStatuses],
+    );
+
+    const handleVoiceRowPress = useCallback(
+      (voiceId: TtsVoiceId): void => {
+        if (isPreview) {
+          return;
+        }
+        const spec = resolveVoiceSpec(voiceId);
+        const status = ttsVoiceStatusesRef.current.find((item) => item.voiceId === voiceId);
+        if (ttsDownloadingVoicesRef.current.has(voiceId) || status?.downloading === true) {
+          return;
+        }
+        const installed = spec.isBundled ? true : status?.installed === true;
+        if (!installed) {
+          handleDownloadVoice(voiceId);
+          return;
+        }
+        handleSelectVoice(voiceId);
+      },
+      [handleDownloadVoice, handleSelectVoice, isPreview],
+    );
+
+    /** 显式退出听书：先停播确认，再排空时长，最后彻底收起 UI。 */
+    const handleExitTts = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      void (async () => {
+        const stopped = await stopPlayback();
+        if (!stopped) {
+          const snap = await getTtsPlaybackSnapshot();
+          if (
+            snap !== null &&
+            snap.bookId === session.bookId &&
+            isActiveTtsState(snap.state)
+          ) {
+            // 原生仍在活跃播放本书：绝不让 UI 假退而原生继续出声。
+            if (mountedRef.current) {
+              showPillToast({ message: '退出听书没有成功，请稍后再试', kind: 'poke' });
+            }
+            return;
+          }
+        }
+        await flushTtsListeningSeconds(true);
+        clearTtsFollowIntent(session.bookId);
+        if (scrollFollowTimerRef.current !== null) {
+          clearTimeout(scrollFollowTimerRef.current);
+          scrollFollowTimerRef.current = null;
+        }
+        scrollFollowRef.current = resumeTtsScrollFollow();
+        ttsLastPagedNavKeyRef.current = '';
+        ttsLastScrollParagraphRef.current = null;
+        ttsLastSaveKeyRef.current = '';
+        ttsBookIdRef.current = null;
+        ttsHighlightRef.current = null;
+        ttsStateRef.current = 'idle';
+        ttsMiniBarVisibleRef.current = false;
+        ttsActiveSessionIdRef.current = null;
+        ttsSessionChapterIndexRef.current = null;
+        ttsManualChapterDetachedRef.current = false;
+        ttsSwitchingFromSessionRef.current = null;
+        ttsPendingAttachChapterRef.current = null;
+        ttsJumpOpSeqRef.current += 1;
+        ttsSleepTimerRef.current = 'off';
+        ttsSleepDeadlineMsRef.current = 0;
+        if (mountedRef.current) {
+          setTtsState('idle');
+          setTtsMiniBarVisible(false);
+          setTtsHighlight(null);
+          setTtsFollowVisible(false);
+          setTtsSessionChapterIndex(null);
+          setTtsManualDetached(false);
+          setTtsSleepTimerState('off');
+          setTtsSleepRemainingMs(null);
+          if (panelRef.current === 'tts') {
+            updatePanel('none');
+          }
+        }
+      })();
+    }, [flushTtsListeningSeconds, isPreview, session.bookId, updatePanel]);
+
+    /** 滚动模式浮标：恢复自动跟随并滚回当前朗读段。 */
+    const handleResumeScrollFollow = useCallback((): void => {
+      if (scrollFollowTimerRef.current !== null) {
+        clearTimeout(scrollFollowTimerRef.current);
+        scrollFollowTimerRef.current = null;
+      }
+      scrollFollowRef.current = resumeTtsScrollFollow();
+      setTtsFollowVisible(false);
+      const targetParagraph = ttsHighlightRef.current?.paragraphIndex ?? paragraphIndexRef.current;
+      const targetSlot = resolveTtsScrollTargetSlot(paragraphItemsRef.current, targetParagraph);
+      if (targetSlot !== null) {
+        try {
+          listRef.current?.scrollToIndex({ index: targetSlot, animated: true, viewPosition: 0.25 });
+        } catch {
+          // 未测量项由 onScrollToIndexFailed 兜底。
+        }
+      }
+    }, []);
+
+    // 挂载：读取听书偏好 / 音色安装态 / 播放快照（仅非查阅模式）。
+    useEffect(() => {
+      if (isPreview || ttsMountLoadedRef.current) {
+        return undefined;
+      }
+      ttsMountLoadedRef.current = true;
+      let cancelled = false;
+      // 本本书存在活跃播放会话时，原生快照是权威来源，旧偏好不得覆盖会话态。
+      let restoredActiveSnapshot = false;
+      // 挂载自愈已把失效偏好改回默认音色：旧偏好读取结果不得再覆盖回去。
+      let autoHealedVoice = false;
+      // 挂载自愈：当前无活跃会话、偏好指向已失效 / 被删除的非默认音色时，自动回退默认音色并持久化。
+      const healInvalidVoicePreference = (
+        candidate: string,
+        statuses: readonly TtsVoiceStatus[],
+      ): void => {
+        if (
+          candidate === 'suqing' ||
+          statuses.length === 0 ||
+          isActiveTtsState(ttsStateRef.current)
+        ) {
+          return;
+        }
+        const wantedStatus = statuses.find((item) => item.voiceId === candidate);
+        if (wantedStatus?.installed === true) {
+          return;
+        }
+        autoHealedVoice = true;
+        ttsVoiceIdRef.current = 'suqing';
+        setTtsVoiceId('suqing');
+        const voiceDriver = getMobileDatabase();
+        if (voiceDriver !== null) {
+          void setTtsPreferences(voiceDriver, { voiceId: 'suqing' }).catch(() => {
+            // 偏好写入失败不阻断当前会话。
+          });
+        }
+      };
+      const driver = getMobileDatabase();
+      if (driver !== null) {
+        void getTtsPreferences(driver)
+          .then((preferences) => {
+            if (cancelled || !mountedRef.current || restoredActiveSnapshot || autoHealedVoice) {
+              return;
+            }
+            // 睡眠定时是纯会话态：新开页面无活跃原生会话时默认 'off'，绝不从历史偏好恢复。
+            ttsVoiceIdRef.current = preferences.voiceId;
+            ttsSpeedRef.current = preferences.speed;
+            setTtsVoiceId(preferences.voiceId);
+            setTtsSpeed(preferences.speed);
+            // 若音色状态先于偏好返回，也在这里补做一次失效偏好自愈（双序兜底）。
+            healInvalidVoicePreference(preferences.voiceId, ttsVoiceStatusesRef.current);
+          })
+          .catch(() => {
+            // 偏好读取失败沿用默认值。
+          });
+      }
+      void getVoiceStatuses().then((statuses) => {
+        if (cancelled || !mountedRef.current) {
+          return;
+        }
+        ttsVoiceStatusesRef.current = statuses;
+        setTtsVoiceStatuses(statuses);
+        healInvalidVoicePreference(ttsVoiceIdRef.current, statuses);
+      });
+      void getTtsPlaybackSnapshot().then((snapshot) => {
+        if (cancelled || !mountedRef.current) {
+          return;
+        }
+        if (
+          snapshot !== null &&
+          typeof snapshot.playbackSessionId === 'number' &&
+          ttsActiveSessionIdRef.current !== null &&
+          snapshot.playbackSessionId < ttsActiveSessionIdRef.current
+        ) {
+          // 等待快照期间已收到更新会话事件：丢弃过期快照，绝不覆写新会话状态。
+          return;
+        }
+        const restored = shouldRestoreFromTtsSnapshot({
+          snapshot,
+          bookId: session.bookId,
+          chapters: chapters.map((item) => ({
+            chapterIndex: item.chapterIndex,
+            paragraphCount: item.paragraphCount,
+          })),
+        });
+        if (restored === null || snapshot === null || !restored.isActiveSession) {
+          return;
+        }
+        restoredActiveSnapshot = true;
+        ttsBookIdRef.current = session.bookId;
+        ttsMiniBarVisibleRef.current = true;
+        setTtsMiniBarVisible(true);
+        ttsStateRef.current = snapshot.state;
+        setTtsState(snapshot.state);
+        if (
+          typeof snapshot.playbackSessionId === 'number' &&
+          Number.isFinite(snapshot.playbackSessionId)
+        ) {
+          ttsActiveSessionIdRef.current = snapshot.playbackSessionId;
+        }
+        if (typeof snapshot.chapterIndex === 'number' && Number.isFinite(snapshot.chapterIndex)) {
+          ttsSessionChapterIndexRef.current = Math.floor(snapshot.chapterIndex);
+          setTtsSessionChapterIndex(Math.floor(snapshot.chapterIndex));
+        }
+        const restoredVoiceId = normalizeTtsVoiceId(snapshot.voiceId);
+        ttsVoiceIdRef.current = restoredVoiceId;
+        setTtsVoiceId(restoredVoiceId);
+        const restoredSpeed = normalizeTtsSpeed(snapshot.speed);
+        ttsSpeedRef.current = restoredSpeed;
+        setTtsSpeed(restoredSpeed);
+        const restoredSleepTimer = normalizeTtsSleepTimer(snapshot.sleepTimerMode);
+        ttsSleepTimerRef.current = restoredSleepTimer;
+        setTtsSleepTimerState(restoredSleepTimer);
+        if (typeof snapshot.sleepTimerRemainingMs === 'number') {
+          const restoredRemainingMs =
+            snapshot.sleepTimerRemainingMs > 0 ? snapshot.sleepTimerRemainingMs : null;
+          setTtsSleepRemainingMs(restoredRemainingMs);
+          ttsSleepDeadlineMsRef.current =
+            restoredRemainingMs !== null ? Date.now() + restoredRemainingMs : 0;
+        } else {
+          setTtsSleepRemainingMs(null);
+          ttsSleepDeadlineMsRef.current = 0;
+        }
+        const detachedByIntent = isTtsFollowDetachedForBook(
+          session.bookId,
+          snapshot.playbackSessionId,
+        );
+        ttsManualChapterDetachedRef.current = detachedByIntent;
+        setTtsManualDetached(detachedByIntent);
+        if (detachedByIntent) {
+          // 用户主动脱离跟随：只恢复播控状态，绝不移动阅读位置、不覆写进度。
+          ttsHighlightRef.current = null;
+          setTtsHighlight(null);
+          setTtsFollowVisible(false);
+          return;
+        }
+        const restoredHighlight: TtsActiveHighlight = {
+          paragraphIndex: restored.paragraphIndex,
+          utf16Start: snapshot.sentenceUtf16Start,
+          utf16End: snapshot.sentenceUtf16End,
+        };
+        ttsHighlightRef.current = restoredHighlight;
+        setTtsHighlight(restoredHighlight);
+        const restoredChapter = chapters[restored.chapterSlot];
+        chapterSlotRef.current = restored.chapterSlot;
+        paragraphIndexRef.current = restored.paragraphIndex;
+        localCharOffsetRef.current = restored.localCharOffset;
+        localAnchorContentHashRef.current = restoredChapter?.contentHash ?? null;
+        chapterRef.current = {
+          paragraphCount: restoredChapter?.paragraphCount ?? 0,
+          isLast: restored.chapterSlot >= chapters.length - 1,
+        };
+        setChapterSlot(restored.chapterSlot);
+        setParagraphIndex(restored.paragraphIndex);
+        if (isPagedTurnMode(effectiveTurnMode)) {
+          navigationTokenRef.current += 1;
+          setPagedNavigation({
+            token: navigationTokenRef.current,
+            chapterSlot: restored.chapterSlot,
+            paragraphIndex: restored.paragraphIndex,
+            localCharOffset: restored.localCharOffset,
+            anchorContentHash: restoredChapter?.contentHash ?? null,
+          });
+        } else {
+          restoreTargetRef.current = 0;
+          restoredRef.current = true;
+          requestAnimationFrame(() => {
+            if (!mountedRef.current) {
+              return;
+            }
+            const targetSlot = resolveTtsScrollTargetSlot(
+              paragraphItemsRef.current,
+              restored.paragraphIndex,
+            );
+            if (targetSlot !== null) {
+              try {
+                listRef.current?.scrollToIndex({
+                  index: targetSlot,
+                  animated: false,
+                  viewPosition: 0,
+                });
+              } catch {
+                // 未测量项由 onScrollToIndexFailed 兜底。
+              }
+            }
+          });
+        }
+        void queueProgressSave();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [chapters, effectiveTurnMode, isPreview, queueProgressSave, session.bookId]);
+
+    // 原生事件订阅（仅非查阅模式；卸载时全部释放）。
+    useEffect(() => {
+      if (isPreview) {
+        return undefined;
+      }
+      const subscriptions: TtsEventSubscription[] = [];
+
+      subscriptions.push(
+        addTtsStateChangedListener((event) => {
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId) &&
+            ttsActiveSessionIdRef.current !== null &&
+            event.playbackSessionId < ttsActiveSessionIdRef.current
+          ) {
+            // 过期会话的状态事件：直接丢弃，绝不倒退状态与进度。
+            return;
+          }
+          if (
+            ttsSwitchingFromSessionRef.current !== null &&
+            isActiveTtsState(event.state) &&
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId) &&
+            event.playbackSessionId <= ttsSwitchingFromSessionRef.current
+          ) {
+            // 主动切听在途：旧会话残余活跃状态绝不覆盖乐观章名与状态。
+            return;
+          }
+          ttsStateEventSeqRef.current += 1;
+          const isOtherBook =
+            typeof event.bookId === 'string' &&
+            event.bookId.length > 0 &&
+            event.bookId !== session.bookId;
+          if (isOtherBook) {
+            if (isActiveTtsState(event.state)) {
+              // 另一本书接管播放：本阅读器听书态复位为非活跃，但绝不覆盖本书音色与语速偏好。
+              ttsBookIdRef.current = event.bookId;
+              ttsStateRef.current = 'idle';
+              setTtsState('idle');
+              ttsHighlightRef.current = null;
+              setTtsHighlight(null);
+              setTtsFollowVisible(false);
+              ttsMiniBarVisibleRef.current = false;
+              setTtsMiniBarVisible(false);
+              ttsManualChapterDetachedRef.current = false;
+              setTtsManualDetached(false);
+              ttsSessionChapterIndexRef.current = null;
+              setTtsSessionChapterIndex(null);
+              ttsSleepTimerRef.current = 'off';
+              setTtsSleepTimerState('off');
+              setTtsSleepRemainingMs(null);
+              ttsSleepDeadlineMsRef.current = 0;
+            } else if (ttsBookIdRef.current === event.bookId) {
+              // 另一本书停播 / 出错 / 归零：只清理归属，绝不污染本书 UI。
+              ttsBookIdRef.current = null;
+            }
+            return;
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId) &&
+            (ttsSwitchingFromSessionRef.current === null ||
+              event.playbackSessionId > ttsSwitchingFromSessionRef.current) &&
+            isActiveTtsState(event.state)
+          ) {
+            ttsSwitchingFromSessionRef.current = null;
+            const confirmedStartState = event.state === 'playing' || event.state === 'paused';
+            if (
+              confirmedStartState &&
+              ttsPendingAttachChapterRef.current !== null &&
+              typeof event.chapterIndex === 'number' &&
+              Math.floor(event.chapterIndex) === ttsPendingAttachChapterRef.current &&
+              chapters[chapterSlotRef.current]?.chapterIndex === ttsPendingAttachChapterRef.current
+            ) {
+              // 新会话确认到达（原生已完成启动并进入 playing/paused，绝非准备态 loading）且用户仍在目标章：正式提交解除脱离。
+              ttsPendingAttachChapterRef.current = null;
+              if (scrollFollowTimerRef.current !== null) {
+                clearTimeout(scrollFollowTimerRef.current);
+                scrollFollowTimerRef.current = null;
+              }
+              scrollFollowRef.current = resumeTtsScrollFollow();
+              ttsHighlightRef.current = null;
+              setTtsHighlight(null);
+              setTtsFollowVisible(false);
+              ttsLastPagedNavKeyRef.current = '';
+              ttsLastScrollParagraphRef.current = null;
+              ttsLastSaveKeyRef.current = '';
+              ttsManualChapterDetachedRef.current = false;
+              setTtsManualDetached(false);
+              markTtsFollowAttached(session.bookId, event.playbackSessionId);
+            }
+          }
+          ttsStateRef.current = event.state;
+          setTtsState(event.state);
+          if (event.state === 'error') {
+            ttsHighlightRef.current = null;
+            setTtsHighlight(null);
+            setTtsFollowVisible(false);
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId)
+          ) {
+            ttsActiveSessionIdRef.current = event.playbackSessionId;
+          }
+          if (typeof event.chapterIndex === 'number' && Number.isFinite(event.chapterIndex)) {
+            const nextChapterIdx = Math.floor(event.chapterIndex);
+            ttsSessionChapterIndexRef.current = nextChapterIdx;
+            setTtsSessionChapterIndex((previous) =>
+              previous === nextChapterIdx ? previous : nextChapterIdx,
+            );
+          }
+          if (event.voiceId !== null && event.voiceId !== undefined) {
+            const normalizedVoice = normalizeTtsVoiceId(event.voiceId);
+            ttsVoiceIdRef.current = normalizedVoice;
+            setTtsVoiceId(normalizedVoice);
+          }
+          if (typeof event.speed === 'number') {
+            const normalizedSpeed = normalizeTtsSpeed(event.speed);
+            ttsSpeedRef.current = normalizedSpeed;
+            setTtsSpeed(normalizedSpeed);
+          }
+          if (event.sleepTimerMode !== null && event.sleepTimerMode !== undefined) {
+            const normalizedSleepTimer = normalizeTtsSleepTimer(event.sleepTimerMode);
+            ttsSleepTimerRef.current = normalizedSleepTimer;
+            setTtsSleepTimerState(normalizedSleepTimer);
+          }
+          if (typeof event.sleepTimerRemainingMs === 'number') {
+            const remainingMs =
+              event.sleepTimerRemainingMs > 0 ? event.sleepTimerRemainingMs : null;
+            setTtsSleepRemainingMs(remainingMs);
+            ttsSleepDeadlineMsRef.current = remainingMs !== null ? Date.now() + remainingMs : 0;
+          }
+          if (typeof event.bookId === 'string' && event.bookId.length > 0) {
+            ttsBookIdRef.current = event.bookId;
+          }
+          if (event.state === 'stopped' || event.state === 'idle') {
+            ttsSwitchingFromSessionRef.current = null;
+            ttsPendingAttachChapterRef.current = null;
+            ttsJumpOpSeqRef.current += 1;
+            const wasThisBook =
+              ttsBookIdRef.current === session.bookId || event.bookId === session.bookId;
+            ttsHighlightRef.current = null;
+            setTtsHighlight(null);
+            setTtsFollowVisible(false);
+            ttsMiniBarVisibleRef.current = false;
+            setTtsMiniBarVisible(false);
+            ttsSessionChapterIndexRef.current = null;
+            setTtsSessionChapterIndex(null);
+            ttsManualChapterDetachedRef.current = false;
+            setTtsManualDetached(false);
+            ttsSleepTimerRef.current = 'off';
+            setTtsSleepTimerState('off');
+            if (scrollFollowTimerRef.current !== null) {
+              clearTimeout(scrollFollowTimerRef.current);
+              scrollFollowTimerRef.current = null;
+            }
+            scrollFollowRef.current = resumeTtsScrollFollow();
+            ttsLastPagedNavKeyRef.current = '';
+            ttsLastScrollParagraphRef.current = null;
+            ttsLastSaveKeyRef.current = '';
+            if (wasThisBook) {
+              ttsBookIdRef.current = null;
+              setTtsSleepRemainingMs(null);
+              ttsSleepDeadlineMsRef.current = 0;
+              void flushTtsListeningSeconds(true);
+              clearTtsFollowIntent(session.bookId);
+            } else if (ttsBookIdRef.current === null) {
+              setTtsSleepRemainingMs(null);
+              ttsSleepDeadlineMsRef.current = 0;
+            }
+            return;
+          }
+          if (event.bookId === session.bookId) {
+            ttsMiniBarVisibleRef.current = true;
+            setTtsMiniBarVisible(true);
+            if (event.state === 'paused') {
+              void flushTtsListeningSeconds();
+            }
+            return;
+          }
+        }),
+      );
+
+      subscriptions.push(
+        addTtsProgressListener((event) => {
+          if (event.bookId !== session.bookId) {
+            return;
+          }
+          if (
+            ttsSwitchingFromSessionRef.current !== null &&
+            (typeof event.playbackSessionId !== 'number' ||
+              !Number.isFinite(event.playbackSessionId) ||
+              event.playbackSessionId <= ttsSwitchingFromSessionRef.current)
+          ) {
+            // 主动切听在途：拒绝旧会话残余进度更新章名、回拉页面或覆盖进度。
+            return;
+          }
+          if (ttsSwitchingFromSessionRef.current !== null) {
+            // 已收到新会话进度：解除切听屏蔽。
+            ttsSwitchingFromSessionRef.current = null;
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            ttsActiveSessionIdRef.current !== null &&
+            event.playbackSessionId < ttsActiveSessionIdRef.current
+          ) {
+            // 过期会话事件：直接丢弃，绝不倒退进度。
+            return;
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId) &&
+            ttsActiveSessionIdRef.current !== event.playbackSessionId
+          ) {
+            ttsActiveSessionIdRef.current = event.playbackSessionId;
+          }
+          ttsSessionChapterIndexRef.current = event.chapterIndex;
+          setTtsSessionChapterIndex((previous) =>
+            previous === event.chapterIndex ? previous : event.chapterIndex,
+          );
+          if (ttsManualChapterDetachedRef.current) {
+            // 手动脱离态硬守卫：哪怕后台推进到当前停留的章，也绝不静默拉回或覆写进度。
+            return;
+          }
+          const highlight: TtsActiveHighlight = {
+            paragraphIndex: event.paragraphIndex,
+            utf16Start: event.sentenceUtf16Start,
+            utf16End: event.sentenceUtf16End,
+          };
+          ttsHighlightRef.current = highlight;
+          setTtsHighlight(highlight);
+          const pagedMode = isPagedTurnMode(effectiveTurnMode);
+          if (!pagedMode && isTtsScrollFollowPaused(scrollFollowRef.current, Date.now())) {
+            // 滚动模式 6 秒防劫持暂停窗口内：仅更新高亮，不覆写段落位置、不触发落库。
+            return;
+          }
+          const slot = resolveChapterSlotIndex(chapters, event.chapterIndex);
+          const chapter = chapters[slot];
+          if (chapter === undefined) {
+            return;
+          }
+          chapterSlotRef.current = slot;
+          paragraphIndexRef.current = event.paragraphIndex;
+          localCharOffsetRef.current = event.sentenceUtf16Start;
+          localAnchorContentHashRef.current = chapter.contentHash;
+          chapterRef.current = {
+            paragraphCount: chapter.paragraphCount,
+            isLast: slot >= chapters.length - 1,
+          };
+          setChapterSlot((previous) => (previous === slot ? previous : slot));
+          setParagraphIndex((previous) =>
+            previous === event.paragraphIndex ? previous : event.paragraphIndex,
+          );
+          const saveKey = `${slot}:${event.paragraphIndex}:${event.sentenceIndex}`;
+          if (ttsLastSaveKeyRef.current !== saveKey) {
+            ttsLastSaveKeyRef.current = saveKey;
+            void queueProgressSave();
+          }
+          if (pagedMode) {
+            // 分页自动翻页用词级发声位置，保证跨页长句读到后半句也能自动翻页；
+            // 高亮仍保持整句 [sentenceUtf16Start, sentenceUtf16End) 区间。
+            const navOffset =
+              typeof event.wordUtf16Start === 'number' && Number.isFinite(event.wordUtf16Start)
+                ? event.wordUtf16Start
+                : event.sentenceUtf16Start;
+            const target = {
+              chapterSlot: slot,
+              paragraphIndex: event.paragraphIndex,
+              utf16Start: navOffset,
+            };
+            const pagedNavKey = `${slot}:${event.paragraphIndex}:${navOffset}`;
+            if (
+              !isTargetInPagedRange(pagedPageInfoRef.current, target) &&
+              ttsLastPagedNavKeyRef.current !== pagedNavKey
+            ) {
+              ttsLastPagedNavKeyRef.current = pagedNavKey;
+              navigationTokenRef.current += 1;
+              setPagedNavigation({
+                token: navigationTokenRef.current,
+                chapterSlot: slot,
+                paragraphIndex: event.paragraphIndex,
+                localCharOffset: navOffset,
+                anchorContentHash: chapter.contentHash,
+              });
+            }
+            return;
+          }
+          if (ttsLastScrollParagraphRef.current !== event.paragraphIndex) {
+            ttsLastScrollParagraphRef.current = event.paragraphIndex;
+            const targetSlot = resolveTtsScrollTargetSlot(
+              paragraphItemsRef.current,
+              event.paragraphIndex,
+            );
+            if (targetSlot !== null) {
+              try {
+                listRef.current?.scrollToIndex({
+                  index: targetSlot,
+                  animated: true,
+                  viewPosition: 0.25,
+                });
+              } catch {
+                // 未测量项由 onScrollToIndexFailed 兜底。
+              }
+            }
+          }
+        }),
+      );
+
+      subscriptions.push(
+        addTtsChapterCompletedListener((event) => {
+          if (event.bookId !== session.bookId) {
+            return;
+          }
+          if (closedRef.current) {
+            // 阅读器正在退出：章尾续播完全让给应用根 useBackgroundTts。
+            return;
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            ttsActiveSessionIdRef.current !== null &&
+            event.playbackSessionId < ttsActiveSessionIdRef.current
+          ) {
+            // 过期会话的章尾事件：丢弃，绝不触发续播。
+            return;
+          }
+          void flushTtsListeningSeconds();
+          const completedSlot = resolveChapterSlotIndex(chapters, event.chapterIndex);
+          if (chapters[completedSlot]?.chapterIndex !== event.chapterIndex) {
+            // 精确章号校验失败（书目已变更 / 稀疏章号不匹配）：绝不跳错章。
+            return;
+          }
+          const nextSlot = resolveNextChapterSlotForTts(
+            completedSlot,
+            chapters.length,
+            event.stoppedBySleepTimer,
+          );
+          if (nextSlot === null) {
+            ttsHighlightRef.current = null;
+            setTtsHighlight(null);
+            setTtsFollowVisible(false);
+            if (!event.stoppedBySleepTimer) {
+              // 定时停止由 sleepTimerFinished 事件作为唯一提示源，绝不重复弹 Toast。
+              showPillToast({ message: '全书已朗读完毕', kind: 'poke' });
+              if (ttsBookIdRef.current === session.bookId) {
+                if (
+                  ttsBookIdRef.current === session.bookId &&
+                  typeof event.playbackSessionId === 'number' &&
+                  Number.isFinite(event.playbackSessionId) &&
+                  event.playbackSessionId > 0
+                ) {
+                  // 末章自然播完：按会话号 + 章号 + 宽限态条件收尾，绝不误停并发刚启动的新会话。
+                  void stopTtsIfChapterEndGrace(event.playbackSessionId, event.chapterIndex);
+                }
+              }
+            }
+            return;
+          }
+          const nextChapter = chapters[nextSlot];
+          if (nextChapter === undefined) {
+            return;
+          }
+          // 用户手动切到别的章 / 滚动防劫持暂停窗口内：续播照常后台进行，但绝不切页、不写进度、不解除脱离态。
+          const keepUserView =
+            ttsManualChapterDetachedRef.current ||
+            (!isPagedTurnMode(effectiveTurnMode) &&
+              isTtsScrollFollowPaused(scrollFollowRef.current, Date.now()));
+          void (async () => {
+            // 先原子续播（携带来源会话号与来源章号），原生确认成功后才切页 / 写进度；
+            // 被拒（定时到期 / 重复章尾事件 / 并发认领失败）时静默返回，不误报启动失败。
+            const started = await startTtsForCurrentChapter({
+              isChapterContinuation: true,
+              chapterSlotOverride: nextSlot,
+              expectedPlaybackSessionId: event.playbackSessionId,
+              expectedSourceChapterIndex: event.chapterIndex,
+              keepDetached: keepUserView,
+            });
+            if (!started) {
+              return;
+            }
+            ttsSessionChapterIndexRef.current = nextChapter.chapterIndex;
+            if (mountedRef.current) {
+              setTtsSessionChapterIndex(nextChapter.chapterIndex);
+            }
+            if (
+              keepUserView ||
+              ttsManualChapterDetachedRef.current ||
+              (!isPagedTurnMode(effectiveTurnMode) &&
+                isTtsScrollFollowPaused(scrollFollowRef.current, Date.now()))
+            ) {
+              if (ttsManualChapterDetachedRef.current) {
+                inheritTtsFollowIntentSession(
+                  session.bookId,
+                  event.playbackSessionId ?? 0,
+                  null,
+                );
+              }
+              return;
+            }
+            clearScrollRestore();
+            chapterSlotRef.current = nextSlot;
+            paragraphIndexRef.current = 0;
+            offsetRef.current = 0;
+            restoreTargetRef.current = 0;
+            restoredRef.current = true;
+            reachedEndRef.current = false;
+            localCharOffsetRef.current = 0;
+            localAnchorContentHashRef.current = nextChapter.contentHash;
+            pagedPageInfoRef.current = null;
+            ttsLastPagedNavKeyRef.current = '';
+            ttsLastScrollParagraphRef.current = null;
+            chapterRef.current = {
+              paragraphCount: nextChapter.paragraphCount,
+              isLast: nextSlot >= chapters.length - 1,
+            };
+            void queueProgressSave();
+            if (mountedRef.current && !closedRef.current) {
+              setChapterSlot(nextSlot);
+              setParagraphIndex(0);
+              if (isPagedTurnMode(effectiveTurnMode)) {
+                navigationTokenRef.current += 1;
+                setPagedNavigation({
+                  token: navigationTokenRef.current,
+                  chapterSlot: nextSlot,
+                  paragraphIndex: 0,
+                  localCharOffset: 0,
+                  anchorContentHash: nextChapter.contentHash,
+                });
+              }
+            }
+          })();
+        }),
+      );
+
+      subscriptions.push(
+        addTtsVoiceDownloadProgressListener((event) => {
+          const rawPercent =
+            event.totalBytes > 0
+              ? (event.downloadedBytes / event.totalBytes) * 100
+              : event.progress <= 1
+                ? event.progress * 100
+                : event.progress;
+          const percent = Number.isFinite(rawPercent)
+            ? Math.max(0, Math.min(100, Math.round(rawPercent)))
+            : 0;
+          const status = typeof event.status === 'string' ? event.status.toLowerCase() : '';
+          if (status === 'failed' || status === 'error') {
+            applyDownloadState(event.voiceId, {
+              downloading: false,
+              percent,
+              error: 'download_failed',
+            });
+            void refreshVoiceStatuses();
+            return;
+          }
+          if (status === 'cancelled' || status === 'canceled') {
+            applyDownloadState(event.voiceId, { downloading: false, percent: 0, error: null });
+            void refreshVoiceStatuses();
+            return;
+          }
+          if (
+            status === 'done' ||
+            status === 'installed' ||
+            status === 'success' ||
+            status === 'completed'
+          ) {
+            applyDownloadState(event.voiceId, { downloading: false, percent: 100, error: null });
+            void refreshVoiceStatuses();
+            return;
+          }
+          applyDownloadState(event.voiceId, { downloading: true, percent, error: null });
+        }),
+      );
+
+      subscriptions.push(
+        addTtsSleepTimerFinishedListener((event) => {
+          if (
+            event.bookId !== null &&
+            event.bookId !== undefined &&
+            event.bookId !== session.bookId
+          ) {
+            return;
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId) &&
+            ttsActiveSessionIdRef.current !== null &&
+            event.playbackSessionId < ttsActiveSessionIdRef.current
+          ) {
+            // 过期会话的定时结束事件：直接丢弃，绝不清掉新会话的定时状态。
+            return;
+          }
+          ttsSleepDeadlineMsRef.current = 0;
+          ttsSleepTimerRef.current = 'off';
+          setTtsSleepTimerState('off');
+          setTtsSleepRemainingMs(null);
+          const message =
+            event.mode === 'end_of_chapter' ? '本章已播完，听书已结束' : '定时听书已暂停';
+          showPillToast({ message, kind: 'poke' });
+        }),
+      );
+
+      subscriptions.push(
+        addTtsErrorListener((event) => {
+          if (
+            event.bookId !== null &&
+            event.bookId !== undefined &&
+            event.bookId !== session.bookId
+          ) {
+            return;
+          }
+          if (
+            typeof event.playbackSessionId === 'number' &&
+            Number.isFinite(event.playbackSessionId) &&
+            ttsActiveSessionIdRef.current !== null &&
+            event.playbackSessionId < ttsActiveSessionIdRef.current
+          ) {
+            // 过期会话的错误事件：直接丢弃，绝不把旧会话报错误弹给新会话。
+            return;
+          }
+          ttsErrorEventSeqRef.current += 1;
+          showPillToast({
+            message: event.message.length > 0 ? event.message : '离线朗读遇到一点问题，请重试',
+            kind: 'poke',
+          });
+        }),
+      );
+
+      return () => {
+        for (const subscription of subscriptions) {
+          subscription.remove();
+        }
+      };
+    }, [
+      applyDownloadState,
+      chapters,
+      clearScrollRestore,
+      effectiveTurnMode,
+      flushTtsListeningSeconds,
+      isPreview,
+      queueProgressSave,
+      refreshVoiceStatuses,
+      session.bookId,
+      startTtsForCurrentChapter,
+    ]);
+
+    // 每 15 秒定期排空本本书的收听秒数（避免长时间前台听书攒太多）。
+    useEffect(() => {
+      if (isPreview) {
+        return undefined;
+      }
+      const interval = setInterval(() => {
+        void flushTtsListeningSeconds();
+      }, 15000);
+      return () => {
+        clearInterval(interval);
+      };
+    }, [flushTtsListeningSeconds, isPreview]);
+
+    // 定时关闭剩余时间：每 10 秒按截止时刻刷新，保证面板显示真实倒计时。
+    const ttsSleepCountdownActive =
+      !isPreview && ttsSleepRemainingMs !== null && ttsSleepRemainingMs > 0;
+    useEffect(() => {
+      if (!ttsSleepCountdownActive) {
+        return undefined;
+      }
+      const interval = setInterval(() => {
+        if (ttsSleepDeadlineMsRef.current <= 0) {
+          return;
+        }
+        const remainingMs = Math.max(0, ttsSleepDeadlineMsRef.current - Date.now());
+        setTtsSleepRemainingMs(remainingMs > 0 ? remainingMs : null);
+      }, 10000);
+      return () => {
+        clearInterval(interval);
+      };
+    }, [ttsSleepCountdownActive]);
+
     useEffect(() => {
       const subscription = AppState.addEventListener('change', (next: AppStateStatus) => {
         if (next === 'active') {
           setAppActive(true);
+          void flushTtsListeningSeconds();
           return;
         }
         // 切后台 / 失焦：立刻停止计时并把已攒秒数与阅读进度 flush 落库。
         setAppActive(false);
+        void flushTtsListeningSeconds();
         void flushSeconds();
         void queueProgressSave();
       });
       return () => {
         subscription.remove();
       };
-    }, [flushSeconds, queueProgressSave]);
+    }, [flushSeconds, flushTtsListeningSeconds, queueProgressSave]);
 
     /* ---------------- 卸载清理 ---------------- */
     useEffect(() => {
       mountedRef.current = true;
       return () => {
         mountedRef.current = false;
+        clearReaderExitingForTts(session.bookId);
         cancelAnimation(departingOpacity);
         if (scrollTimerRef.current !== null) {
           clearTimeout(scrollTimerRef.current);
@@ -2647,11 +4224,18 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           clearTimeout(crossfadeTimerRef.current);
           crossfadeTimerRef.current = null;
         }
+        if (scrollFollowTimerRef.current !== null) {
+          clearTimeout(scrollFollowTimerRef.current);
+          scrollFollowTimerRef.current = null;
+        }
         clearScrollRestore();
         // 组件被宿主直接卸载（未走 requestExit）时兜底 flush 一次，绝不丢已攒秒数。
         void flushSecondsRef.current();
+        if (ttsBookIdRef.current === session.bookId) {
+          void flushTtsListeningSecondsRef.current(true);
+        }
       };
-    }, [clearScrollRestore, departingOpacity]);
+    }, [clearScrollRestore, departingOpacity, session.bookId]);
 
     /* ---------------- 越界守卫：章节数据变化时钳制 ---------------- */
     useEffect(() => {
@@ -2678,8 +4262,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     }, [queueProgressSave]);
 
     /* ---------------- 前台秒数 tick（含跨零点自然日分桶） ---------------- */
+    // 本本书正在前台朗读时：前台 1 秒 tick 暂停累加，改由后台原生听书秒数统一入账，
+    // 避免同一秒被前台计时器与听书计时器重复记两次；暂停听书后自动恢复前台 tick。
+    const ttsForegroundPlaying = !isPreview && ttsMiniBarVisible && ttsState === 'playing';
     useEffect(() => {
-      if (mode !== 'reading' || !appActive || paused) {
+      if (mode !== 'reading' || !appActive || paused || ttsForegroundPlaying) {
         return undefined;
       }
       let lastTick = Date.now();
@@ -2728,7 +4315,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       return () => {
         clearInterval(interval);
       };
-    }, [appActive, flushSeconds, mode, paused]);
+    }, [appActive, flushSeconds, mode, paused, ttsForegroundPlaying]);
 
     /* ---------------- 被上层覆盖层遮住：暂停计时并立刻落盘已攒秒数 ---------------- */
     useEffect(() => {
@@ -2745,6 +4332,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         return;
       }
       closedRef.current = true;
+      // 同步登记退出保存屏障：章尾续播等它完成再写新章进度，避免旧章保存晚到倒写。
+      const exitSaveGate: { resolve: (() => void) | null } = { resolve: null };
+      const exitSaveBarrier = new Promise<void>((resolve) => {
+        exitSaveGate.resolve = resolve;
+      });
+      markReaderExitingForTts(session.bookId, exitSaveBarrier);
       // 退出即取消在飞伴读请求（不等待网络），随后再排空进度写入。
       companionAbortRef.current?.abort();
       companionAbortRef.current = null;
@@ -2754,15 +4347,23 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         scrollTimerRef.current = null;
       }
       void (async () => {
-        await flushSeconds();
-        await queueProgressSave();
-        // 等队列里所有写入收尾，绝不丢最后一次滚动偏移。
-        await progressQueueRef.current;
-        if (mountedRef.current) {
-          onClose();
+        try {
+          await flushTtsListeningSeconds();
+          await flushSeconds();
+          await queueProgressSave();
+          // 等队列里所有写入收尾，绝不丢最后一次滚动偏移。
+          await progressQueueRef.current;
+          if (mountedRef.current) {
+            onClose();
+          }
+        } finally {
+          exitSaveGate.resolve?.();
+          if (!mountedRef.current) {
+            clearReaderExitingForTts(session.bookId);
+          }
         }
       })();
-    }, [flushSeconds, onClose, queueProgressSave]);
+    }, [flushSeconds, flushTtsListeningSeconds, onClose, queueProgressSave, session.bookId]);
 
     /** 收起内部面板（供宿主返回键使用）；没有面板时返回 false。 */
     const closePanel = useCallback((): boolean => {
@@ -2804,6 +4405,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         if (clamped === chapterSlotRef.current) {
           return;
         }
+        const targetChapterIndex = chapters[clamped]?.chapterIndex ?? clamped;
+        // 手动切章防拉回：切到非朗读章则防拉回；切回朗读章则解除。
+        syncTtsChapterDetachRef.current(targetChapterIndex);
         // 先落盘旧章与偏移，再把续读位置推到新章首。
         void queueProgressSave();
         clearScrollRestore();
@@ -2844,6 +4448,164 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       },
       [chapters, clearScrollRestore, effectiveTurnMode, onPanelChange, queueProgressSave],
     );
+
+    /** 脱离态快捷操作：先读快照再一次性落位回到正在朗读的章节，取消过期滚动回调。 */
+    const handleJumpToTtsPlayingChapter = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      const jumpOpSeq = (ttsJumpOpSeqRef.current += 1);
+      updatePanel('none');
+      void getTtsPlaybackSnapshot().then((snapshot) => {
+        if (!mountedRef.current || closedRef.current || jumpOpSeq !== ttsJumpOpSeqRef.current) {
+          return;
+        }
+        if (snapshot !== null && snapshot.bookId === session.bookId) {
+          if (
+            typeof snapshot.playbackSessionId === 'number' &&
+            Number.isFinite(snapshot.playbackSessionId) &&
+            ttsActiveSessionIdRef.current !== null &&
+            snapshot.playbackSessionId < ttsActiveSessionIdRef.current
+          ) {
+            // 过期快照：绝不把阅读位置拉回旧会话章节。
+            return;
+          }
+          const restored = resolveRestoredTtsPosition(chapters, snapshot);
+          const restoredChapter = restored !== null ? chapters[restored.chapterSlot] : undefined;
+          if (restored !== null && restored.isActiveSession && restoredChapter !== undefined) {
+            const snapshotSessionId =
+              typeof snapshot.playbackSessionId === 'number' &&
+              Number.isFinite(snapshot.playbackSessionId)
+                ? snapshot.playbackSessionId
+                : null;
+            if (snapshotSessionId !== null) {
+              ttsActiveSessionIdRef.current = snapshotSessionId;
+            }
+            ttsSessionChapterIndexRef.current = restoredChapter.chapterIndex;
+            setTtsSessionChapterIndex(restoredChapter.chapterIndex);
+            if (scrollFollowTimerRef.current !== null) {
+              clearTimeout(scrollFollowTimerRef.current);
+              scrollFollowTimerRef.current = null;
+            }
+            scrollFollowRef.current = resumeTtsScrollFollow();
+            setTtsFollowVisible(false);
+            ttsLastPagedNavKeyRef.current = '';
+            ttsLastScrollParagraphRef.current = null;
+            ttsLastSaveKeyRef.current = '';
+            ttsManualChapterDetachedRef.current = false;
+            setTtsManualDetached(false);
+            markTtsFollowAttached(
+              session.bookId,
+              snapshotSessionId ?? ttsActiveSessionIdRef.current,
+            );
+            clearScrollRestore();
+            chapterSlotRef.current = restored.chapterSlot;
+            paragraphIndexRef.current = restored.paragraphIndex;
+            offsetRef.current = 0;
+            restoreTargetRef.current = 0;
+            restoredRef.current = true;
+            reachedEndRef.current = false;
+            localCharOffsetRef.current = restored.localCharOffset;
+            localAnchorContentHashRef.current = restoredChapter.contentHash;
+            chapterRef.current = {
+              paragraphCount: restoredChapter.paragraphCount,
+              isLast: restored.chapterSlot >= chapters.length - 1,
+            };
+            setChapterSlot(restored.chapterSlot);
+            setParagraphIndex(restored.paragraphIndex);
+            if (snapshot.sentenceUtf16End > snapshot.sentenceUtf16Start) {
+              const restoredHighlight: TtsActiveHighlight = {
+                paragraphIndex: restored.paragraphIndex,
+                utf16Start: snapshot.sentenceUtf16Start,
+                utf16End: snapshot.sentenceUtf16End,
+              };
+              ttsHighlightRef.current = restoredHighlight;
+              setTtsHighlight(restoredHighlight);
+            }
+            if (isPagedTurnMode(effectiveTurnMode)) {
+              navigationTokenRef.current += 1;
+              setPagedNavigation({
+                token: navigationTokenRef.current,
+                chapterSlot: restored.chapterSlot,
+                paragraphIndex: restored.paragraphIndex,
+                localCharOffset: restored.localCharOffset,
+                anchorContentHash: restoredChapter.contentHash,
+              });
+            } else {
+              const targetChapterSlot = restored.chapterSlot;
+              const targetParagraphIndex = restored.paragraphIndex;
+              requestAnimationFrame(() => {
+                if (
+                  !mountedRef.current ||
+                  closedRef.current ||
+                  jumpOpSeq !== ttsJumpOpSeqRef.current ||
+                  ttsManualChapterDetachedRef.current ||
+                  chapterSlotRef.current !== targetChapterSlot
+                ) {
+                  return;
+                }
+                const targetSlot = resolveTtsScrollTargetSlot(
+                  paragraphItemsRef.current,
+                  targetParagraphIndex,
+                );
+                if (targetSlot !== null) {
+                  try {
+                    listRef.current?.scrollToIndex({
+                      index: targetSlot,
+                      animated: false,
+                      viewPosition: 0,
+                    });
+                  } catch {
+                    // 未测量项由 onScrollToIndexFailed 兜底。
+                  }
+                }
+              });
+            }
+            void queueProgressSave();
+            return;
+          }
+        }
+        // 快照不可用 / 非活跃：仅当本书本地仍有活跃会话章号时走明确降级。
+        if (!isActiveTtsState(ttsStateRef.current) || ttsBookIdRef.current !== session.bookId) {
+          return;
+        }
+        const playingChapterIndex = ttsSessionChapterIndexRef.current;
+        if (playingChapterIndex === null) {
+          return;
+        }
+        ttsManualChapterDetachedRef.current = false;
+        setTtsManualDetached(false);
+        markTtsFollowAttached(
+          session.bookId,
+          ttsStateRef.current === 'loading' ? null : ttsActiveSessionIdRef.current,
+        );
+        const playingSlot = resolveChapterSlotIndex(chapters, playingChapterIndex);
+        if (
+          chapters[playingSlot]?.chapterIndex === playingChapterIndex &&
+          playingSlot !== chapterSlotRef.current
+        ) {
+          goToChapter(playingSlot);
+        }
+      });
+    }, [
+      chapters,
+      clearScrollRestore,
+      effectiveTurnMode,
+      goToChapter,
+      isPreview,
+      queueProgressSave,
+      session.bookId,
+      updatePanel,
+    ]);
+
+    /** 脱离态快捷操作：改从当前正在阅读的章节开始朗读。 */
+    const handleStartTtsFromCurrentChapter = useCallback((): void => {
+      if (isPreview) {
+        return;
+      }
+      updatePanel('none');
+      void startTtsForCurrentChapter();
+    }, [isPreview, startTtsForCurrentChapter, updatePanel]);
 
     /** 目录点击：切章（目录项下标即数组槽位）并收起面板。 */
     const handleTocSelect = useCallback(
@@ -2990,6 +4752,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         localCharOffsetRef.current = 0;
         localAnchorContentHashRef.current = null;
         pagedPageInfoRef.current = null;
+        // 从头重读：切回第一章时若正朗读第一章则解除防拉回，否则进入防拉回。
+        syncTtsChapterDetachRef.current(chapters[0]?.chapterIndex ?? 0);
         chapterRef.current = {
           paragraphCount: chapters[0]?.paragraphCount ?? 0,
           isLast: chapters.length <= 1,
@@ -3312,12 +5076,46 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
     /** 用户主动拖动：立即接管并标完成，清掉兜底定时器，不再把位置抢回续读目标。 */
     const handleScrollBeginDrag = useCallback((): void => {
+      // 用户手动拖动：立即作废尚未执行的跳转 rAF 回调。
+      ttsJumpOpSeqRef.current += 1;
       if (restoreControllerRef.current !== null) {
         restoreControllerRef.current.onUserDrag();
       }
       restoredRef.current = true;
+      // 滚动模式防劫持（VAN-430）：听书朗读中用户手动翻看，暂停自动跟随 6 秒。
+      if (
+        ttsMiniBarVisibleRef.current &&
+        ttsStateRef.current === 'playing' &&
+        !ttsManualChapterDetachedRef.current
+      ) {
+        scrollFollowRef.current = pauseTtsScrollFollow(Date.now());
+        ttsLastScrollParagraphRef.current = null;
+        setTtsFollowVisible(true);
+        if (scrollFollowTimerRef.current !== null) {
+          clearTimeout(scrollFollowTimerRef.current);
+        }
+        scrollFollowTimerRef.current = setTimeout(() => {
+          scrollFollowTimerRef.current = null;
+          scrollFollowRef.current = resumeTtsScrollFollow();
+          if (mountedRef.current) {
+            setTtsFollowVisible(false);
+          }
+        }, TTS_SCROLL_FOLLOW_PAUSE_MS);
+      }
     }, []);
 
+
+    /**
+     * 当前章可用朗读高亮：同章 + 非脱离守卫，绝不让旧章 / 脱离态残留高亮污染当页。
+     */
+    const activeChapterTtsHighlight =
+      !isPreview &&
+      !ttsManualDetached &&
+      (ttsState === 'playing' || ttsState === 'paused') &&
+      ttsHighlight !== null &&
+      (ttsSessionChapterIndex === null || ttsSessionChapterIndex === chapter?.chapterIndex)
+        ? ttsHighlight
+        : null;
 
     const renderParagraph = useCallback(
       ({ item }: ListRenderItemInfo<ParagraphItem>): ReactElement => {
@@ -3347,6 +5145,17 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         const markerColor = paperTheme.key === 'night' ? paperTheme.ink2 : lightColors.done;
         const warningColor =
           paperTheme.key === 'night' ? darkColors.warning : lightColors.warning;
+        // 滚动模式当前朗读句内联高亮（VAN-430）：仅活跃段落切三段，其余段落原样渲染。
+        const ttsSplit =
+          activeChapterTtsHighlight !== null &&
+          activeChapterTtsHighlight.paragraphIndex === item.index
+            ? splitParagraphForTtsHighlight(
+                item.text,
+                activeChapterTtsHighlight.utf16Start,
+                activeChapterTtsHighlight.utf16End,
+              )
+            : null;
+        const ttsHighlightColor = resolveTtsHighlightColor(paperTheme.key);
 
         const body = (
           <View
@@ -3395,7 +5204,20 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   textAlign: isQuoteAttribution ? 'right' : 'left',
                 }}
               >
-                {showIndent && supportsIdeographicSpace === false ? (
+                {ttsSplit !== null ? (
+                  <>
+                    {showIndent && supportsIdeographicSpace === false ? (
+                      <Text style={{ fontFamily: 'sans-serif', opacity: 0 }}>
+                        {READER_FIRST_LINE_INDENT}
+                      </Text>
+                    ) : showIndent ? (
+                      READER_FIRST_LINE_INDENT
+                    ) : null}
+                    {ttsSplit.before}
+                    <Text style={{ backgroundColor: ttsHighlightColor }}>{ttsSplit.active}</Text>
+                    {ttsSplit.after}
+                  </>
+                ) : showIndent && supportsIdeographicSpace === false ? (
                   <>
                     <Text style={{ fontFamily: 'sans-serif', opacity: 0 }}>
                       {READER_FIRST_LINE_INDENT}
@@ -3489,6 +5311,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       },
       [
         anchoredByParagraph,
+        activeChapterTtsHighlight,
         chapterSlot,
         chapters,
         evidenceChapterIndex,
@@ -3700,6 +5523,32 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       ],
     );
 
+    /* ---------------- 听书展示派生值（VAN-431） ---------------- */
+    const ttsVoiceName = resolveVoiceSpec(ttsVoiceId).name;
+    // 底部播控条占用空间与是否渲染分离：打开任意面板只隐藏播控条，视口预留高度不变（零重分页）。
+    const reserveTtsBarSpace = !isPreview && ttsMiniBarVisible;
+    const renderTtsBar = reserveTtsBarSpace && panel === 'none';
+    const ttsPlayingChapterLabel =
+      (ttsSessionChapterIndex !== null
+        ? chapters.find((item) => item.chapterIndex === ttsSessionChapterIndex)?.title
+        : undefined) ??
+      chapter?.title ??
+      '';
+    const ttsAudioKeyActive = panel === 'tts' || (ttsMiniBarVisible && isActiveTtsState(ttsState));
+    const ttsSleepMinutesRemaining =
+      ttsSleepTimer === 'off' || ttsSleepTimer === 'end_of_chapter' || ttsSleepRemainingMs === null
+        ? null
+        : Math.max(1, Math.ceil(ttsSleepRemainingMs / 60000));
+    const ttsPanelSleepRemainingLabel =
+      ttsSleepMinutesRemaining === null ? null : `剩余 ${ttsSleepMinutesRemaining} 分`;
+    const ttsMiniBarSleepLabel =
+      ttsSleepTimer === 'end_of_chapter'
+        ? '播完本章停止'
+        : ttsSleepMinutesRemaining === null
+          ? null
+          : `定时关闭 ${ttsSleepMinutesRemaining} 分`;
+    const ttsAudioKeyLabel = ttsAudioKeyActive ? '打开听书控制' : '开始离线听书';
+
     /* ---------------- 渲染 ---------------- */
     return (
       // collapsable={false}：封死原生 ViewGroup 堆叠上下文，内部 topBar(zIndex:2) 与
@@ -3768,6 +5617,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   }}
                   theme={paperTheme}
                 />
+                <ReaderAudioKey
+                  theme={paperTheme}
+                  active={ttsAudioKeyActive}
+                  accessibilityLabel={ttsAudioKeyLabel}
+                  onPress={handleAudioKeyPress}
+                />
               </>
             )}
           </View>
@@ -3832,6 +5687,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             onBoundaryFeedback={handlePagedBoundaryFeedback}
             onUserTurn={dismissPagedGuide}
             onPagedReadyChange={setPagedViewportReady}
+            ttsHighlight={activeChapterTtsHighlight}
+            bottomReserveHeight={reserveTtsBarSpace ? TTS_MINI_BAR_HEIGHT + 1 : 0}
           />
         ) : (
         <FlatList
@@ -3842,7 +5699,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           keyExtractor={(item) => item.id}
           ListHeaderComponent={header}
           ListFooterComponent={footer}
-          contentContainerStyle={styles.bodyContent}
+          contentContainerStyle={[
+            styles.bodyContent,
+            reserveTtsBarSpace
+              ? { paddingBottom: 32 + TTS_MINI_BAR_HEIGHT + insets.bottom }
+              : null,
+          ]}
           style={styles.body}
           showsVerticalScrollIndicator={false}
           onScroll={handleScroll}
@@ -3910,6 +5772,33 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           />
         )}
 
+        {/* 离线听书（VAN-431）：底部极简播控条 + 滚动模式防劫持浮标；查阅模式绝不渲染。 */}
+        {renderTtsBar ? (
+          <>
+            {ttsFollowVisible && !isPagedTurnMode(effectiveTurnMode) ? (
+              <ReaderTtsFollowPill
+                theme={paperTheme}
+                bottomOffset={insets.bottom + TTS_MINI_BAR_HEIGHT + 14}
+                onPress={handleResumeScrollFollow}
+              />
+            ) : null}
+            <ReaderTtsMiniBar
+              theme={paperTheme}
+              insetsBottom={insets.bottom}
+              state={ttsState}
+              voiceName={ttsVoiceName}
+              speed={ttsSpeed}
+              sleepLabel={ttsMiniBarSleepLabel}
+              onOpenPanel={() => {
+                updatePanel('tts');
+              }}
+              onTogglePlay={handleToggleTtsPlayPause}
+              onNext={handleTtsNext}
+              onExit={handleExitTts}
+            />
+          </>
+        ) : null}
+
         {/* 面板：遮罩 + 底部实底纸色卡。AI 伴读抽屉自带 BottomSheet 遮罩，单独渲染。 */}
         {panel === 'none' || panel === 'ai_companion' ? null : (
           <View style={StyleSheet.absoluteFill}>
@@ -3967,6 +5856,33 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   }}
                 />
               </PanelShell>
+            ) : panel === 'tts' && !isPreview ? (
+              <ReaderTtsPanel
+                theme={paperTheme}
+                insetsBottom={insets.bottom}
+                bookTitle={session.title}
+                chapterLabel={ttsPlayingChapterLabel}
+                state={ttsState}
+                voiceId={ttsVoiceId}
+                speed={ttsSpeed}
+                sleepTimer={ttsSleepTimer}
+                sleepRemainingLabel={ttsPanelSleepRemainingLabel}
+                voiceStatuses={ttsVoiceStatuses}
+                downloads={ttsDownloads}
+                onPrev={handleTtsPrev}
+                onTogglePlay={handleToggleTtsPlayPause}
+                onNext={handleTtsNext}
+                onSelectSpeed={handleSelectSpeed}
+                onSelectSleepTimer={handleSelectSleepTimer}
+                onSelectVoice={handleVoiceRowPress}
+                onDownloadVoice={handleDownloadVoice}
+                onCancelDownload={handleCancelVoiceDownload}
+                onDeleteVoice={handleDeleteVoice}
+                onExitTts={handleExitTts}
+                detached={ttsManualDetached}
+                onJumpToPlayingChapter={handleJumpToTtsPlayingChapter}
+                onStartHere={handleStartTtsFromCurrentChapter}
+              />
             ) : panel === 'appearance' ? (
               <PanelShell title="外观与纸色" theme={paperTheme} bottomInset={insets.bottom} scrollable>
                 <View style={styles.paperSection}>

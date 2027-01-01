@@ -77,6 +77,11 @@ import {
   type MeasuredReaderLine,
   type ReaderPage,
 } from './reader-pagination';
+import {
+  computePagedTtsHighlightRects,
+  resolveTtsHighlightColor,
+  type TtsActiveHighlight,
+} from './tts-highlight-geometry';
 
 /* ------------------------------------------------------------------ */
 /* 常量                                                                */
@@ -505,6 +510,10 @@ export interface PagedReaderPageInfo {
   readonly localCharOffset: number;
   readonly anchorContentHash: string;
   readonly reachedBookEnd: boolean;
+  /** 本页最后一个切片的段落下标（VAN-430：分页朗读自动翻页范围判定）。 */
+  readonly endParagraphIndex?: number;
+  /** 本页最后一个切片的段内结束偏移（exclusive）。 */
+  readonly endLocalCharOffset?: number;
 }
 
 export interface PagedReaderViewProps {
@@ -541,6 +550,10 @@ export interface PagedReaderViewProps {
   readonly onUserTurn?: () => void;
   /** 分页视口是否有可见排版快照（正在排版期间为 false，避免提前启动指引倒计时）。 */
   readonly onPagedReadyChange?: (ready: boolean) => void;
+  /** 当前朗读句（VAN-430）：非侵入式覆盖层高亮，绝不改动正文渲染。 */
+  readonly ttsHighlight?: TtsActiveHighlight | null;
+  /** 底部播控条 / 安全区预留高度（VAN-431）：默认 0，出现时视口自动上移。 */
+  readonly bottomReserveHeight?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -926,6 +939,8 @@ export function PagedReaderView({
   onBoundaryFeedback,
   onUserTurn,
   onPagedReadyChange,
+  ttsHighlight = null,
+  bottomReserveHeight = 0,
 }: PagedReaderViewProps): ReactElement {
   const window = useWindowDimensions();
   const fontScale = Number.isFinite(window.fontScale) && window.fontScale > 0 ? window.fontScale : 1;
@@ -940,7 +955,14 @@ export function PagedReaderView({
     : 0;
 
   const viewportWidth = resolvePagedViewportWidth(window.width, insets.left, insets.right);
-  const viewportHeight = resolvePagedViewportHeight(window.height, insets.top, insets.bottom);
+  const baseViewportHeight = resolvePagedViewportHeight(window.height, insets.top, insets.bottom);
+  const safeBottomReserve =
+    typeof bottomReserveHeight === 'number' &&
+    Number.isFinite(bottomReserveHeight) &&
+    bottomReserveHeight > 0
+      ? Math.round(bottomReserveHeight)
+      : 0;
+  const viewportHeight = Math.max(1, baseViewportHeight - safeBottomReserve);
   const contentWidth = resolveReaderContentWidth(viewportWidth);
   const lineHeight = lineHeightProp ?? resolveReaderLineHeight(fontSize);
   const headerHeight = resolvePagedHeaderHeight(fontSize);
@@ -1206,6 +1228,7 @@ export function PagedReaderView({
       }
       const page = snap.pages[snap.pageIndex];
       const firstSlice = page?.slices[0];
+      const lastSlice = page?.slices[page.slices.length - 1];
       const paragraphIndex = firstSlice?.paragraphIndex ?? 0;
       const charStart = firstSlice?.charStart ?? 0;
       const paragraphTextLength = chapter.paragraphs[paragraphIndex]?.length ?? 0;
@@ -1220,6 +1243,12 @@ export function PagedReaderView({
         localCharOffset: charStart,
         anchorContentHash: chapter.contentHash,
         reachedBookEnd,
+        ...(lastSlice === undefined
+          ? {}
+          : {
+              endParagraphIndex: lastSlice.paragraphIndex,
+              endLocalCharOffset: lastSlice.charEnd,
+            }),
       });
     },
     [],
@@ -2354,6 +2383,35 @@ export function PagedReaderView({
     return markers;
   }, [currentPage, visibleSnapshot, sliceLayouts, annotatedParagraphs, viewportHeight, footerHeight]);
 
+  // VAN-430：分页朗读逐句高亮（非侵入式覆盖层几何，绝不改动正文切片渲染）。
+  const ttsHighlightRects = useMemo(
+    () =>
+      computePagedTtsHighlightRects({
+        page: currentPage,
+        normalizedLines: currentNormalizedLines,
+        sliceLayouts,
+        highlight: ttsHighlight,
+        contentWidth,
+        fontSize,
+        lineHeight,
+        paddingHorizontal: READER_BODY_PADDING_H,
+        indentedParagraphIndices,
+        paragraphMetas,
+      }),
+    [
+      currentPage,
+      currentNormalizedLines,
+      sliceLayouts,
+      ttsHighlight,
+      contentWidth,
+      fontSize,
+      lineHeight,
+      indentedParagraphIndices,
+      paragraphMetas,
+    ],
+  );
+  const ttsHighlightColor = resolveTtsHighlightColor(paperTheme.key);
+
   /* ---------------- 测量锚点 ---------------- */
 
   // 仅在换章 / 换布局（测量会话重建）时决定优先测量窗口；翻页不改变测量锚点，
@@ -2459,6 +2517,25 @@ export function PagedReaderView({
             }) : null}
           </Animated.View>
         </GestureDetector>
+        {!turning && visibleCurl === null && ttsHighlightRects.length > 0 ? (
+          <View pointerEvents="none" style={styles.ttsHighlightLayer}>
+            {ttsHighlightRects.map((rect) => (
+              <View
+                key={rect.key}
+                style={[
+                  styles.ttsHighlightRect,
+                  {
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                    backgroundColor: ttsHighlightColor,
+                  },
+                ]}
+              />
+            ))}
+          </View>
+        ) : null}
         {visibleCurl !== null ? (
           <CurlPageOverlay
             effect={visibleCurl.effect}
@@ -2501,6 +2578,7 @@ export function PagedReaderView({
         ) : null}
       </View>
       <View style={styles.verticalMargin} />
+      {safeBottomReserve > 0 ? <View style={{ height: safeBottomReserve }} /> : null}
       {curlEffect !== null && appState !== 'background' && currentPage !== null ? (
         <View
           pointerEvents="none"
@@ -2607,6 +2685,17 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
+  },
+  ttsHighlightLayer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  ttsHighlightRect: {
+    position: 'absolute',
+    borderRadius: 4,
   },
   annotationPressable: {
     position: 'absolute',

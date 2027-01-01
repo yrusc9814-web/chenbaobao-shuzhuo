@@ -22,6 +22,12 @@
  */
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import { generateUuidV4 } from './outbox';
+import {
+  normalizeTtsSleepTimer,
+  normalizeTtsSpeed,
+  normalizeTtsVoiceId,
+} from '../tts/tts-voices';
+import type { TtsSleepTimerPreset, TtsSpeed, TtsVoiceId } from '../../modules/glint-tts/src';
 
 /** RFC 4122 UUID（含 v4）的宽松校验：8-4-4-4-12 十六进制，大小写均可。 */
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -90,6 +96,11 @@ export const APP_META_KEYS = {
   // 只存 `{ title, body, updatedAtMs }` 的纯文本草稿（JSON），不涉任何凭据；
   // 保存成功后清除；读取失败 / 坏 JSON 一律当作没有草稿，绝不阻塞表单。
   pastedArticleDraft: 'pasted_article_draft',
+  // ---- 朗读偏好（VAN-429）----
+  // 音色 id、语速档位与定时关闭预设，非法或缺失一律安全回落默认值。
+  ttsVoiceId: 'tts_voice_id',
+  ttsSpeed: 'tts_speed',
+  ttsSleepTimer: 'tts_sleep_timer',
 } as const;
 
 /** 今日金句按日固定记录（纯本机元数据，零 schema 迁移）。 */
@@ -778,5 +789,91 @@ export async function resetReaderFontFamilyIfSelected(
     }
     await writeAppMeta(tx, APP_META_KEYS.readerFontFamily, DEFAULT_READER_PREFERENCES.fontFamily);
     return true;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 朗读偏好（VAN-429）                                                 */
+/* ------------------------------------------------------------------ */
+
+/** 朗读偏好（音色 / 语速 / 定时关闭）。 */
+export interface TtsPreferences {
+  readonly voiceId: TtsVoiceId;
+  readonly speed: TtsSpeed;
+  readonly sleepTimer: TtsSleepTimerPreset;
+}
+
+/** 默认朗读偏好。 */
+export const DEFAULT_TTS_PREFERENCES: TtsPreferences = Object.freeze({
+  voiceId: 'suqing',
+  speed: 1.0,
+  sleepTimer: 'off',
+});
+
+async function readTtsPreferencesInTx(
+  executor: SqliteTransactionExecutor,
+): Promise<TtsPreferences> {
+  const rows = await executor.getAll<{ key: string; value: string }>(
+    'SELECT key, value FROM app_meta WHERE key IN (?, ?, ?)',
+    [APP_META_KEYS.ttsVoiceId, APP_META_KEYS.ttsSpeed, APP_META_KEYS.ttsSleepTimer],
+  );
+  let { voiceId, speed, sleepTimer } = DEFAULT_TTS_PREFERENCES;
+  for (const { key, value } of rows) {
+    if (key === APP_META_KEYS.ttsVoiceId) {
+      voiceId = normalizeTtsVoiceId(value);
+    } else if (key === APP_META_KEYS.ttsSpeed) {
+      speed = normalizeTtsSpeed(Number(value));
+    } else if (key === APP_META_KEYS.ttsSleepTimer) {
+      sleepTimer = normalizeTtsSleepTimer(value);
+    }
+  }
+  return { voiceId, speed, sleepTimer };
+}
+
+/** 读取朗读偏好；缺省或非法脏值一律安全回落默认值。 */
+export async function getTtsPreferences(driver: SqliteDriver): Promise<TtsPreferences> {
+  return readTtsPreferencesInTx(driver);
+}
+
+/**
+ * 写入朗读偏好（部分更新）：
+ * - 仅 patch 显式给出的字段才写库，未传字段保留当前值；
+ * - patch 给出的字段若为非法值，则写入对应默认值（suqing / 1.0 / off）。
+ */
+export async function setTtsPreferences(
+  driver: SqliteDriver,
+  patch: {
+    readonly voiceId?: TtsVoiceId;
+    readonly speed?: TtsSpeed;
+    readonly sleepTimer?: TtsSleepTimerPreset;
+  },
+  nowMs: number = Date.now(),
+): Promise<TtsPreferences> {
+  return driver.withTransaction(async (tx) => {
+    const current = await readTtsPreferencesInTx(tx);
+    const next: TtsPreferences = {
+      voiceId:
+        patch.voiceId === undefined
+          ? current.voiceId
+          : normalizeTtsVoiceId(patch.voiceId),
+      speed:
+        patch.speed === undefined
+          ? current.speed
+          : normalizeTtsSpeed(patch.speed),
+      sleepTimer:
+        patch.sleepTimer === undefined
+          ? current.sleepTimer
+          : normalizeTtsSleepTimer(patch.sleepTimer),
+    };
+    if (patch.voiceId !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.ttsVoiceId, next.voiceId, nowMs);
+    }
+    if (patch.speed !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.ttsSpeed, String(next.speed), nowMs);
+    }
+    if (patch.sleepTimer !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.ttsSleepTimer, next.sleepTimer, nowMs);
+    }
+    return next;
   });
 }

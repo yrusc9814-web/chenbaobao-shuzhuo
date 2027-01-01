@@ -1,0 +1,86 @@
+glint_tts
+Copyright 2026 Glint contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This package vendors components from the following upstream open-source projects.
+
+--------------------------------------------------------------------------------
+chibi_tts_flutter (crates/chibi-core, crates/chibi-tts, and the Mandarin frontend
+and FFI design that glint_tts is ported from)
+--------------------------------------------------------------------------------
+
+chibi_tts_flutter
+Copyright 2026 chibi_tts_flutter Contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This package includes vendored components from upstream open-source projects:
+
+1. chibi-runtime (chibi-core, chibi-yomi, and chibi-tts)
+   Copyright 2026 Sakasegawa
+   Licensed under the Apache License, Version 2.0 (see LICENSE).
+   Modifications in vendored crates:
+   - rust/crates/core/src/memory.rs: gated #[global_allocator] behind
+     #[cfg(target_arch = "wasm32")] for native staticlib and cdylib portability.
+   - rust/crates/yomi/Cargo.toml: scoped serde_json to wasm32 targets and built
+     as rlib only inside the chibi_tts_ffi workspace (omitted example binaries).
+   - rust/crates/tts/Cargo.toml: built as rlib only inside the chibi_tts_ffi
+     workspace (omitted example binaries).
+
+--------------------------------------------------------------------------------
+mili-tts (crates/zh_frontend, and the zh-l1-1 Mandarin inference path)
+--------------------------------------------------------------------------------
+
+mili-tts (Python package `mili_tts`, Mandarin module `mili_tts.mili_tts_zh`)
+Copyright 2026 Kevin Zhou and contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Upstream and third-party notices:
+
+1. Acoustic network, source-filter vocoder, training skeleton, and runtime wire format:
+   - Derived from simulacra-inc/chibi-tts (MIT / Apache License 2.0)
+     https://github.com/simulacra-inc/chibi-tts
+     chibi-tts in turn began from the code of tiny-voca by Muhammed Nazeem (n4ze3m)
+     (Apache License 2.0)
+     https://github.com/n4ze3m/tiny-voca
+   - Exported layout-2 GGUF files use wire-format header keys compatible with
+     simulacra-inc/chibi-runtime (MIT / Apache License 2.0)
+     https://github.com/simulacra-inc/chibi-runtime
+
+2. Mandarin text segmentation, pinyin lexicons, and Traditional-to-Simplified tables
+   bundled in zh_frontend:
+   - jieba-rs and jieba dictionary (MIT License)
+     https://github.com/messense/jieba-rs
+   - mozillazg/pinyin-data and mozillazg/phrase-pinyin-data (MIT License)
+     https://github.com/mozillazg/pinyin-data
+     https://github.com/mozillazg/phrase-pinyin-data
+   - BYVoid/OpenCC TSCharacters and TSPhrases (Apache License 2.0)
+     https://github.com/BYVoid/OpenCC
+
+3. Open training corpora, alignment tools, and teacher resources:
+   - AISHELL-3 Mandarin multi-speaker speech corpus (OpenSLR SLR93, Apache License 2.0)
+     https://www.openslr.org/93/
+   - Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign and Qwen/Qwen3-TTS-12Hz-1.7B-Base
+     (Apache License 2.0; synthetic voice teacher for the custom voices `suqing` and
+     `linxi`, female, and `luchuan`, male)
+   - kakaobrain/g2pM Chinese Polyphone with Pinyin (CPP) benchmark (Apache License 2.0)
+     and Wikipedia Chinese CC-BY-SA-4.0 / Apache-2.0 distilled disambiguation data
+     for `mili-yomi-zh`
+   - Montreal Forced Aligner (`mandarin_mfa` v3.0, MIT License)
+     https://github.com/MontrealCorpusTools/Montreal-Forced-Aligner
+
+--------------------------------------------------------------------------------
+glint_tts modifications to the vendored sources
+--------------------------------------------------------------------------------
+
+- crates/chibi-core: unmodified from chibi_tts_flutter/rust/crates/core (package
+  renamed directory to crates/chibi-core).
+- crates/chibi-tts: ported from chibi_tts_flutter/rust/crates/tts with the wasm32
+  browser entrypoint (src/web.rs) and its dependency removed.
+- crates/zh_frontend: ported from mili-tts/zh_frontend (library sources, data files,
+  and build script only; CLI binary, tests, and tools are omitted), with the git
+  chibi-core dependency replaced by the local workspace crate.
+- src/: pure-Mandarin (zh-l1-1) engine, frontend, PCM helpers, C ABI, and Android
+  JNI bridge; Japanese yomi/words paths are omitted.

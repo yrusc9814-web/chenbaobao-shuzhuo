@@ -46,6 +46,7 @@ import {
 import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
+import { useBackgroundTts } from '../src/tts/use-background-tts';
 import {
   resolveEffectiveReaderPaperTheme,
   resolveReaderMode,
@@ -1011,6 +1012,16 @@ export default function ShowcaseScreen(): React.JSX.Element {
           });
   /** 阅读器打开模式：由打开请求唯一决定（evidence → 只读查阅）。 */
   const readerMode = reader.request === null ? 'reading' : resolveReaderMode(reader.request);
+  /** 应用根级后台听书协调器：阅读器退出/查阅/切书后仍持续入账并在后台续播下一章。 */
+  const handleBackgroundTtsStatsChanged = useCallback(() => {
+    setTodayRefreshToken((previous) => previous + 1);
+    void library.refresh();
+  }, [library]);
+  useBackgroundTts({
+    activeReadingBookId:
+      reader.session !== null && readerMode !== 'evidence_preview' ? reader.session.bookId : null,
+    onStatsChanged: handleBackgroundTtsStatsChanged,
+  });
 
   /** 划线 / 想法写入后：刷新书架「划线数」与当前详情卡统计（同时让今日页重算累计收藏）。 */
   const handleHighlightsChanged = useCallback(() => {

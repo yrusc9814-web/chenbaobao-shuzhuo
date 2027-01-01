@@ -225,6 +225,149 @@ jobs:
             echo "probe_dryrun throwaway keystore generated (single random password, not printed)."
           fi
 
+      - name: Cache Rust and cargo-ndk
+        id: rust-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+            apps/mobile/modules/glint-tts/rust/target
+          key: rust-${{ runner.os }}-${{ inputs.target_abi || 'arm64-v8a' }}-${{ hashFiles('apps/mobile/modules/glint-tts/rust/Cargo.lock', 'apps/mobile/modules/glint-tts/rust/Cargo.toml', 'apps/mobile/modules/glint-tts/rust/crates/*/Cargo.toml') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ inputs.target_abi || 'arm64-v8a' }}-
+
+      - name: Setup Rust and cargo-ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_ABI="${{ inputs.target_abi || 'arm64-v8a' }}"
+          case "$TARGET_ABI" in
+            arm64-v8a) RUST_TARGET="aarch64-linux-android" ;;
+            x86_64) RUST_TARGET="x86_64-linux-android" ;;
+            *) echo "::error::Unsupported ABI: $TARGET_ABI"; exit 1 ;;
+          esac
+          {
+            echo "TARGET_ABI=$TARGET_ABI"
+            echo "RUST_TARGET=$RUST_TARGET"
+          } >> "$GITHUB_ENV"
+          # Install stable toolchain with ONLY the single Android target matching target_abi.
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGET"
+          rustup default stable
+          RUSTC_VERSION=$(rustc --version)
+          echo "$RUSTC_VERSION"
+          # Cargo workspace requires rustc >= 1.87 (vendored chibi-core uses `is_multiple_of`).
+          if ! printf '%s\n' "$RUSTC_VERSION" | grep -Eq 'rustc ([2-9]\.|1\.(8[7-9]|9[0-9]|[1-9][0-9]{2}))'; then
+            echo "::error::rustc >= 1.87 required, got: $RUSTC_VERSION"
+            exit 1
+          fi
+          if ! command -v cargo-ndk > /dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
+          cargo ndk --version
+
+      - name: Build glint-tts native library (single ABI) and verify 16KB ELF alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_ABI="${{ inputs.target_abi || 'arm64-v8a' }}"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::Android NDK 27.1.12297006 not found at $ANDROID_NDK_HOME"
+            exit 1
+          fi
+          export ANDROID_NDK_HOME
+          RUST_DIR="$GITHUB_WORKSPACE/apps/mobile/modules/glint-tts/rust"
+          JNI_LIBS="$GITHUB_WORKSPACE/apps/mobile/modules/glint-tts/android/src/main/jniLibs"
+          # Clean first: guarantee zero residue of other ABIs.
+          rm -rf "$JNI_LIBS"
+          mkdir -p "$JNI_LIBS"
+          # 切入 Rust workspace 目录执行 cargo ndk，确保加载 .cargo/config.toml 与 rust-toolchain.toml。
+          (
+            cd "$RUST_DIR"
+            cargo ndk -t "$TARGET_ABI" --platform 26 -o "$JNI_LIBS" build --release
+          )
+          SO_PATH="$JNI_LIBS/${TARGET_ABI}/libglint_tts.so"
+          [ -f "$SO_PATH" ] || { echo "::error::Missing built library $SO_PATH"; exit 1; }
+          SO_SIZE=$(stat -c%s "$SO_PATH")
+          [ "$SO_SIZE" -gt 0 ] || { echo "::error::$SO_PATH is empty."; exit 1; }
+          echo "Built $SO_PATH ($SO_SIZE bytes)"
+          ABI_DIRS=$(find "$JNI_LIBS" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+          if [ "$ABI_DIRS" != "$TARGET_ABI" ]; then
+            echo "::error::jniLibs must contain only ${TARGET_ABI}, found: ${ABI_DIRS}"
+            exit 1
+          fi
+          # 16KB page-alignment hard assertion (LOAD segments must align >= 0x4000).
+          # 兼容 NDK 内符号链接形式的 llvm-readelf。
+          LLVM_READELF=$(find "$ANDROID_NDK_HOME" -name llvm-readelf \( -type f -o -type l \) | sort -V | tail -1)
+          [ -n "$LLVM_READELF" ] && [ -x "$LLVM_READELF" ] || { echo "::error::llvm-readelf executable not found under $ANDROID_NDK_HOME"; exit 1; }
+          "$LLVM_READELF" -lW "$SO_PATH" > "$RUNNER_TEMP/glint-tts-elf.txt"
+          LOAD_ALIGNS=$(awk '/^[[:space:]]*LOAD[[:space:]]/ { print $NF }' "$RUNNER_TEMP/glint-tts-elf.txt")
+          echo "LOAD segment alignments:"
+          printf '%s\n' "$LOAD_ALIGNS"
+          LOAD_COUNT=$(printf '%s\n' "$LOAD_ALIGNS" | grep -c . || true)
+          [ "$LOAD_COUNT" -ge 1 ] || { echo "::error::No LOAD segments found in $SO_PATH"; exit 1; }
+          while IFS= read -r ALIGN; do
+            [ -n "$ALIGN" ] || continue
+            ALIGN_DEC=$((ALIGN))
+            if [ "$ALIGN_DEC" -lt 16384 ]; then
+              echo "::error::LOAD segment alignment ${ALIGN} (${ALIGN_DEC}) < 16384 (0x4000) in $SO_PATH"
+              exit 1
+            fi
+          done <<< "$LOAD_ALIGNS"
+          echo "16KB page alignment verified: all ${LOAD_COUNT} LOAD segments >= 0x4000."
+
+      - name: Fetch and verify bundled MiliTTS GGUF assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET_DIR="apps/mobile/modules/glint-tts/android/src/main/assets/tts"
+          mkdir -p "$ASSET_DIR"
+          COMMIT="71f78eee0a7c6c8b4baec279e146149ae69ad8e4"
+          PRIMARY="https://huggingface.co/kevinzhow/mili-tts/resolve/${COMMIT}"
+          FALLBACK="https://hf-mirror.com/kevinzhow/mili-tts/resolve/${COMMIT}"
+          # 下载、字节数校验、SHA-256 校验合并进同一镜像回退循环：
+          # 先写 .tmp，全部校验通过才原子 mv 到正式文件；主源下载或校验失败自动尝试备源。
+          fetch_verified_asset() {
+            local remote_path="$1"
+            local dest="$2"
+            local expected_size="$3"
+            local expected_sha="$4"
+            local base url tmp actual_size actual_sha
+            tmp="${dest}.tmp"
+            for base in "$PRIMARY" "$FALLBACK"; do
+              url="${base}/${remote_path}"
+              echo "Downloading $url -> $dest"
+              rm -f "$tmp"
+              if ! curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 -o "$tmp" "$url"; then
+                echo "Download failed from $url, trying next mirror..."
+                rm -f "$tmp"
+                continue
+              fi
+              actual_size=$(stat -c%s "$tmp" 2>/dev/null || echo 0)
+              if [ "$actual_size" != "$expected_size" ]; then
+                echo "Size mismatch from $url: expected $expected_size, got $actual_size; trying next mirror..."
+                rm -f "$tmp"
+                continue
+              fi
+              actual_sha=$(sha256sum "$tmp" | awk '{print $1}')
+              if [ "$actual_sha" != "$expected_sha" ]; then
+                echo "SHA-256 mismatch from $url: expected $expected_sha, got $actual_sha; trying next mirror..."
+                rm -f "$tmp"
+                continue
+              fi
+              mv -f "$tmp" "$dest"
+              echo "Verified $dest ($actual_size bytes, sha256 $actual_sha)"
+              return 0
+            done
+            rm -f "$tmp"
+            echo "::error::All download sources failed verification for $remote_path"
+            return 1
+          }
+          fetch_verified_asset "mili-yomi-zh/mili-yomi-zh-q4_1.gguf" "$ASSET_DIR/mili-yomi-zh-q4_1.gguf" "1969088" "fe32d8f5f578ffae197ff47a2e3851adc4b15ceafe1a2394245f40fe69d10a7d"
+          fetch_verified_asset "mili-tts-zh/mili-tts-zh-suqing-q8_0.gguf" "$ASSET_DIR/mili-tts-zh-suqing-q8_0.gguf" "5054688" "37d2f9f1754fe12b677038dc17d2cbfef2ca4c29d0d1af244312efb31af5c8f0"
+
       - name: Expo prebuild (android, clean)
         working-directory: apps/mobile
         shell: bash
@@ -291,12 +434,10 @@ jobs:
           BUILD_TOOLS=$(printf '%s\n' "$OUTPUT" | awk -F= '/GLINT_SDK buildTools=/{print $2; exit}')
           echo "MEASURED minSdk=${MIN_SDK:-UNKNOWN} compileSdk=${COMPILE_SDK:-UNKNOWN} targetSdk=${TARGET_SDK:-UNKNOWN} ndk=${NDK_VER:-UNKNOWN} buildTools=${BUILD_TOOLS:-UNKNOWN}"
           echo "ASSERT: compileSdk=36, targetSdk=36 required; minSdk=26 expected per DESIGN.md (RN template default is 24)."
-          if [ "${MIN_SDK:-}" != "26" ]; then
-            echo "EXPECTED minSdk 26 per DESIGN.md — measured minSdk=${MIN_SDK:-UNKNOWN} (RN 0.86 template default is 24). Not failing; android.minSdkVersion=26 override applied to gradle.properties."
-          fi
+          [ "${MIN_SDK:-}" = "26" ] || { echo "::error::minSdk expected 26, measured ${MIN_SDK:-UNKNOWN}."; exit 1; }
           [ "${COMPILE_SDK:-}" = "36" ] || { echo "::error::compileSdk expected 36, measured ${COMPILE_SDK:-UNKNOWN}."; exit 1; }
           [ "${TARGET_SDK:-}" = "36" ] || { echo "::error::targetSdk expected 36, measured ${TARGET_SDK:-UNKNOWN}."; exit 1; }
-          echo "SDK assertion passed: compileSdk=36, targetSdk=36."
+          echo "SDK assertion passed: minSdk=26, compileSdk=36, targetSdk=36."
 
       - name: Verify CNG adaptive icons
         shell: bash
@@ -379,8 +520,9 @@ jobs:
           # uncompressed .so (~22 MB) + DEX (~16 MB) + 3 CJK font subsets (~8 MB compressed /
           # ~10.9 MB uncompressed) + Hermes bundle (~6 MB) + resources => ~66.7 MB baseline
           # (~62-64 MB with lucide-react-native on-demand Babel transform).
-          # Hard redline set at 75 MB to keep meaningful headroom while catching real regressions.
-          REDLINE_MB=75
+          # Bundled offline TTS adds libglint_tts.so + 2 GGUF assets (~7-8 MB) => ~73-75 MB.
+          # Hard redline set at 85 MB to keep meaningful headroom while catching real regressions.
+          REDLINE_MB=85
           REDLINE_BYTES=$((REDLINE_MB * 1024 * 1024))
           echo "APK_BYTES=$BYTES"
           echo "APK_MB=$MB"
@@ -388,11 +530,11 @@ jobs:
           if [ "$BYTES" -gt "$REDLINE_BYTES" ]; then
             REDLINE_FAILED=1
             REDLINE_STATUS="FAIL"
-            echo "75MB_REDLINE: FAIL ($MB MB > ${REDLINE_MB} MB)"
-            echo "::error::APK size ${MB} MB exceeds ${REDLINE_MB} MB redline (baseline: uncompressed .so ~22 MB + DEX ~16 MB + 3 CJK font subsets ~8 MB + Hermes bundle ~6 MB)."
+            echo "85MB_REDLINE: FAIL ($MB MB > ${REDLINE_MB} MB)"
+            echo "::error::APK size ${MB} MB exceeds ${REDLINE_MB} MB redline (baseline: uncompressed .so ~22 MB + DEX ~16 MB + 3 CJK font subsets ~8 MB + Hermes bundle ~6 MB + bundled TTS libglint_tts.so and 2 GGUF assets ~7-8 MB)."
           else
             REDLINE_STATUS="PASS"
-            echo "75MB_REDLINE: PASS ($MB MB <= ${REDLINE_MB} MB)"
+            echo "85MB_REDLINE: PASS ($MB MB <= ${REDLINE_MB} MB)"
           fi
           {
             echo "## APK report"
@@ -402,7 +544,7 @@ jobs:
             echo "| exact bytes | $BYTES |"
             echo "| size (MB) | $MB |"
             echo "| ${REDLINE_MB}MB redline | $REDLINE_STATUS |"
-            echo "| baseline breakdown | uncompressed .so ~22 MB + DEX ~16 MB + 3 CJK fonts ~8 MB + Hermes ~6 MB |"
+            echo "| baseline breakdown | uncompressed .so ~22 MB + DEX ~16 MB + 3 CJK fonts ~8 MB + Hermes ~6 MB + bundled TTS libglint_tts.so + 2 GGUF assets ~7-8 MB |"
           } >> "$GITHUB_STEP_SUMMARY"
           echo ""
           echo "## Largest 15 entries (uncompressed)" >> "$GITHUB_STEP_SUMMARY"
@@ -435,6 +577,71 @@ jobs:
           awk -F'\t' '$2 ~ /\.ttf$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv" \
             >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Bundled TTS assets (.gguf)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          awk -F'\t' '$2 ~ /\.gguf$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv" \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          # Hard APK packaging assertions: single-ABI glint-tts library + 2 bundled GGUF assets.
+          TARGET_ABI="${{ inputs.target_abi || 'arm64-v8a' }}"
+          ENTRY_LIST="$RUNNER_TEMP/apk-entry-names.txt"
+          unzip -Z1 "$APK" > "$ENTRY_LIST"
+          grep -qx "lib/${TARGET_ABI}/libglint_tts.so" "$ENTRY_LIST" \
+            || { echo "::error::APK missing lib/${TARGET_ABI}/libglint_tts.so"; exit 1; }
+          OTHER_TTS_SO=$(grep -E '^lib/[^/]+/libglint_tts\.so$' "$ENTRY_LIST" \
+            | grep -v "^lib/${TARGET_ABI}/libglint_tts\.so$" || true)
+          if [ -n "$OTHER_TTS_SO" ]; then
+            echo "::error::APK contains libglint_tts.so for non-target ABI(s): $OTHER_TTS_SO"
+            exit 1
+          fi
+          # 全 APK 单 ABI 目录断言：所有 lib/<abi>/ 只能是 TARGET_ABI（不限于 libglint_tts.so）。
+          LIB_ABIS=$(grep -E '^lib/[^/]+/' "$ENTRY_LIST" | sed -E 's#^lib/([^/]+)/.*#\1#' | sort -u)
+          if [ "$LIB_ABIS" != "$TARGET_ABI" ]; then
+            echo "::error::APK contains non-target ABI lib directories: ${LIB_ABIS} (expected only ${TARGET_ABI})"
+            exit 1
+          fi
+          grep -qx "assets/tts/mili-yomi-zh-q4_1.gguf" "$ENTRY_LIST" \
+            || { echo "::error::APK missing assets/tts/mili-yomi-zh-q4_1.gguf"; exit 1; }
+          grep -qx "assets/tts/mili-tts-zh-suqing-q8_0.gguf" "$ENTRY_LIST" \
+            || { echo "::error::APK missing assets/tts/mili-tts-zh-suqing-q8_0.gguf"; exit 1; }
+
+          # APK 内未压缩 .so 的 16KB 文件偏移对齐校验。
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign -type f | sort -V | tail -1)
+          [ -n "$ZIPALIGN" ] && [ -x "$ZIPALIGN" ] \
+            || { echo "::error::zipalign not found under ANDROID_HOME/build-tools."; exit 1; }
+          "$ZIPALIGN" -c -P 16 -v 4 "$APK" > "$RUNNER_TEMP/zipalign-16k.txt" \
+            || { echo "::error::zipalign -c -P 16 -v 4 failed: APK .so 16KB alignment invalid."; exit 1; }
+          echo "zipalign 16KB alignment verified."
+
+          # 从打好的 APK 现场解包重算两个 GGUF 的字节数与 SHA-256，断言逐字节一致。
+          verify_apk_gguf() {
+            local entry="$1"
+            local expected_size="$2"
+            local expected_sha="$3"
+            local out="$RUNNER_TEMP/apk-asset-$(basename "$entry")"
+            unzip -p "$APK" "$entry" > "$out" \
+              || { echo "::error::Failed to extract $entry from APK."; rm -f "$out"; exit 1; }
+            local actual_size actual_sha
+            actual_size=$(stat -c%s "$out")
+            actual_sha=$(sha256sum "$out" | awk '{print $1}')
+            rm -f "$out"
+            if [ "$actual_size" != "$expected_size" ]; then
+              echo "::error::APK asset $entry size mismatch: expected $expected_size, got $actual_size"
+              exit 1
+            fi
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "::error::APK asset $entry SHA-256 mismatch: expected $expected_sha, got $actual_sha"
+              exit 1
+            fi
+            echo "Verified APK asset $entry ($actual_size bytes, sha256 $actual_sha)"
+          }
+          verify_apk_gguf "assets/tts/mili-yomi-zh-q4_1.gguf" "1969088" "fe32d8f5f578ffae197ff47a2e3851adc4b15ceafe1a2394245f40fe69d10a7d"
+          verify_apk_gguf "assets/tts/mili-tts-zh-suqing-q8_0.gguf" "5054688" "37d2f9f1754fe12b677038dc17d2cbfef2ca4c29d0d1af244312efb31af5c8f0"
+
+          echo "APK asset assertions passed: ${TARGET_ABI} libglint_tts.so + 2 bundled GGUF assets present, no foreign ABI library."
+          echo "APK hard assertions passed: single ABI ${TARGET_ABI}, zipalign 16KB aligned, 2 GGUF assets verified from APK."
 
           # Console echo of the same evidence, so it is visible in the raw log too.
           echo "--- top 15 entries ---"
@@ -447,6 +654,13 @@ jobs:
             printf '%s\n' "$TTF_LINES"
           else
             echo "WARNING: no .ttf entry found in APK — check expo-font asset packaging."
+          fi
+          echo "--- .gguf entries ---"
+          GGUF_LINES=$(awk -F'\t' '$2 ~ /\.gguf$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv")
+          if [ -n "$GGUF_LINES" ]; then
+            printf '%s\n' "$GGUF_LINES"
+          else
+            echo "WARNING: no .gguf entry found in APK — check glint-tts bundled asset packaging."
           fi
           if [ "$REDLINE_FAILED" -eq 1 ]; then
             exit 1

@@ -46,3 +46,6 @@ Thumbs.db
 # Native build folders (generated in cloud CI, never committed)
 apps/mobile/android/
 apps/mobile/ios/
+apps/mobile/modules/glint-tts/rust/target/
+apps/mobile/modules/glint-tts/android/src/main/jniLibs/
+apps/mobile/modules/glint-tts/android/src/main/assets/tts/*.gguf

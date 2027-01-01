@@ -72,6 +72,16 @@ All dimensions in the nine baseline sections below are iOS points (1pt = 1dp on 
 - **全章统一排印**：全章统一字号 / 行高 / 段距；正文显式 `textBreakStrategy="simple"`，禁用 `textAlign: 'justify'`。
 - **`Aa` 面板排版控件**：新增「排版间距」三档（紧凑 / 标准 / 宽松）与「段首缩进」开关（开启 / 关闭，默认开启），切换后即时落库并重排落点。
 
+### PO-1c · 离线中文听书（MiliTTS / `VAN-421`）
+
+- **离线引擎**：纯中文离线 MiliTTS 引擎（`glint-tts` 本地原生模块，Rust + Android 前台服务），不依赖联网即可朗读；默认随包内置 `苏晴` 音色（`mili-tts-zh-suqing-q8_0.gguf`，5.05 MB）与 `yomi` 分词模型（`mili-yomi-zh-q4_1.gguf`，1.97 MB）；`林溪`、`陆川` 音色按需下载（本地校验字节数与 SHA-256）并支持本地删除（删除在用音色自动回落到 `苏晴`）。
+- **阅读器听书入口与播控**：阅读器顶栏「Aa」旁新增耳机入口键（`ReaderAudioKey`，48×48dp 热区 + 36×36dp 视觉圆）；阅读器底部挂载极简播控条（`ReaderTtsMiniBar`，高 64dp，左侧信息区点击展开听书控制面板，右侧播放/暂停、下一句、退出听书三键），面板 `ReaderTtsPanel` 提供主播控、语速四档（0.8x / 1.0x / 1.2x / 1.5x）、定时关闭六档（关闭 / 15 / 30 / 45 / 60 分 / 播完本章）与音色管理（下载 / 取消 / 重试 / 删除）。
+- **逐句高亮与自动跟随**：分页模式以非侵入式覆盖层渲染当前朗读句柔和底色（`white` / `warm` / `night` 三档纸色各一套半透明底色，正文对比度保持 ≥ 4.5:1），朗读句不在当前页时自动翻页；滚动模式句内内联高亮，用户手动翻看后自动跟随暂停 6 秒并显示「回到朗读位置」浮标，绝不劫持用户手势。
+- **视觉与触控红线**：听书入口、播控条与控制面板严格沿用阅读器三档护眼纸色（`paper / ink / ink2 / hairline`），零阴影、零模糊、零渐变；所有可点热区 ≥ 48×48dp，图标全部来自 `lucide-react-native`；圆角视图描边宽度恒定，只切换颜色；音色行左右动作拆分为平级 `Pressable`，绝不嵌套。
+- **有效阅读时长联动**：听书时长经原生 `drainListeningSeconds` 排空后按 60 秒分片写入 `recordActiveReadingTime`（触发当日 180 秒阅读奖励）；本本书前台朗读时暂停前台 1 秒 tick，避免同一秒重复记两次。
+- **查阅隔离**：`evidence_preview` 只读查阅层绝不渲染听书入口、播控条、浮标与控制面板，不订阅、不调用任何播放控制 API，也不打断另一本书的后台朗读。
+- **物理返回键**：面板展开时先收起面板；面板收起时退出阅读器并保存进度，保持后台继续播音（显式「退出听书」才彻底停止前台服务与通知栏控制）。
+
 ### PO-2 · 全局深浅色模式与轻阅读器护眼三色协同
 
 - **全局深浅色模式（`light` / `dark` / `system`）**：设置页「外观与深浅色」支持在 **浅色**、**深色**、**跟随系统** 三档间无闪烁瞬切，偏好写入本地 `app_meta`（`app_theme_mode`），默认 `light`（纸面日间 Baize Folio），零改变既有浅色视觉；深色采用 **Baize Nocturne（深松台呢 + 夜墨纸面）** 语义色板，禁用纯黑与死白，海报色（11 键 `poster`）与浅色完全一致、不改书封色相。
@@ -168,6 +178,9 @@ All dimensions in the nine baseline sections below are iOS points (1pt = 1dp on 
 
 - **禁止依赖**：明确禁止引入 `expo-blur` 与 `expo-linear-gradient`。对应规范第 6 节「no blur materials, no glass, no gradients」——不使用毛玻璃、渐变、内阴影；分隔靠 hairline，层级靠纸与台呢的对比。
 - 依赖引入需经评审：任何新增原生模块都必须说明 Android 权限、包体增量与 minSdk 影响；不得为视觉效果引入上述两类库。
+- **离线听书引擎与包体登记（`glint-tts` 本地模块，MiliTTS / `VAN-421`）**：
+  - 包体：单 ABI Release APK 红线 `<= 85 MB`（基线约 67 MB + `libglint_tts.so` 与 2 个内置 `.gguf` 约 7–8 MB）；CI 硬断言 `lib/<target_abi>/libglint_tts.so` 与两个内置 `.gguf` 打包完整、无非目标 ABI 的 `libglint_tts.so`，并对 `libglint_tts.so` 的 `LOAD` 段校验 16KB 页对齐（≥ `0x4000`）。
+  - 权限：`glint-tts` 模块 Manifest 声明 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK`（minSdk 保持 26）；Android 13+ 通知权限 `POST_NOTIFICATIONS` 由应用已接入的 `expo-notifications` 承接；前台服务在章尾保留 5 秒宽限期以支持锁屏无缝续播下一章。
 
 ---
 
