@@ -30,6 +30,8 @@ export { createExpoNotificationScheduler } from './expo-notification-port';
 export {
   REMINDER_TIME_PRESETS,
   buildAiProviderChips,
+  describeAiApiKeyHint,
+  describeAiBaseUrlHint,
   describeAiProvider,
   describeClubRoleLabel,
   describeClubSyncStatusLine,

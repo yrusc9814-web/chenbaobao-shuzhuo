@@ -12,7 +12,10 @@ import {
   cancelThemeReveal,
   captureThemeRevealSnapshot,
   startThemeReveal,
+  type ThemeRevealDirection,
 } from '../../modules/glint-theme-reveal/src';
+
+export type { ThemeRevealDirection } from '../../modules/glint-theme-reveal/src';
 
 /** 揭幕圆心（屏幕 dp 坐标）。 */
 export interface ThemeTransitionOrigin {
@@ -26,11 +29,11 @@ export interface ThemeTransitionOptions {
   readonly reducedMotion?: boolean;
 }
 
-/** 原生墨水扩散揭幕默认时长（毫秒）。 */
-export const THEME_REVEAL_DURATION_MS = 350;
+/** 原生双向墨水揭幕默认时长（毫秒）。 */
+export const THEME_REVEAL_DURATION_MS = 520;
 
 /** 单飞锁超时兜底时长（毫秒）：超过后自动释放，避免异常路径永久锁死。 */
-export const THEME_TRANSITION_LOCK_FALLBACK_MS = 550;
+export const THEME_TRANSITION_LOCK_FALLBACK_MS = 980;
 
 let transitionLocked = false;
 let lockFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -127,6 +130,7 @@ export async function runThemeTransition(params: {
   readonly origin?: ThemeTransitionOrigin;
   readonly commit: () => void;
   readonly durationMs?: number;
+  readonly direction?: ThemeRevealDirection;
 }): Promise<void> {
   if (!acquireThemeTransitionLock()) {
     params.commit();
@@ -161,6 +165,7 @@ export async function runThemeTransition(params: {
         params.origin?.x ?? -1,
         params.origin?.y ?? -1,
         params.durationMs ?? THEME_REVEAL_DURATION_MS,
+        params.direction ?? 'expand',
       );
     } catch {
       // 揭幕失败静默降级：状态已落定，不影响交互。

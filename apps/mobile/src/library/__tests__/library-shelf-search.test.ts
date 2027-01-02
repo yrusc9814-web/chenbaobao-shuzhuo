@@ -29,10 +29,23 @@ describe('书房顶部书架去重与全部藏书搜索接线', () => {
     expect(source).toContain('accessibilityLabel="清空搜索"');
     expect(source).toContain('width: 48,');
     expect(source).toContain('height: 48,');
-    expect(source).toContain('isSearching ? `${filteredBooks.length} / ${books.length} 册` : `${books.length} 册`');
+    expect(source).toContain('isFiltering\n                  ? `${filteredBooks.length} / ${books.length} 册`\n                  : `${books.length} 册`');
     expect(source).toContain('没有找到匹配的藏书，换个书名或作者试试');
     expect(source).toContain('label="清空搜索"');
     expect(source).toContain('keyboardShouldPersistTaps="handled"');
+  });
+
+  it('全部藏书分类筛选接线：动态分类选项、联合过滤、空态重置筛选', () => {
+    expect(source).toContain('const [selectedCategory, setSelectedCategory] = useState<BookCategoryFilterKey>(\'all\');');
+    expect(source).toContain('buildAvailableCategoryFilters(books)');
+    expect(source).toContain('filterBooksByCategory(searchFilteredBooks, selectedCategory)');
+    expect(source).toContain('const isCategoryFiltered = selectedCategory !== \'all\';');
+    expect(source).toContain('const isFiltering = isSearching || isCategoryFiltered;');
+    expect(source).toContain('setSelectedCategory(\'all\');');
+    expect(source).toContain('accessibilityLabel={`筛选分类：${option.label}`}');
+    expect(source).toContain('当前分类下没有匹配的藏书');
+    expect(source).toContain('label="重置筛选"');
+    expect(source).toContain('accessibilityLabel="重置筛选"');
   });
 
   it('N09：handleOpenBook 开头收起搜索态键盘，防止遮挡单书详情底栏', () => {

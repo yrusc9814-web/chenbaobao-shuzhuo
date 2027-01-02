@@ -4,11 +4,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { AI_PROVIDERS, DEFAULT_AI_BASE_URLS, DEFAULT_AI_MODELS } from '@glint/core';
+import type { AiModelDescriptor } from '@glint/core';
 
 import {
+  AI_MODEL_PICKER_VISIBLE_LIMIT,
   REMINDER_TIME_PRESETS,
   buildAiProviderChips,
+  describeAiApiKeyHint,
+  describeAiBaseUrlHint,
   describeAiProvider,
+  filterAiModelOptions,
   formatReminderTime,
   isReminderPresetSelected,
   maskStoredApiKey,
@@ -130,6 +135,31 @@ describe('placeholderBaseUrl / placeholderModel', () => {
   });
 });
 
+describe('describeAiApiKeyHint / describeAiBaseUrlHint', () => {
+  it('OpenAI 兼容显式提示 DeepSeek 与硅基流动', () => {
+    const keyHint = describeAiApiKeyHint('openai_compatible');
+    expect(keyHint).toContain('DeepSeek');
+    expect(keyHint).toContain('硅基流动');
+    expect(keyHint).toContain('Base URL');
+
+    const baseUrlHint = describeAiBaseUrlHint('openai_compatible');
+    expect(baseUrlHint).toContain('DeepSeek');
+    expect(baseUrlHint).toContain('硅基流动');
+  });
+
+  it('gemini / anthropic 使用各自简明提示', () => {
+    expect(describeAiApiKeyHint('gemini')).toBe('保存后只写入系统安全存储，可随时清除。');
+    expect(describeAiApiKeyHint('anthropic')).toBe('保存后只写入系统安全存储，可随时清除。');
+    expect(describeAiBaseUrlHint('gemini')).toBe('留空则使用该厂商默认地址。');
+    expect(describeAiBaseUrlHint('anthropic')).toBe('留空则使用该厂商默认地址。');
+  });
+
+  it('未知厂商回落 OpenAI 兼容提示', () => {
+    expect(describeAiApiKeyHint('unknown')).toBe(describeAiApiKeyHint('openai_compatible'));
+    expect(describeAiBaseUrlHint('unknown')).toBe(describeAiBaseUrlHint('openai_compatible'));
+  });
+});
+
 describe('summarizeSyncStatus', () => {
   it('有待同步记录时展示待同步条数', () => {
     const summary = summarizeSyncStatus({
@@ -162,5 +192,57 @@ describe('permissionGuidanceCopy', () => {
   it('包含「通知权限尚未开启」', () => {
     expect(permissionGuidanceCopy()).toContain('通知权限尚未开启');
     expect(permissionGuidanceCopy()).toContain('系统设置');
+    expect(permissionGuidanceCopy()).toContain('“陈饱饱书桌”');
+    expect(permissionGuidanceCopy()).not.toContain('“书见”');
+  });
+});
+
+describe('filterAiModelOptions', () => {
+  const models: readonly AiModelDescriptor[] = [
+    { id: 'gpt-4o-mini', displayName: 'GPT 4o mini' },
+    { id: 'gpt-4.1' },
+    { id: 'claude-sonnet-4-5', displayName: 'Claude Sonnet' },
+    { id: 'GEMINI-PRO', displayName: 'Gemini Pro' },
+  ];
+
+  it('空查询（含全空白）返回全部且无隐藏', () => {
+    const empty = filterAiModelOptions(models, '');
+    expect(empty.visible).toEqual(models);
+    expect(empty.totalMatched).toBe(4);
+    expect(empty.hiddenCount).toBe(0);
+
+    const blank = filterAiModelOptions(models, '   ');
+    expect(blank.visible).toHaveLength(4);
+    expect(blank.hiddenCount).toBe(0);
+  });
+
+  it('大小写不敏感同时匹配 id 与 displayName', () => {
+    const byDisplay = filterAiModelOptions(models, 'SONNET');
+    expect(byDisplay.visible.map((item) => item.id)).toEqual(['claude-sonnet-4-5']);
+    expect(byDisplay.totalMatched).toBe(1);
+    expect(byDisplay.hiddenCount).toBe(0);
+
+    const byId = filterAiModelOptions(models, '  gemini ');
+    expect(byId.visible.map((item) => item.id)).toEqual(['GEMINI-PRO']);
+
+    const noMatch = filterAiModelOptions(models, 'none-such');
+    expect(noMatch.visible).toHaveLength(0);
+    expect(noMatch.totalMatched).toBe(0);
+    expect(noMatch.hiddenCount).toBe(0);
+  });
+
+  it('超过上限截断并给出 hiddenCount', () => {
+    const many: readonly AiModelDescriptor[] = Array.from({ length: 45 }, (_, index) => ({
+      id: `model-${String(index).padStart(2, '0')}`,
+    }));
+    expect(AI_MODEL_PICKER_VISIBLE_LIMIT).toBe(40);
+    const result = filterAiModelOptions(many, '  ');
+    expect(result.visible).toHaveLength(40);
+    expect(result.totalMatched).toBe(45);
+    expect(result.hiddenCount).toBe(5);
+
+    const limited = filterAiModelOptions(many, '', 3);
+    expect(limited.visible).toHaveLength(3);
+    expect(limited.hiddenCount).toBe(42);
   });
 });

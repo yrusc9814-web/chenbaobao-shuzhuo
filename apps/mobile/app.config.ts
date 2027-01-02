@@ -1,7 +1,7 @@
 import type { ExpoConfig } from 'expo/config';
 
 const config: ExpoConfig = {
-  name: 'Glint',
+  name: '陈饱饱书桌',
   slug: 'glint',
   version: '0.1.0',
   scheme: 'glint',

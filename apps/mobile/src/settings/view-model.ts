@@ -9,6 +9,7 @@ import {
   DEFAULT_AI_BASE_URLS,
   DEFAULT_AI_MODELS,
 } from '@glint/core';
+import type { AiModelDescriptor } from '@glint/core';
 import type { AppThemeMode } from '../db/app-meta';
 
 /** 提醒时间预设。 */
@@ -127,6 +128,22 @@ export function placeholderModel(provider: string): string {
     : DEFAULT_AI_MODELS.openai_compatible;
 }
 
+/** API Key 输入框辅助说明：OpenAI 兼容显式提示 DeepSeek / 硅基流动填写方式。 */
+export function describeAiApiKeyHint(provider: string): string {
+  if (provider === 'gemini' || provider === 'anthropic') {
+    return '保存后只写入系统安全存储，可随时清除。';
+  }
+  return '支持 OpenAI / DeepSeek / 硅基流动等；非 OpenAI 请展开下方高级选项填写 Base URL。密钥只存入系统安全存储。';
+}
+
+/** Base URL 输入框辅助说明。 */
+export function describeAiBaseUrlHint(provider: string): string {
+  if (provider === 'gemini' || provider === 'anthropic') {
+    return '留空则使用该厂商默认地址。';
+  }
+  return '留空默认使用 OpenAI 官方地址；DeepSeek / 硅基流动等请填写对应接口地址（通常以 /v1 结尾）。';
+}
+
 /** 同步状态三行摘要。 */
 export interface SyncStatusSummary {
   readonly queueLabel: string;
@@ -151,7 +168,7 @@ export function summarizeSyncStatus(input: {
 
 /** 通知权限引导文案。 */
 export function permissionGuidanceCopy(): string {
-  return '通知权限尚未开启：请在系统设置中允许“书见”发送通知，再打开每日提醒。';
+  return '通知权限尚未开启：请在系统设置中允许“陈饱饱书桌”发送通知，再打开每日提醒。';
 }
 
 // ---------------------------------------------------------------------------
@@ -270,22 +287,28 @@ export function describeClubSectionSummary(input: {
 /**
  * 打开设置页时初始展开的手风琴区块。
  *
- * 只有 `initialSection === 'club'` 才展开书院区；其余打开方式（null / undefined /
- * 其它值）返回 null，四行全部收起，保持设置页首屏安静。
+ * `'club'` 展开书院区、`'ai'` 展开 AI 伴读与简评区；其余打开方式（null /
+ * undefined / 其它值）返回 null，四行全部收起，保持设置页首屏安静。
  */
 export function resolveInitialExpandedSection(
   initialSection: SettingsInitialSection | null | undefined,
 ): SettingsAccordionSection | null {
-  return initialSection === 'club' ? 'club' : null;
+  if (initialSection === 'club') {
+    return 'club';
+  }
+  if (initialSection === 'ai') {
+    return 'ai';
+  }
+  return null;
 }
 
 /**
  * 设置页打开时直达的区块。
  *
- * `'club'` 用于书院页「去设置页加入书院」：打开后自动滚动到「书院与同步」，
- * 不让新书友先停在顶部的 AI 伴读 API Key 配置区。
+ * - `'club'`：书院页「去设置页加入书院」打开后自动滚动到「书院与同步」；
+ * - `'ai'`：对练 / 伴读「去设置」打开后直达展开「AI 伴读与简评」配置区。
  */
-export type SettingsInitialSection = 'club';
+export type SettingsInitialSection = 'club' | 'ai';
 
 /**
  * 未加入书院时的同步提示（只渲染这一条，不重复展示状态行与待同步行）。
@@ -301,22 +324,67 @@ export function describeUnboundClubSyncLine(pendingOutboxCount: number): string 
 }
 
 /**
- * 是否需要在打开设置页时滚动到书院区块。
+ * 是否需要在打开设置页时滚动到目标区块。
  *
- * 只有明确传入 `initialSection === 'club'` 且书院区块已布局（y 为有限数）才返回
- * 目标滚动位置；其余打开方式返回 null（停在顶部，不强制滚动）。
+ * - `initialSection === 'club'` 取书院区块 y；
+ * - `initialSection === 'ai'` 取 AI 区块 y（第三参缺省为 null，向后兼容旧调用）；
+ * - 目标区块已布局（y 为有限非负数）才返回目标滚动位置；其余返回 null。
  */
 export function resolveInitialSectionScrollY(
   initialSection: string | null | undefined,
-  sectionY: number | null,
+  clubSectionY: number | null,
+  aiSectionY: number | null = null,
 ): number | null {
-  if (initialSection !== 'club' || sectionY === null) {
-    return null;
-  }
-  if (!Number.isFinite(sectionY) || sectionY < 0) {
+  const sectionY =
+    initialSection === 'club'
+      ? clubSectionY
+      : initialSection === 'ai'
+        ? aiSectionY
+        : null;
+  if (sectionY === null || !Number.isFinite(sectionY) || sectionY < 0) {
     return null;
   }
   return sectionY;
+}
+
+/** 模型选择面板首屏最多渲染的条数（超出部分提示输入关键词缩小范围）。 */
+export const AI_MODEL_PICKER_VISIBLE_LIMIT = 40;
+
+/**
+ * 按关键词过滤模型列表并截断展示条数（纯函数，UI 与单测共用）。
+ *
+ * - 空查询（trim 后）匹配全部；
+ * - 大小写不敏感同时匹配 `id` 与 `displayName`；
+ * - 超过 `limit` 截断，`hiddenCount = totalMatched - visible.length`。
+ */
+export function filterAiModelOptions(
+  models: readonly AiModelDescriptor[],
+  query: string,
+  limit: number = AI_MODEL_PICKER_VISIBLE_LIMIT,
+): {
+  readonly visible: readonly AiModelDescriptor[];
+  readonly hiddenCount: number;
+  readonly totalMatched: number;
+} {
+  const keyword = query.trim().toLowerCase();
+  const matched =
+    keyword.length === 0
+      ? models
+      : models.filter((model) => {
+          if (model.id.toLowerCase().includes(keyword)) {
+            return true;
+          }
+          return (
+            model.displayName !== undefined &&
+            model.displayName.toLowerCase().includes(keyword)
+          );
+        });
+  const visible = matched.slice(0, limit);
+  return {
+    visible,
+    hiddenCount: matched.length - visible.length,
+    totalMatched: matched.length,
+  };
 }
 
 // ---------------------------------------------------------------------------

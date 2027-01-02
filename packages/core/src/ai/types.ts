@@ -154,12 +154,18 @@ export interface AiAbortSignal {
   readonly removeEventListener?: (type: 'abort', listener: () => void) => void;
 }
 
-/** 平台无关的 fetch 请求描述。 */
+/** 平台无关的 fetch 请求描述（GET 请求无 body 键，兼容 Android Hermes `fetch`）。 */
 export interface AiFetchRequestInit {
-  readonly method: 'POST';
+  readonly method: 'POST' | 'GET';
   readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
+  readonly body?: string;
   readonly signal?: AiAbortSignal;
+}
+
+/** 模型列表项：`id` 为请求模型时使用的模型标识，`displayName` 为可选的展示名。 */
+export interface AiModelDescriptor {
+  readonly id: string;
+  readonly displayName?: string;
 }
 
 /** 平台无关的 fetch 响应：只需要状态码与文本体。 */

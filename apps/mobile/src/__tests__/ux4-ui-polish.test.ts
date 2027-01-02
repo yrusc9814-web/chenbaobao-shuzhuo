@@ -444,9 +444,9 @@ describe('P4 书房四列海报架未读文案去截断', () => {
     expect(morph).toContain('caption={book.compactCaption ?? book.caption}');
   });
 
-  it('toShelfMorphBook 未读且有正文时给「N 章 · 未读」，不改 captionFor 原值', () => {
-    expect(viewModel).toContain('percent <= 0 && book.chapterCount > 0');
-    expect(viewModel).toContain('`${book.chapterCount} 章 · 未读`');
+  it('toShelfMorphBook 未读且有正文时给「两字分类简称 · 未读」，不改 captionFor 原值', () => {
+    expect(viewModel).toContain('percent <= 0');
+    expect(viewModel).toContain('`${short} · 未读`');
     expect(viewModel).toContain('compactCaption');
     // 单书详情 / 通栏详单的完整文案保持不变
     expect(viewModel).toContain('`共 ${book.chapterCount} 章 · 尚未开读`');

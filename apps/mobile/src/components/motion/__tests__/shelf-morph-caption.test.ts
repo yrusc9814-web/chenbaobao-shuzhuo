@@ -29,4 +29,38 @@ describe('GridToListLayoutMorph 详单作者拼接', () => {
   it('海报架模式仍使用 compactCaption 回落原 caption', () => {
     expect(source).toContain('caption={book.compactCaption ?? book.caption}');
   });
+
+  it('ShelfMorphBook 新增可选 categoryLabel 与 intro 字段', () => {
+    expect(source).toContain('readonly categoryLabel?: string;');
+    expect(source).toContain('readonly intro?: string;');
+  });
+
+  it('详单模式渲染静态分类小签（ink2、无边框 wash 底）与最多 2 行精炼简介', () => {
+    expect(source).toMatch(
+      /<SansText\s+variant="caption"\s+numberOfLines=\{1\}\s+style=\{styles\.listCategoryText\}\s*>/,
+    );
+    expect(source).toContain('listCategoryText: {\n    color: colors.ink2,\n  },');
+    expect(source).toMatch(
+      /<SansText\s+variant="meta"\s+numberOfLines=\{2\}\s+style=\{styles\.listIntro\}\s*>/,
+    );
+    expect(source).toContain('listIntro: {\n    marginTop: 3,\n    color: colors.ink2,\n  },');
+    expect(source).toContain('backgroundColor: colors.wash,');
+    // 详单分类小签是静态 View，绝不使用可点击 Chip 伪装按钮。
+    const listStart = source.indexOf('<View style={styles.listBody}>');
+    const listEnd = source.indexOf('</View>', source.indexOf('<ProgressLine', listStart));
+    const listBody = source.slice(listStart, listEnd);
+    expect(listBody).not.toContain('<Chip');
+  });
+});
+
+describe('Vinyl3dPerspectiveShelf 0% 未读文案统一', () => {
+  const source = readSource('../Vinyl3dPerspectiveShelf.tsx');
+
+  it('未开读显示「尚未开读」、读完显示「已读完」、进行中保留百分比', () => {
+    expect(source).toContain(
+      "percent <= 0 ? '尚未开读' : percent >= 100 ? '已读完' : `读了 ${percent}%`",
+    );
+    expect(source).toContain("{`${focusedBook?.author ?? ''} · ${progressLabel}`}");
+    expect(source).not.toContain('· 读了 ${percent}%');
+  });
 });

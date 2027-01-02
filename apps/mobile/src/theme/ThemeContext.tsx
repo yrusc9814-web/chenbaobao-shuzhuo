@@ -151,7 +151,7 @@ export function ThemeProvider({
       const safeMode = isAppThemeMode(nextMode) ? nextMode : DEFAULT_APP_THEME_MODE;
       const locked = isThemeTransitionLocked();
       if (options !== undefined && locked) {
-        // 350ms 揭幕窗口内的带 options UI 连点：忽略重入，不更新状态、不持久化。
+        // 520ms 揭幕窗口内的带 options UI 连点：忽略重入，不更新状态、不持久化。
         return;
       }
       userOverrodeRef.current = true;
@@ -200,7 +200,8 @@ export function ThemeProvider({
         options?.reducedMotion !== true &&
         isNativeThemeRevealAvailable();
       if (canReveal) {
-        void runThemeTransition({ origin: options?.origin, commit });
+        const direction = nextResolved === 'dark' ? 'expand' : 'shrink';
+        void runThemeTransition({ origin: options?.origin, direction, commit });
         return;
       }
       commit();

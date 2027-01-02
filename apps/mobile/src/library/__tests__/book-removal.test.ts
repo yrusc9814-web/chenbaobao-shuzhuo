@@ -434,7 +434,7 @@ describe('AC5/AC6 BookDetailContent：入口、二次确认与交互约束', () 
   it('确认移除使用 48dp 锈橙描边白底胶囊，继续阅读是唯一实心键', () => {
     const card = source.slice(removalCardIndex, tailGapUsageIndex);
     expect(source.match(/<KeyCapsule\b/g)).toHaveLength(1);
-    expect(source).toMatch(/<KeyCapsule\s+label="继续阅读"/);
+    expect(source).toMatch(/<KeyCapsule\s+label=\{resolveBookPrimaryReadLabel\(book\.progress\)\}/);
     expect(card).not.toContain('<KeyCapsule');
     const confirm = sliceBetween(card, '<Pressable\n              onPress={() => {\n                void handleConfirmRemoval();', '</Pressable>');
     expect(confirm).toContain('styles.removalConfirmButton');
@@ -454,6 +454,14 @@ describe('AC5/AC6 BookDetailContent：入口、二次确认与交互约束', () 
     expect(labelStyle).toContain("fontWeight: '600',");
     expect(source).toMatch(/removalConfirmDisabled: \{\s*opacity: 0\.5,\s*\}/);
     expect(source).toMatch(/pressed: \{\s*opacity: 0\.7,\s*\}/);
+  });
+
+  it('详情页主阅读键 0% 进度显示「开始阅读」，有进度显示「继续阅读」', () => {
+    expect(source).toContain('export function resolveBookPrimaryReadLabel(');
+    expect(source).toContain(
+      'return typeof progress === \'number\' && Number.isFinite(progress) && progress > 0',
+    );
+    expect(source).toContain("? '继续阅读'\n    : '开始阅读';");
   });
 
   it('二次确认接线：预览 → 文案 → 默认关闭共享开关 → onDeleteBook；失败留详情', () => {

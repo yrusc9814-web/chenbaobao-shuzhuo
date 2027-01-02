@@ -1,15 +1,19 @@
 /**
- * 全局主题切换编排单测（VAN-426）。
+ * 全局主题切换编排单测（VAN-426 / VAN-441）。
  *
  * 覆盖：
- * - (a) 明暗翻转完整时序：抓快照 → 提交 → 双帧 → 揭幕（坐标与 350ms）；
+ * - (a) 明暗翻转完整时序：抓快照 → 提交 → 双帧 → 揭幕（坐标、520ms 与方向参数）；
  * - (b) 同明暗切换（浅色系统下 light → system）同步提交，不触发原生揭幕；
  * - (c) 减弱动态跳过原生揭幕；
  * - (d) 快照返回 false 或抛异常时静默降级，状态与持久化照常生效且释放单飞锁；
- * - (e) 单飞锁防叠加与 550ms 兜底自动解锁；
+ * - (e) 单飞锁防叠加与 980ms 兜底自动解锁；
  * - (f) AppState 离开前台取消揭幕并释放单飞锁；
- * - extractTouchOrigin 与 cancelThemeTransition 的边界行为。
+ * - extractTouchOrigin 与 cancelThemeTransition 的边界行为；
+ * - ThemeProvider 按明暗翻转方向透传 expand / shrink；
+ * - Kotlin 原生源码静态契约：双向恒定羽化、禁 BlurMaskFilter、首帧防闪与 Promise 单次结算。
  */
+import { readFileSync } from 'node:fs';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => {
@@ -194,7 +198,7 @@ afterEach(() => {
 });
 
 describe('runThemeTransition 时序与降级', () => {
-  it('(a) 明暗翻转完整时序：快照 → 提交 → 双帧 → 揭幕，坐标与 350ms 准确', async () => {
+  it('(a) 明暗翻转完整时序：快照 → 提交 → 双帧 → 揭幕，坐标与 520ms 准确', async () => {
     installRafStub();
     const events: string[] = [];
     mocks.capture.mockImplementation(async () => {
@@ -202,7 +206,9 @@ describe('runThemeTransition 时序与降级', () => {
       return true;
     });
     mocks.start.mockImplementation(async (...args: unknown[]) => {
-      events.push(`start:${String(args[0])},${String(args[1])},${String(args[2])}`);
+      events.push(
+        `start:${String(args[0])},${String(args[1])},${String(args[2])},${String(args[3])}`,
+      );
       return true;
     });
 
@@ -222,9 +228,9 @@ describe('runThemeTransition 时序与降级', () => {
     await flushFrame();
     await pending;
 
-    expect(events).toEqual(['capture', 'commit', 'start:120,340,350']);
-    expect(THEME_REVEAL_DURATION_MS).toBe(350);
-    expect(mocks.start).toHaveBeenCalledWith(120, 340, 350);
+    expect(events).toEqual(['capture', 'commit', 'start:120,340,520,expand']);
+    expect(THEME_REVEAL_DURATION_MS).toBe(520);
+    expect(mocks.start).toHaveBeenCalledWith(120, 340, 520, 'expand');
     expect(isThemeTransitionLocked()).toBe(false);
   });
 
@@ -237,7 +243,22 @@ describe('runThemeTransition 时序与降级', () => {
     await flushFrame();
     await flushFrame();
     await pending;
-    expect(mocks.start).toHaveBeenCalledWith(-1, -1, 350);
+    expect(mocks.start).toHaveBeenCalledWith(-1, -1, 520, 'expand');
+  });
+
+  it('(a) 显式传入 shrink 方向时原样透传给原生桥接', async () => {
+    installRafStub();
+    const commit = vi.fn();
+    const pending = runThemeTransition({
+      origin: { x: 20, y: 30 },
+      direction: 'shrink',
+      commit,
+    });
+    await settle();
+    await flushFrame();
+    await flushFrame();
+    await pending;
+    expect(mocks.start).toHaveBeenCalledWith(20, 30, 520, 'shrink');
   });
 
   it('(b) 同明暗切换（浅色系统下 light → system）同步更新，不触发快照与揭幕', async () => {
@@ -442,9 +463,9 @@ describe('runThemeTransition 时序与降级', () => {
     expect(isThemeTransitionLocked()).toBe(true);
   });
 
-  it('(e) 单飞锁 550ms 兜底定时器到点自动解锁', () => {
+  it('(e) 单飞锁 980ms 兜底定时器到点自动解锁', () => {
     vi.useFakeTimers();
-    expect(THEME_TRANSITION_LOCK_FALLBACK_MS).toBe(550);
+    expect(THEME_TRANSITION_LOCK_FALLBACK_MS).toBe(980);
     expect(acquireThemeTransitionLock()).toBe(true);
 
     vi.advanceTimersByTime(THEME_TRANSITION_LOCK_FALLBACK_MS - 1);
@@ -512,5 +533,110 @@ describe('extractTouchOrigin 边界', () => {
       nativeEvent: { pageX: '1', pageY: 2 },
     } as unknown as GestureResponderEvent;
     expect(extractTouchOrigin(wrongTypeEvent)).toBeUndefined();
+  });
+});
+
+describe('ThemeProvider 双向揭幕方向透传', () => {
+  it('浅→深切换透传 expand（入夜向外漫开）', async () => {
+    installRafStub();
+    const persistMode = vi.fn(() => Promise.resolve());
+    const value = renderProvider({ initialMode: 'light', persistMode });
+    expect(value.isDark).toBe(false);
+
+    value.setThemeMode('dark', { origin: { x: 12, y: 34 }, reducedMotion: false });
+    await settle();
+    await flushFrame();
+    await flushFrame();
+
+    expect(mocks.capture).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledWith(12, 34, 520, 'expand');
+    expect(isThemeTransitionLocked()).toBe(false);
+  });
+
+  it('深→浅切换透传 shrink（回昼向太阳键收拢）', async () => {
+    installRafStub();
+    const persistMode = vi.fn(() => Promise.resolve());
+    const value = renderProvider({ initialMode: 'dark', persistMode });
+    expect(value.isDark).toBe(true);
+
+    value.setThemeMode('light', { origin: { x: 300, y: 40 }, reducedMotion: false });
+    await settle();
+    await flushFrame();
+    await flushFrame();
+
+    expect(mocks.capture).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledWith(300, 40, 520, 'shrink');
+    expect(isThemeTransitionLocked()).toBe(false);
+  });
+});
+
+describe('Kotlin 原生双向揭幕源码契约', () => {
+  function readKotlin(relativePath: string): string {
+    const url = new URL(relativePath, import.meta.url);
+    const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+    return readFileSync(filePath, 'utf8');
+  }
+
+  const overlaySource = readKotlin(
+    '../../../modules/glint-theme-reveal/android/src/main/java/com/glint/themereveal/ThemeRevealOverlayView.kt',
+  );
+  const moduleSource = readKotlin(
+    '../../../modules/glint-theme-reveal/android/src/main/java/com/glint/themereveal/GlintThemeRevealModule.kt',
+  );
+
+  it('OverlayView 具备 revealStarted 防首帧闪露与双向恒定羽化', () => {
+    expect(overlaySource).toContain('revealStarted');
+    expect(overlaySource).toContain('maxRadius + featherPx');
+    expect(overlaySource).toContain('PorterDuff.Mode.DST_OUT');
+    expect(overlaySource).toContain('PorterDuff.Mode.DST_IN');
+    expect(overlaySource).toContain('canvas.drawRect(');
+    expect(overlaySource).not.toContain('BlurMaskFilter');
+    expect(overlaySource).toContain('PathInterpolator(0.22f, 1f, 0.36f, 1f)');
+    expect(overlaySource).toContain('enum class RevealDirection { EXPAND, SHRINK }');
+    expect(overlaySource).toContain('ringStops[0] = innerStop');
+    expect(overlaySource).not.toContain('ringStops[0] = 0f');
+  });
+
+  it('SHRINK 分支在绘制快照前具备 currentRadius <= 0f 早退 return', () => {
+    const onDrawStart = overlaySource.indexOf('override fun onDraw');
+    expect(onDrawStart).toBeGreaterThan(-1);
+    const shrinkGuard = overlaySource.indexOf(
+      'direction == RevealDirection.SHRINK && currentRadius <= 0f',
+      onDrawStart,
+    );
+    expect(shrinkGuard).toBeGreaterThan(onDrawStart);
+    const returnIdx = overlaySource.indexOf('return', shrinkGuard);
+    expect(returnIdx).toBeGreaterThan(shrinkGuard);
+    const drawIdx = overlaySource.indexOf(
+      'canvas.drawBitmap(snapshot, 0f, 0f, null)',
+      returnIdx,
+    );
+    expect(drawIdx).toBeGreaterThan(returnIdx);
+  });
+
+  it('OverlayView release() 显式清空 shader 缓存与状态', () => {
+    const releaseStart = overlaySource.indexOf('fun release()');
+    expect(releaseStart).toBeGreaterThan(-1);
+    const releaseBlock = overlaySource.slice(releaseStart);
+    expect(releaseBlock).toContain('maskPaint.shader = null');
+    expect(releaseBlock).toContain('ringPaint.shader = null');
+    expect(releaseBlock).toContain('lastMaskRadius = -1f');
+    expect(releaseBlock).toContain('lastRingRadius = -1f');
+    expect(releaseBlock).toContain('lastRingPeakAlpha = -1');
+    expect(releaseBlock).toContain('revealStarted = false');
+  });
+
+  it('Module 具备 1-VSync postOnAnimation 对齐与单次 Promise 结算防悬挂守卫', () => {
+    expect(moduleSource).toContain('postOnAnimation');
+    expect(moduleSource).toContain('removeCallbacks');
+    expect(moduleSource).toContain('RevealPromiseGuard');
+    expect(moduleSource).toContain('resolveOnce(false)');
+    expect(moduleSource).toContain('resolveOnce(completed)');
+    expect(moduleSource).toContain('activePromiseGuard === guard && overlay === current');
+    expect(moduleSource).toContain('clearPendingStart');
+    expect(moduleSource).toContain('if (durationMs <= 0) 520 else durationMs.coerceAtMost(2000)');
+    expect(moduleSource).toContain('direction == "shrink"');
   });
 });

@@ -55,6 +55,8 @@ export interface VinylShelfBook {
   readonly progress: number;
   /** 一句话简介。 */
   readonly intro: string;
+  /** 中文分类标签（可选，兼容既有静态样本）。 */
+  readonly categoryLabel?: string;
   readonly hue: PosterHue;
   readonly motif: PosterMotif;
 }
@@ -693,8 +695,17 @@ export function Vinyl3dPerspectiveShelf({
       : focusedProgress >= 1
         ? 100
         : Math.min(99, Math.round(focusedProgress * 100));
+  const progressLabel =
+    percent <= 0 ? '尚未开读' : percent >= 100 ? '已读完' : `读了 ${percent}%`;
   const positionLabel =
     bookCount === 0 ? '暂无藏书' : `第 ${focusedIndex + 1} / ${bookCount} 册`;
+  // 分类 + 精炼简介：空项跳过；全部为空也给不换行占位符，锁死单行恒高不塌陷。
+  const focusedIntroParts = [
+    focusedBook?.categoryLabel?.trim() ?? '',
+    focusedBook?.intro?.trim() ?? '',
+  ].filter((part) => part.length > 0);
+  const focusedIntroLine =
+    focusedIntroParts.length > 0 ? focusedIntroParts.join(' · ') : '\u00A0';
   const titleColor = felt ? colors.onBaize : colors.ink;
   const metaColor = felt ? colors.onBaize2 : colors.ink2;
   const captionColor = felt ? colors.onBaize3 : colors.ink3;
@@ -738,7 +749,15 @@ export function Vinyl3dPerspectiveShelf({
           {focusedBook?.title ?? ''}
         </SerifText>
         <SansText variant="caption" numberOfLines={1} style={{ color: metaColor }}>
-          {`${focusedBook?.author ?? ''} · 读了 ${percent}%`}
+          {`${focusedBook?.author ?? ''} · ${progressLabel}`}
+        </SansText>
+        <SansText
+          variant="caption"
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={[styles.focusedIntro, { color: metaColor }]}
+        >
+          {focusedIntroLine}
         </SansText>
         <View style={styles.controlsRow}>
           <RoundKey
@@ -801,6 +820,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginTop: spacing.s4,
     rowGap: spacing.s2,
+  },
+  /** 单行恒高：严格 1 行 + 尾部省略，横向切书时下方书架不发生垂直跳动。 */
+  focusedIntro: {
+    alignSelf: 'stretch',
+    textAlign: 'center',
   },
   controlsRow: {
     flexDirection: 'row',

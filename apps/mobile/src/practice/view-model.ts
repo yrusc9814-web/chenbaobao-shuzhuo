@@ -829,6 +829,74 @@ export function resolveRoleplayTurnEffect(input: {
 export const ROLEPLAY_HISTORY_TITLE = '往期复盘';
 export const ROLEPLAY_HISTORY_EMPTY = '还没有完成过的对练，跑完三轮后会自动留档。';
 
+/** 情境对练首屏默认展示的情境卡片数量上限（超过后提供「展开全部」）。 */
+export const ROLEPLAY_INITIAL_SCENARIO_LIMIT = 6;
+
+/** 情境选择区顶部标题：「选择对练情境（共 N 个）」，非法计数回落 0。 */
+export function formatRoleplayScenarioPickerHeading(totalCount: number): string {
+  const safeCount = Number.isFinite(totalCount) ? Math.max(0, Math.trunc(totalCount)) : 0;
+  return `选择对练情境（共 ${safeCount} 个）`;
+}
+
+/**
+ * 情境列表首屏截断：展开态或数量不超过上限时返回全部；
+ * 否则按条目上的 `bookId` 分桶做 Round-Robin 轮询抽样，让首屏卡片
+ * 尽量覆盖不同书籍（不动 SQL 排序，展开全部仍保持完整原书序），
+ * 并给出 `hiddenCount`。无 `bookId` 的条目落入同一桶，行为等价于原先顺序截断。
+ */
+export function sliceVisibleRoleplayScenarios<T>(
+  scenarios: readonly T[],
+  expanded: boolean,
+  limit: number = ROLEPLAY_INITIAL_SCENARIO_LIMIT,
+): { readonly visible: readonly T[]; readonly hiddenCount: number } {
+  const safeLimit = Number.isFinite(limit)
+    ? Math.max(0, Math.trunc(limit))
+    : ROLEPLAY_INITIAL_SCENARIO_LIMIT;
+  if (expanded || scenarios.length <= safeLimit) {
+    return { visible: scenarios, hiddenCount: 0 };
+  }
+  if (safeLimit === 0) {
+    return { visible: [], hiddenCount: scenarios.length };
+  }
+  const buckets = new Map<string, T[]>();
+  for (const item of scenarios) {
+    const rawBookId =
+      typeof item === 'object' && item !== null && 'bookId' in item
+        ? (item as { readonly bookId?: unknown }).bookId
+        : undefined;
+    const key = typeof rawBookId === 'string' && rawBookId.length > 0 ? rawBookId : '';
+    const existing = buckets.get(key);
+    if (existing === undefined) {
+      buckets.set(key, [item]);
+    } else {
+      existing.push(item);
+    }
+  }
+  const groups = Array.from(buckets.values());
+  const visible: T[] = [];
+  let round = 0;
+  while (visible.length < safeLimit) {
+    let addedInRound = false;
+    for (const group of groups) {
+      if (round < group.length) {
+        visible.push(group[round]!);
+        addedInRound = true;
+        if (visible.length >= safeLimit) {
+          break;
+        }
+      }
+    }
+    if (!addedInRound) {
+      break;
+    }
+    round += 1;
+  }
+  return {
+    visible,
+    hiddenCount: scenarios.length - visible.length,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* 目录刷新时的会话校验决策（M3.5-D / C-M01, C-M02）                     */
 /* ------------------------------------------------------------------ */

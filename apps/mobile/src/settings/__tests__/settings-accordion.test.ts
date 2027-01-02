@@ -190,12 +190,12 @@ describe('describeClubSectionSummary', () => {
 });
 
 describe('resolveInitialExpandedSection', () => {
-  it("只有 'club' 才展开书院区，其余全部收起", () => {
+  it("'club' 展开书院区，'ai' 展开 AI 区，其余全部收起", () => {
     expect(resolveInitialExpandedSection('club')).toBe('club');
+    expect(resolveInitialExpandedSection('ai')).toBe('ai');
     expect(resolveInitialExpandedSection(null)).toBeNull();
     expect(resolveInitialExpandedSection(undefined)).toBeNull();
     expect(resolveInitialExpandedSection('appearance' as never)).toBeNull();
-    expect(resolveInitialExpandedSection('ai' as never)).toBeNull();
     expect(resolveInitialExpandedSection('reminder' as never)).toBeNull();
     expect(resolveInitialExpandedSection('' as never)).toBeNull();
     expect(resolveInitialExpandedSection(42 as never)).toBeNull();
@@ -282,13 +282,14 @@ describe('SettingsOverlay 手风琴接线（源码断言）', () => {
     expect(source).toContain('chevronKey: {\n    minWidth: 48,\n    minHeight: 48,');
   });
 
-  it('书院行外层锚点与初始滚动定位 effect 原文保留', () => {
+  it('书院 / AI 区块外层锚点与初始滚动定位 effect 原文保留', () => {
     expect(source).toContain('<View collapsable={false} onLayout={handleClubSectionLayout}>');
+    expect(source).toContain('<View collapsable={false} onLayout={handleAiSectionLayout}>');
     expect(source).toContain(
-      'const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY);',
+      'const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY, aiSectionY);',
     );
     expect(source).toContain(
-      '}, [aiHydrated, clubSectionY, driverReady, initialSection, scrollRef]);',
+      '}, [aiHydrated, aiSectionY, clubSectionY, driverReady, initialSection, scrollRef]);',
     );
   });
 

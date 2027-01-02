@@ -27,7 +27,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
-import { resolveShelfLayout, SansText, SerifText, useTheme } from '../../theme';
+import { radii, resolveShelfLayout, SansText, SerifText, useTheme } from '../../theme';
 import type { ThemeColors } from '../../theme';
 import { Chip, Hairline, ProgressLine } from '../primitives';
 import { PosterCover } from '../PosterCover';
@@ -52,6 +52,10 @@ export interface ShelfMorphBook {
   readonly caption?: string;
   /** 四列海报架窄列专用的缩短文案；缺省时回落 `caption`（详单始终用完整 `caption`）。 */
   readonly compactCaption?: string;
+  /** 中文分类标签；详单模式渲染为静态小签（不可点击）。 */
+  readonly categoryLabel?: string;
+  /** 精炼简介（1–2 句）；详单模式最多展示 2 行。 */
+  readonly intro?: string;
   readonly hue?: PosterHue;
   readonly motif?: PosterMotif;
 }
@@ -243,56 +247,83 @@ export function GridToListLayoutMorph({
           </View>
         ) : (
           <View>
-            {books.map((book, index) => (
-              <Animated.View key={book.bookId} {...itemMotionProps}>
-                {index === 0 ? null : <Hairline />}
-                <Pressable
-                  onPress={
-                    onSelectBook === undefined
-                      ? undefined
-                      : () => onSelectBook(book.bookId)
-                  }
-                  // 只有真的能点时才声明按钮角色，避免读屏给出假动作。
-                  accessibilityRole={
-                    onSelectBook === undefined ? undefined : 'button'
-                  }
-                  accessibilityLabel={book.title}
-                  style={({ pressed }) => [
-                    styles.listRow,
-                    pressed ? styles.pressed : null,
-                  ]}
-                >
-                  <PosterCover
-                    bookId={book.bookId}
-                    width={LIST_COVER_WIDTH}
-                    title={book.title}
-                    hue={book.hue}
-                    motif={book.motif}
-                    showCoverTitle={false}
-                  />
-                  <View style={styles.listBody}>
-                    <SerifText
-                      variant="name"
-                      numberOfLines={1}
-                      style={styles.listTitle}
-                    >
-                      {book.title}
-                    </SerifText>
-                    <SansText
-                      variant="meta"
-                      numberOfLines={1}
-                      style={styles.listCaption}
-                    >
-                      {listCaption(book)}
-                    </SansText>
-                    <ProgressLine
-                      progress={book.progress}
-                      style={styles.listProgress}
+            {books.map((book, index) => {
+              const categoryLabel =
+                typeof book.categoryLabel === 'string' ? book.categoryLabel.trim() : '';
+              const intro = typeof book.intro === 'string' ? book.intro.trim() : '';
+              return (
+                <Animated.View key={book.bookId} {...itemMotionProps}>
+                  {index === 0 ? null : <Hairline />}
+                  <Pressable
+                    onPress={
+                      onSelectBook === undefined
+                        ? undefined
+                        : () => onSelectBook(book.bookId)
+                    }
+                    // 只有真的能点时才声明按钮角色，避免读屏给出假动作。
+                    accessibilityRole={
+                      onSelectBook === undefined ? undefined : 'button'
+                    }
+                    accessibilityLabel={book.title}
+                    style={({ pressed }) => [
+                      styles.listRow,
+                      pressed ? styles.pressed : null,
+                    ]}
+                  >
+                    <PosterCover
+                      bookId={book.bookId}
+                      width={LIST_COVER_WIDTH}
+                      title={book.title}
+                      hue={book.hue}
+                      motif={book.motif}
+                      showCoverTitle={false}
                     />
-                  </View>
-                </Pressable>
-              </Animated.View>
-            ))}
+                    <View style={styles.listBody}>
+                      <View style={styles.listTitleRow}>
+                        <SerifText
+                          variant="name"
+                          numberOfLines={1}
+                          style={styles.listTitle}
+                        >
+                          {book.title}
+                        </SerifText>
+                        {categoryLabel.length > 0 ? (
+                          <View style={styles.listCategoryTag}>
+                            <SansText
+                              variant="caption"
+                              numberOfLines={1}
+                              style={styles.listCategoryText}
+                            >
+                              {categoryLabel}
+                            </SansText>
+                          </View>
+                        ) : null}
+                      </View>
+                      {intro.length > 0 ? (
+                        <SansText
+                          variant="meta"
+                          numberOfLines={2}
+                          style={styles.listIntro}
+                        >
+                          {intro}
+                        </SansText>
+                      ) : null}
+                      <SansText
+                        variant="meta"
+                        numberOfLines={1}
+                        style={styles.listCaption}
+                      >
+                        {listCaption(book)}
+                      </SansText>
+                      <ProgressLine
+                        progress={book.progress}
+                        style={styles.listProgress}
+                      />
+                    </View>
+                  </Pressable>
+                </Animated.View>
+              );
+            })}
           </View>
         )}
       </Animated.View>
@@ -365,8 +396,29 @@ function createStyles(colors: ThemeColors) {
     flex: 1,
     justifyContent: 'center',
   },
+  listTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 6,
+  },
   listTitle: {
+    flexShrink: 1,
     color: colors.ink,
+  },
+  /** 静态分类小签：极淡 wash 底、无边框，绝不做成可点击的胶囊按钮。 */
+  listCategoryTag: {
+    flexShrink: 0,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radii.bar,
+    backgroundColor: colors.wash,
+  },
+  listCategoryText: {
+    color: colors.ink2,
+  },
+  listIntro: {
+    marginTop: 3,
+    color: colors.ink2,
   },
   listCaption: {
     marginTop: 3,

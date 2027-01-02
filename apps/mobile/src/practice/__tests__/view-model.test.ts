@@ -34,10 +34,12 @@ import type {
 import { practiceAnswerKey } from '../types';
 import {
   ROLEPLAY_HISTORY_EMPTY,
+  ROLEPLAY_INITIAL_SCENARIO_LIMIT,
   ROLEPLAY_SCENARIO_EMPTY,
   ROLEPLAY_KEY_MISSING_HINT,
   answersForSession,
   firstSentence,
+  formatRoleplayScenarioPickerHeading,
   performLeaveDrillForOrdinary,
   practiceModeLabel,
   questionTypeLabel,
@@ -66,6 +68,7 @@ import {
   roleplaySummaryHeadline,
   rubricLines,
   scopeChipLabel,
+  sliceVisibleRoleplayScenarios,
   sourceFor,
   SUBJECTIVE_SELF_RATE_LABELS,
   subjectiveAnswerHeadline,
@@ -1059,5 +1062,131 @@ describe('小测题型筛选与空状态文案（VAN-323）', () => {
       forceNew: true,
       scopeQuestionType: null,
     });
+  });
+});
+
+describe('情境对练首屏卡片引导（批次 19C / VAN-440）', () => {
+  it('formatRoleplayScenarioPickerHeading：正常 / 小数 / 非法计数', () => {
+    expect(formatRoleplayScenarioPickerHeading(0)).toBe('选择对练情境（共 0 个）');
+    expect(formatRoleplayScenarioPickerHeading(8)).toBe('选择对练情境（共 8 个）');
+    expect(formatRoleplayScenarioPickerHeading(3.9)).toBe('选择对练情境（共 3 个）');
+    expect(formatRoleplayScenarioPickerHeading(-2)).toBe('选择对练情境（共 0 个）');
+    expect(formatRoleplayScenarioPickerHeading(Number.NaN)).toBe('选择对练情境（共 0 个）');
+  });
+
+  it('sliceVisibleRoleplayScenarios：首屏前 6 条、展开全量、边界计数', () => {
+    const scenarios = Array.from({ length: 9 }, (_, index) => `s${index}`);
+    expect(ROLEPLAY_INITIAL_SCENARIO_LIMIT).toBe(6);
+
+    const collapsed = sliceVisibleRoleplayScenarios(scenarios, false);
+    expect(collapsed.visible).toEqual(['s0', 's1', 's2', 's3', 's4', 's5']);
+    expect(collapsed.hiddenCount).toBe(3);
+
+    const expanded = sliceVisibleRoleplayScenarios(scenarios, true);
+    expect(expanded.visible).toEqual(scenarios);
+    expect(expanded.hiddenCount).toBe(0);
+
+    const exact = sliceVisibleRoleplayScenarios(scenarios.slice(0, 6), false);
+    expect(exact.visible).toHaveLength(6);
+    expect(exact.hiddenCount).toBe(0);
+
+    const fewer = sliceVisibleRoleplayScenarios(scenarios.slice(0, 2), false);
+    expect(fewer.visible).toHaveLength(2);
+    expect(fewer.hiddenCount).toBe(0);
+
+    const customLimit = sliceVisibleRoleplayScenarios(scenarios, false, 4);
+    expect(customLimit.visible).toHaveLength(4);
+    expect(customLimit.hiddenCount).toBe(5);
+  });
+
+  it('sliceVisibleRoleplayScenarios：多书作用域收起态跨书轮询，展开态保持完整原书序', () => {
+    const bookOne = Array.from({ length: 6 }, (_, index) => ({
+      bookId: 'book-1',
+      id: `book-1-${index + 1}`,
+    }));
+    const restBooks = Array.from({ length: 5 }, (_, bookIndex) =>
+      Array.from({ length: 2 }, (_, index) => ({
+        bookId: `book-${bookIndex + 2}`,
+        id: `book-${bookIndex + 2}-${index + 1}`,
+      })),
+    ).flat();
+    const scenarios = [...bookOne, ...restBooks];
+    expect(scenarios).toHaveLength(16);
+
+    const collapsed = sliceVisibleRoleplayScenarios(scenarios, false);
+    expect(collapsed.visible).toHaveLength(6);
+    expect(new Set(collapsed.visible.map((item) => item.bookId)).size).toBe(6);
+    expect(collapsed.visible.map((item) => item.id)).toEqual([
+      'book-1-1',
+      'book-2-1',
+      'book-3-1',
+      'book-4-1',
+      'book-5-1',
+      'book-6-1',
+    ]);
+    expect(collapsed.hiddenCount).toBe(10);
+
+    const expanded = sliceVisibleRoleplayScenarios(scenarios, true);
+    expect(expanded.visible).toEqual(scenarios);
+    expect(expanded.hiddenCount).toBe(0);
+  });
+
+  it('sliceVisibleRoleplayScenarios：两本书交替抽样', () => {
+    const scenarios = [
+      { bookId: 'A', id: 'A1' },
+      { bookId: 'A', id: 'A2' },
+      { bookId: 'A', id: 'A3' },
+      { bookId: 'A', id: 'A4' },
+      { bookId: 'B', id: 'B1' },
+      { bookId: 'B', id: 'B2' },
+      { bookId: 'B', id: 'B3' },
+      { bookId: 'B', id: 'B4' },
+    ];
+    const collapsed = sliceVisibleRoleplayScenarios(scenarios, false);
+    expect(collapsed.visible.map((item) => item.id)).toEqual([
+      'A1',
+      'B1',
+      'A2',
+      'B2',
+      'A3',
+      'B3',
+    ]);
+    expect(collapsed.hiddenCount).toBe(2);
+  });
+
+  it('sliceVisibleRoleplayScenarios：单书作用域保持原顺序', () => {
+    const scenarios = Array.from({ length: 8 }, (_, index) => ({
+      bookId: 'A',
+      id: `A${index + 1}`,
+    }));
+    const collapsed = sliceVisibleRoleplayScenarios(scenarios, false);
+    expect(collapsed.visible.map((item) => item.id)).toEqual([
+      'A1',
+      'A2',
+      'A3',
+      'A4',
+      'A5',
+      'A6',
+    ]);
+    expect(collapsed.hiddenCount).toBe(2);
+  });
+
+  it('sliceVisibleRoleplayScenarios：limit 为 0 / 负数 / NaN 的边界行为', () => {
+    const scenarios = Array.from({ length: 8 }, (_, index) => ({
+      bookId: `book-${index % 2}`,
+      id: `s${index}`,
+    }));
+
+    const zero = sliceVisibleRoleplayScenarios(scenarios, false, 0);
+    expect(zero.visible).toEqual([]);
+    expect(zero.hiddenCount).toBe(8);
+
+    const negative = sliceVisibleRoleplayScenarios(scenarios, false, -3);
+    expect(negative.visible).toEqual([]);
+    expect(negative.hiddenCount).toBe(8);
+
+    const notANumber = sliceVisibleRoleplayScenarios(scenarios, false, Number.NaN);
+    expect(notANumber.visible).toHaveLength(ROLEPLAY_INITIAL_SCENARIO_LIMIT);
+    expect(notANumber.hiddenCount).toBe(8 - ROLEPLAY_INITIAL_SCENARIO_LIMIT);
   });
 });

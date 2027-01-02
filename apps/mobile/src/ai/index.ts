@@ -64,3 +64,19 @@ export type {
   RoleplayTurnSuccess,
   RunReaderRoleplayTurnOptions,
 } from './roleplay-runner';
+
+export {
+  AI_CROSS_ORIGIN_BLOCKED_MESSAGE,
+  AI_MODEL_KEY_MISSING_MESSAGE,
+  AI_SAVE_CROSS_ORIGIN_BLOCKED_MESSAGE,
+  AI_SAVE_STORAGE_READ_FAILED_MESSAGE,
+  checkSafeAiSettingsSave,
+  fetchAvailableAiModels,
+  isCrossOriginStoredKeyBlocked,
+} from './list-models';
+export type {
+  FetchAiModelsOutcome,
+  FetchAvailableAiModelsOptions,
+  SafeAiSaveCheckResult,
+  SavedAiOrigin,
+} from './list-models';

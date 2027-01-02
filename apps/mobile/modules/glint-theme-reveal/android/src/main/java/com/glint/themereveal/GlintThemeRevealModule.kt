@@ -22,11 +22,26 @@ class GlintThemeRevealModule : Module() {
 
   private val mainHandler = Handler(Looper.getMainLooper())
 
+  /** 单次 Promise 落定守卫：保证 startReveal 的 Promise 至多 resolve 一次，绝不二次 resolve / 悬挂。 */
+  private class RevealPromiseGuard(private val promise: Promise) {
+    private val settled = AtomicBoolean(false)
+
+    fun resolveOnce(value: Boolean) {
+      if (settled.compareAndSet(false, true)) {
+        promise.resolve(value)
+      }
+    }
+  }
+
   // 以下字段仅在主线程读写。
   private var overlay: ThemeRevealOverlayView? = null
   private var overlayParent: ViewGroup? = null
   // 抓图代际：仅主线程读写；detachOverlay 与每次 captureWindowOnMain 开始均递增，用于作废晚到的 PixelCopy 回调。
   private var captureGeneration = 0L
+  // 1-VSync 首帧对齐等待窗口状态。
+  private var pendingStartRunnable: Runnable? = null
+  private var pendingStartView: ThemeRevealOverlayView? = null
+  private var activePromiseGuard: RevealPromiseGuard? = null
 
   override fun definition() = ModuleDefinition {
     Name("GlintThemeReveal")
@@ -37,9 +52,9 @@ class GlintThemeRevealModule : Module() {
       }
     }
 
-    AsyncFunction("startReveal") { originXDp: Double, originYDp: Double, durationMs: Int, promise: Promise ->
+    AsyncFunction("startReveal") { originXDp: Double, originYDp: Double, durationMs: Int, direction: String?, promise: Promise ->
       runOnMain {
-        startRevealOnMain(originXDp, originYDp, durationMs, promise)
+        startRevealOnMain(originXDp, originYDp, durationMs, direction, promise)
       }
     }
 
@@ -64,22 +79,37 @@ class GlintThemeRevealModule : Module() {
     }
   }
 
+  /** 清理 1-VSync 等待窗口内挂起的揭幕启动任务。 */
+  private fun clearPendingStart() {
+    val runnable = pendingStartRunnable
+    if (runnable != null) {
+      pendingStartView?.removeCallbacks(runnable)
+      mainHandler.removeCallbacks(runnable)
+    }
+    pendingStartRunnable = null
+    pendingStartView = null
+  }
+
   /**
    * 主线程卸载当前 Overlay 并释放快照，可重复调用。
-   * 字段先置空再移除视图，保证 release() 同步触发的 onEnd 回调重入时直接返回。
+   * 字段先置空再移除视图，保证 release() 同步触发的 onEnd 回调重入时直接返回；
+   * 1-VSync 等待窗口内退后台 / Activity 销毁 / cancelReveal 时，挂起的 Promise 必定以 false 落定。
    */
   private fun detachOverlay() {
     captureGeneration += 1
+    clearPendingStart()
+    val guard = activePromiseGuard
+    activePromiseGuard = null
     val view = overlay
     val parent = overlayParent
     overlay = null
     overlayParent = null
-    if (view == null) {
-      return
+    if (view != null) {
+      val host = parent ?: (view.parent as? ViewGroup)
+      host?.removeView(view)
+      view.release()
     }
-    val host = parent ?: (view.parent as? ViewGroup)
-    host?.removeView(view)
-    view.release()
+    guard?.resolveOnce(false)
   }
 
   private fun captureWindowOnMain(promise: Promise) {
@@ -200,7 +230,19 @@ class GlintThemeRevealModule : Module() {
     }
   }
 
-  private fun startRevealOnMain(originXDp: Double, originYDp: Double, durationMs: Int, promise: Promise) {
+  private fun startRevealOnMain(
+    originXDp: Double,
+    originYDp: Double,
+    durationMs: Int,
+    direction: String?,
+    promise: Promise
+  ) {
+    // 清理上一轮尚未落定的等待任务与 Promise，避免叠加两次揭幕或 Promise 悬挂。
+    if (pendingStartRunnable != null || activePromiseGuard != null) {
+      clearPendingStart()
+      activePromiseGuard?.resolveOnce(false)
+      activePromiseGuard = null
+    }
     val current = overlay
     if (current == null) {
       detachOverlay()
@@ -232,14 +274,47 @@ class GlintThemeRevealModule : Module() {
       centerY
     }
 
-    val duration = if (durationMs <= 0) 350 else durationMs.coerceAtMost(2000)
+    val revealDirection = if (direction == "shrink") {
+      ThemeRevealOverlayView.RevealDirection.SHRINK
+    } else {
+      ThemeRevealOverlayView.RevealDirection.EXPAND
+    }
+    val duration = if (durationMs <= 0) 520 else durationMs.coerceAtMost(2000)
 
-    current.startReveal(x, y, duration) {
-      runOnMain {
-        detachOverlay()
-        promise.resolve(true)
+    val guard = RevealPromiseGuard(promise)
+    activePromiseGuard = guard
+
+    // 等 1 个 VSync：让 React 提交的新主题先在底部完成首帧合成，再由 Overlay 揭幕，避免闪露旧帧 / 新帧错位。
+    val startRunnable = object : Runnable {
+      override fun run() {
+        if (pendingStartRunnable === this) {
+          pendingStartRunnable = null
+          pendingStartView = null
+        }
+        if (activePromiseGuard !== guard) {
+          return
+        }
+        if (overlay !== current || current.revealWidthPx() <= 0f || current.revealHeightPx() <= 0f) {
+          detachOverlay()
+          guard.resolveOnce(false)
+          return
+        }
+        current.startReveal(x, y, duration, revealDirection) { completed ->
+          runOnMain {
+            if (activePromiseGuard === guard && overlay === current) {
+              activePromiseGuard = null
+              detachOverlay()
+              guard.resolveOnce(completed)
+            } else {
+              guard.resolveOnce(false)
+            }
+          }
+        }
       }
     }
+    pendingStartRunnable = startRunnable
+    pendingStartView = current
+    current.postOnAnimation(startRunnable)
   }
 
   private fun recycleBitmap(bitmap: Bitmap) {

@@ -93,7 +93,7 @@ All dimensions in the nine baseline sections below are iOS points (1pt = 1dp on 
 - 夜读模式下正文、标题、辅助信息对比度均须 `≥ 4.5:1`；`ink2` / 链接使用 `#A9C4B7`（可读替代），`evidenceInk` 使用 `#F6C177`（`white` / `warm` 为 `#A8430B`）。
 - 海报色、书封、圆角与排印规则在阅读器内继续有效，只替换「纸底色」这一项。
 - **首页顶栏深浅色快捷按钮（方案 A，`VAN-426`）**：今日页顶栏「我的金句」与设置齿轮之间新增 48×48dp 圆形快捷键（台呢 `RoundKey`），深色时显示 `Sun` 图标、浅色时显示 `Moon` 图标，无障碍标签随状态在「切换到浅色模式 / 切换到深色模式」间切换，一键在浅色 / 深色间切换；与设置页「外观与深浅色」三档 `Chip` 共用同一 `setThemeMode` 入口，并一并透传点击圆心与减弱动态标记。
-- **全局深浅色 Android 原生零拷贝墨水扩散揭幕（`VAN-425`）**：仅当明暗实际翻转、未开启减弱动态且原生模块可用时启用——先抓取当前窗口快照（`PixelCopy`，60ms 超时回退 `decorView.draw`），提交新主题后以点击坐标为圆心做 350ms `CubicOut` 的 `DST_OUT` 圆形挖孔揭幕（单飞锁 350ms + 550ms 兜底解锁，连点不叠加第二层）；减弱动态 / 非原生 / 抓取失败时直接无闪烁瞬切。该动效作用于全局主题切换，与阅读器局部三档护眼纸色的 200ms 交叉淡化（`InkDropThemeFlip`）互不混用。
+- **全局深浅色 Android 原生双向恒定羽化墨水揭幕（`VAN-425` / `VAN-441`）**：仅当明暗实际翻转、未开启减弱动态且原生模块可用时启用——先抓取当前窗口快照（`PixelCopy`，60ms 超时回退 `decorView.draw`），提交新主题并以 `postOnAnimation` 等 1 个 VSync 让新主题在底层完成首帧合成后再揭幕（挂载 Overlay 后 `revealStarted` 为 `false` 期间只画满屏快照，杜绝首帧闪露）。入夜（浅→深）从月亮键以 `EXPAND`（`DST_OUT` 圆形挖孔）向外柔边漫开，回昼（深→浅）向太阳键以 `SHRINK`（`DST_IN` 全屏遮罩）柔边收拢；双向共用恒定 36–40dp（38dp）3-stop 径向渐变柔边 + `SRC_OVER` 淡深松墨晕环（`#08241B`，峰值 alpha ≤ 0.22），禁用 `BlurMaskFilter`，动画半径跑满 `0..maxRadius + featherPx` 消除四角尾帧跳变，`SHRINK` 归零帧直接露出下方新浅色界面；时长 `520ms`、`PathInterpolator(0.22, 1, 0.36, 1)`，单飞锁 `980ms` 兜底解锁，连点不叠加第二层，退后台 / Activity 销毁时挂起 Promise 单次 `false` 落定；减弱动态 / 非原生 / 抓取失败时直接无闪烁瞬切。该动效作用于全局主题切换，与阅读器局部三档护眼纸色的 200ms 交叉淡化（`InkDropThemeFlip`）互不混用。
 
 ### PO-2b · Baize Nocturne（深松台呢 + 夜墨纸面）语义 Token 对照表
 

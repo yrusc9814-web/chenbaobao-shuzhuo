@@ -86,6 +86,12 @@ import {
   toVinylShelfBook,
   withBookDetail,
 } from '../src/library/view-model';
+import {
+  buildAvailableCategoryFilters,
+  filterBooksByCategory,
+  resolveBookCategory,
+  type BookCategoryFilterKey,
+} from '../src/library/book-categories';
 import { getErrorCopy } from '@glint/core';
 import type { BookRemovalPreview, LibraryBookSummary } from '../src/db';
 import {
@@ -243,13 +249,21 @@ function LibraryTab({
     [recentShelf.books],
   );
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<BookCategoryFilterKey>('all');
   // N04：书架「海报架 / 详单」模式提升到 LibraryTab，搜索无结果临时卸载再恢复也不丢原模式。
   const [shelfMode, setShelfMode] = useState<ShelfMorphMode>('grid');
   const trimmedSearchQuery = searchQuery.trim();
   const isSearching = trimmedSearchQuery.length > 0;
-  const filteredBooks = useMemo(
+  const categoryOptions = useMemo(() => buildAvailableCategoryFilters(books), [books]);
+  const searchFilteredBooks = useMemo(
     () => filterLibraryBooks(books, searchQuery),
     [books, searchQuery],
+  );
+  const isCategoryFiltered = selectedCategory !== 'all';
+  const isFiltering = isSearching || isCategoryFiltered;
+  const filteredBooks = useMemo(
+    () => filterBooksByCategory(searchFilteredBooks, selectedCategory),
+    [searchFilteredBooks, selectedCategory],
   );
   const morphBooks = useMemo(
     () => filteredBooks.map(toShelfMorphBook),
@@ -258,6 +272,19 @@ function LibraryTab({
   const handleClearSearch = useCallback(() => {
     setSearchQuery('');
   }, []);
+  const handleResetLibraryFilters = useCallback(() => {
+    setSearchQuery('');
+    setSelectedCategory('all');
+  }, []);
+  // 当前选中分类在书库中已无书（如移除了该类最后一本）时自动回到「全部」。
+  useEffect(() => {
+    if (selectedCategory === 'all') {
+      return;
+    }
+    if (!categoryOptions.some((option) => option.key === selectedCategory)) {
+      setSelectedCategory('all');
+    }
+  }, [categoryOptions, selectedCategory]);
 
   /** 3D 书架焦点跨册：只记录当前居中书目，供 SheetBar 的详情入口使用。 */
   const handleVinylFocus = useCallback((book: VinylShelfBook) => {
@@ -429,7 +456,11 @@ function LibraryTab({
                   {cloudPacks.map((item) => {
                     const packId = item.entry.packId;
                     const isDownloading = downloadingPackId === packId;
-                    const metaParts = [item.entry.author, item.metaLabel];
+                    const metaParts = [
+                      resolveBookCategory(item.entry.packId).label,
+                      item.entry.author,
+                      item.metaLabel,
+                    ];
                     if (
                       item.status === 'update_available' &&
                       item.versionTransitionLabel !== null &&
@@ -494,7 +525,11 @@ function LibraryTab({
             ) : null}
             <SectionHead
               title="全部藏书"
-              count={isSearching ? `${filteredBooks.length} / ${books.length} 册` : `${books.length} 册`}
+              count={
+                isFiltering
+                  ? `${filteredBooks.length} / ${books.length} 册`
+                  : `${books.length} 册`
+              }
             />
             {books.length > 0 ? (
               <View style={styles.librarySearchRow}>
@@ -527,6 +562,42 @@ function LibraryTab({
                 ) : null}
               </View>
             ) : null}
+            {books.length > 0 && categoryOptions.length > 1 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={styles.libraryCategoryRow}
+              >
+                {categoryOptions.map((option) => {
+                  const selected = option.key === selectedCategory;
+                  return (
+                    <Pressable
+                      key={option.key}
+                      onPress={() => {
+                        setSelectedCategory(option.key);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`筛选分类：${option.label}`}
+                      accessibilityState={{ selected }}
+                      style={({ pressed }) => [
+                        styles.libraryCategoryKey,
+                        pressed ? styles.pressed : null,
+                      ]}
+                    >
+                      <Chip
+                        label={
+                          option.key === 'all'
+                            ? '全部'
+                            : `${option.label} ${option.count}`
+                        }
+                        selected={selected}
+                      />
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
             <View style={styles.sectionGap}>
               {books.length === 0 ? (
                 <SansText variant="meta" style={styles.shelfEmpty}>
@@ -535,15 +606,27 @@ function LibraryTab({
               ) : filteredBooks.length === 0 ? (
                 <View style={styles.librarySearchEmptyWrap}>
                   <SansText variant="meta" style={styles.shelfEmpty}>
-                    没有找到匹配的藏书，换个书名或作者试试
+                    {isCategoryFiltered
+                      ? '当前分类下没有匹配的藏书'
+                      : '没有找到匹配的藏书，换个书名或作者试试'}
                   </SansText>
-                  <QuietCapsule
-                    size="small"
-                    label="清空搜索"
-                    accessibilityLabel="清空搜索"
-                    onPress={handleClearSearch}
-                    style={styles.librarySearchClearCapsule}
-                  />
+                  {isCategoryFiltered ? (
+                    <QuietCapsule
+                      size="small"
+                      label="重置筛选"
+                      accessibilityLabel="重置筛选"
+                      onPress={handleResetLibraryFilters}
+                      style={styles.librarySearchClearCapsule}
+                    />
+                  ) : (
+                    <QuietCapsule
+                      size="small"
+                      label="清空搜索"
+                      accessibilityLabel="清空搜索"
+                      onPress={handleClearSearch}
+                      style={styles.librarySearchClearCapsule}
+                    />
+                  )}
                 </View>
               ) : (
                 <GridToListLayoutMorph
@@ -624,7 +707,7 @@ function ClubWelcome({
           把书读成自己的
         </SerifText>
         <SansText variant="body" style={styles.welcomeSubtitle}>
-          白泽书斋 · 亲友共读
+          陈饱饱书桌 · 亲友共读
         </SansText>
         <View style={styles.welcomeCovers}>
           <InsetCover
@@ -1089,7 +1172,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * 阅读器会话与当前页位置全部保留，返回键只关设置页，填完密钥即可回到原来那一页。
    */
   const handleNavigateToAiSettings = useCallback(() => {
-    setSettingsInitialSection(null);
+    setSettingsInitialSection('ai');
     setSettingsOpen(true);
   }, []);
 
@@ -1615,7 +1698,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         setActiveTab('today');
       },
       promptExitAgain: () => {
-        showPillToast({ message: '再按一次返回退出书见', kind: 'poke' });
+        showPillToast({ message: '再按一次返回退出陈饱饱书桌', kind: 'poke' });
       },
       exitApp: () => {
         BackHandler.exitApp();
@@ -1818,7 +1901,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 onOpenEvidence={handleOpenPracticeEvidence}
                 onDataChanged={handlePracticeDataChanged}
                 launchRequest={practiceLaunch}
-                onOpenSettings={handleOpenSettings}
+                onOpenSettings={handleNavigateToAiSettings}
               />
             </TabPane>
           ) : null}
@@ -2101,6 +2184,15 @@ function createStyles(colors: ThemeColors) {
     paddingTop: 4,
     alignItems: 'flex-start',
     rowGap: 8,
+  },
+  libraryCategoryRow: {
+    alignItems: 'center',
+    columnGap: 8,
+    paddingTop: 8,
+  },
+  libraryCategoryKey: {
+    minHeight: 48,
+    justifyContent: 'center',
   },
   librarySearchClearCapsule: {
     minHeight: 48,

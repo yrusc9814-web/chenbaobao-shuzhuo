@@ -111,15 +111,22 @@ describe('UX-06 邀请信息与系统分享', () => {
   });
 });
 
-describe('UX-07 设置页直达「书院与同步」', () => {
-  it('只有 initialSection === club 且已布局时才返回滚动目标', () => {
+describe('UX-07 设置页直达「书院与同步」/「AI 伴读与简评」', () => {
+  it('club / ai 定位各自取对应区块 y，未布局或非法值一律 null', () => {
     expect(resolveInitialSectionScrollY('club', 420)).toBe(420);
     expect(resolveInitialSectionScrollY('club', 0)).toBe(0);
     expect(resolveInitialSectionScrollY('club', null)).toBeNull();
     expect(resolveInitialSectionScrollY('club', Number.NaN)).toBeNull();
+    expect(resolveInitialSectionScrollY('club', -3)).toBeNull();
     expect(resolveInitialSectionScrollY(null, 420)).toBeNull();
     expect(resolveInitialSectionScrollY(undefined, 420)).toBeNull();
     expect(resolveInitialSectionScrollY('other', 420)).toBeNull();
+
+    expect(resolveInitialSectionScrollY('ai', 420, 88)).toBe(88);
+    expect(resolveInitialSectionScrollY('ai', 420, 0)).toBe(0);
+    expect(resolveInitialSectionScrollY('ai', 420, null)).toBeNull();
+    expect(resolveInitialSectionScrollY('ai', 420, Number.NaN)).toBeNull();
+    expect(resolveInitialSectionScrollY('ai', 420, -3)).toBeNull();
   });
 
   it('app/index：书院页与欢迎态入口传 club 定位，其余设置入口不强制滚动', () => {
@@ -138,26 +145,34 @@ describe('UX-07 设置页直达「书院与同步」', () => {
       /const handleOpenSettingsFromWelcome = useCallback\(\(\) => \{\s*setClubWelcome\(false\);\s*setSettingsInitialSection\('club'\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
     );
     // 普通打开入口 / 关闭设置页时清空，避免上次的 club 定位残留。
-    expect(appSource.match(/setSettingsInitialSection\(null\);/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(appSource.match(/setSettingsInitialSection\(null\);/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
     expect(appSource).toMatch(
       /const handleOpenSettings = useCallback\(\(\) => \{\s*setSettingsInitialSection\(null\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
     );
+    // 对练 / 阅读器「去设置」直达展开 AI 区。
     expect(appSource).toMatch(
-      /const handleNavigateToAiSettings = useCallback\(\(\) => \{\s*setSettingsInitialSection\(null\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
+      /const handleNavigateToAiSettings = useCallback\(\(\) => \{\s*setSettingsInitialSection\('ai'\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
     );
+    expect(appSource).toMatch(
+      /<PracticeTab[\s\S]*?onOpenSettings=\{handleNavigateToAiSettings\}/,
+    );
+    expect(appSource).toContain('onNavigateToSettings={handleNavigateToAiSettings}');
 
     const clubTabSource = readSource('../club/ClubTabView.tsx');
     expect(clubTabSource).toContain('label="去设置页加入书院" onPress={onOpenSettings}');
   });
 
-  it('SettingsOverlay：记录书院区 onLayout，并按定位标识量表滚动', () => {
+  it('SettingsOverlay：记录书院区 / AI 区 onLayout，并按定位标识量表滚动', () => {
     const source = readSource('../settings/SettingsOverlay.tsx');
     expect(source).toContain('readonly initialSection?: SettingsInitialSection | null;');
     expect(source).toContain('initialSection = null,');
     expect(source).toContain('<View collapsable={false} onLayout={handleClubSectionLayout}>');
-    expect(source).toContain('const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY);');
+    expect(source).toContain('<View collapsable={false} onLayout={handleAiSectionLayout}>');
+    expect(source).toContain(
+      'const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY, aiSectionY);',
+    );
     expect(source).toContain('scrollRef.current?.scrollTo({ y: targetY, animated: false });');
-    expect(source).toContain('}, [aiHydrated, clubSectionY, driverReady, initialSection, scrollRef]);');
+    expect(source).toContain('}, [aiHydrated, aiSectionY, clubSectionY, driverReady, initialSection, scrollRef]);');
   });
 });
 

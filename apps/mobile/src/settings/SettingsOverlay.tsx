@@ -23,7 +23,8 @@ import type { LayoutChangeEvent } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, ChevronDown, ChevronRight } from 'lucide-react-native';
 
-import type { AiProvider } from '@glint/core';
+import { getErrorCopy } from '@glint/core';
+import type { AiAbortSignal, AiModelDescriptor, AiProvider } from '@glint/core';
 
 import {
   Chip,
@@ -44,7 +45,19 @@ import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll'
 import { useEffectiveReducedMotion } from '../components/motion';
 import { extractTouchOrigin, layout, radii, SansText, SerifText, spacing, useTheme } from '../theme';
 import type { ThemeColors } from '../theme';
-import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
+import {
+  AI_SAVE_CROSS_ORIGIN_BLOCKED_MESSAGE,
+  DEFAULT_AI_PROVIDER,
+  checkSafeAiSettingsSave,
+  expoSecureSecretStore,
+  fetchAvailableAiModels,
+  isCrossOriginStoredKeyBlocked,
+  readPublicAiSettings,
+  resolveEffectiveBaseUrl,
+  resolveEffectiveModel,
+  saveAiSettings,
+} from '../ai';
+import type { FetchAiModelsOutcome, SavedAiOrigin } from '../ai';
 import { getReaderPreferences, type ReaderFontFamily } from '../db/app-meta';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
@@ -109,9 +122,12 @@ import {
   describeClubSectionSummary,
   describeClubSyncStatusLine,
   describeAiSectionSummary,
+  describeAiApiKeyHint,
+  describeAiBaseUrlHint,
   describeReaderFontFamily,
   describeReminderSectionSummary,
   describeUnboundClubSyncLine,
+  filterAiModelOptions,
   formatReminderTime,
   formatSettingsSectionCount,
   isReminderPresetSelected,
@@ -160,6 +176,39 @@ async function resolveDriver(): Promise<SqliteDriver | null> {
   }
   const init = await initMobileLocalDatabase();
   return init.ok ? init.driver : null;
+}
+
+/** 轻量自管取消器（符合 `AiAbortSignal` 接口，零 DOM / Node 依赖）。 */
+function createManagedAbortSignal(): {
+  readonly signal: AiAbortSignal;
+  abort: () => void;
+} {
+  const listeners = new Set<() => void>();
+  let aborted = false;
+  const signal: AiAbortSignal = {
+    get aborted() {
+      return aborted;
+    },
+    addEventListener: (_type, listener) => {
+      listeners.add(listener);
+    },
+    removeEventListener: (_type, listener) => {
+      listeners.delete(listener);
+    },
+  };
+  return {
+    signal,
+    abort: () => {
+      if (aborted) {
+        return;
+      }
+      aborted = true;
+      for (const listener of listeners) {
+        listener();
+      }
+      listeners.clear();
+    },
+  };
 }
 
 /** 单行输入框（标签 + 输入 + 自绘占位 + 错误 + 说明），设置页各字段共用同一视觉口径。 */
@@ -326,6 +375,33 @@ export function SettingsOverlay({
   const [clearingKey, setClearingKey] = useState(false);
   /** U-2：「高级选项（自定义地址与模型）」折叠状态；有自定义配置回填时自动展开。 */
   const [aiAdvancedOpen, setAiAdvancedOpen] = useState(false);
+  /** 已保存密钥的归属（厂商 + 归一有效基址），拉取模型与保存配置双入口共用。 */
+  const savedAiOriginRef = useRef<SavedAiOrigin | null>(null);
+  /** 首屏 AI 回填是否读取失败（降级为无密钥）：为 true 时保存必须实时复核安全存储。 */
+  const aiHydrationFailedRef = useRef(false);
+  /** 当前未保存草稿 Key 已经向哪个端点发起过模型获取（防同厂商改基址后把旧 Key 外发）。 */
+  const draftKeyFetchedOriginRef = useRef<SavedAiOrigin | null>(null);
+  /** 已落库的生效模型名（「已填入草稿」提示的对照基准）。 */
+  const [committedModel, setCommittedModel] = useState('');
+  /** 已落库的生效厂商（切换厂商时区分草稿等待保存与已切换回已保存厂商）。 */
+  const [committedProvider, setCommittedProvider] = useState<AiProvider>(DEFAULT_AI_PROVIDER);
+  /** 已落库的 AI 配置快照（切回已保存厂商时恢复对应基址与模型）。 */
+  const committedAiConfigRef = useRef<{
+    provider: AiProvider;
+    baseUrl: string;
+    model: string;
+  }>({
+    provider: DEFAULT_AI_PROVIDER,
+    baseUrl: '',
+    model: '',
+  });
+  /** 在线获取模型的状态。 */
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<readonly AiModelDescriptor[] | null>(null);
+  const [fetchModelsNotice, setFetchModelsNotice] = useState<string | null>(null);
+  const [modelSearchQuery, setModelSearchQuery] = useState('');
+  const fetchModelsRequestIdRef = useRef(0);
+  const fetchModelsAbortRef = useRef<{ abort: () => void } | null>(null);
 
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [reminderHour, setReminderHour] = useState(20);
@@ -413,10 +489,19 @@ export function SettingsOverlay({
    */
   const [clubSectionY, setClubSectionY] = useState<number | null>(null);
   const lastInitialScrollYRef = useRef<number | null>(null);
+  const initialScrollConsumedRef = useRef(false);
   const handleClubSectionLayout = useCallback((event: LayoutChangeEvent) => {
     const nextY = event.nativeEvent.layout.y;
     if (typeof nextY === 'number' && Number.isFinite(nextY)) {
       setClubSectionY(nextY);
+    }
+  }, []);
+  /** 记录 AI 区块相对 ScrollView 内容顶部的 y，供「去设置」直达展开后定位。 */
+  const [aiSectionY, setAiSectionY] = useState<number | null>(null);
+  const handleAiSectionLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextY = event.nativeEvent.layout.y;
+    if (typeof nextY === 'number' && Number.isFinite(nextY)) {
+      setAiSectionY(nextY);
     }
   }, []);
 
@@ -440,24 +525,36 @@ export function SettingsOverlay({
   const reduceMotion = useEffectiveReducedMotion();
 
   useEffect(() => {
-    if (!driverReady || !aiHydrated) {
+    initialScrollConsumedRef.current = false;
+    lastInitialScrollYRef.current = null;
+  }, [initialSection]);
+
+  useEffect(() => {
+    if (expandedSection !== resolveInitialExpandedSection(initialSection)) {
+      initialScrollConsumedRef.current = true;
+    }
+  }, [expandedSection, initialSection]);
+
+  useEffect(() => {
+    if (!driverReady || !aiHydrated || initialScrollConsumedRef.current) {
       return undefined;
     }
-    const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY);
+    const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY, aiSectionY);
     if (targetY === null || lastInitialScrollYRef.current === targetY) {
       return undefined;
     }
     const timer = setTimeout(() => {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || initialScrollConsumedRef.current) {
         return;
       }
+      initialScrollConsumedRef.current = true;
       lastInitialScrollYRef.current = targetY;
       scrollRef.current?.scrollTo({ y: targetY, animated: false });
     }, 80);
     return () => {
       clearTimeout(timer);
     };
-  }, [aiHydrated, clubSectionY, driverReady, initialSection, scrollRef]);
+  }, [aiHydrated, aiSectionY, clubSectionY, driverReady, initialSection, scrollRef]);
 
   // 首屏加载：驱动 → AI 配置 → 提醒配置 → 本机同步状态 → 书院状态与服务地址。
   useEffect(() => {
@@ -483,10 +580,26 @@ export function SettingsOverlay({
 
       try {
         const settings = await readPublicAiSettings(resolved, expoSecureSecretStore);
+        aiHydrationFailedRef.current = false;
         if (!mountedRef.current) {
           return;
         }
         setHasApiKey(settings.hasApiKey);
+        savedAiOriginRef.current = settings.hasApiKey
+          ? {
+              provider: settings.provider,
+              effectiveBaseUrl: resolveEffectiveBaseUrl(settings),
+            }
+          : null;
+        setCommittedModel(
+          resolveEffectiveModel({ provider: settings.provider, model: settings.model }),
+        );
+        committedAiConfigRef.current = {
+          provider: settings.provider,
+          baseUrl: settings.baseUrl,
+          model: settings.model,
+        };
+        setCommittedProvider(settings.provider);
         // U-2：回填完成后若已有自定义地址 / 模型，且用户没动过折叠开关，自动展开便于回看。
         if (
           !aiAdvancedTouchedRef.current &&
@@ -507,6 +620,8 @@ export function SettingsOverlay({
         }
       } catch {
         // AI 配置读失败不影响其余两段：保持默认「未配置」展示。
+        aiHydrationFailedRef.current = true;
+        savedAiOriginRef.current = null;
       } finally {
         // M3.5-D / C-M06：无论成功 / 失败，读完才解锁保存键，绝不提前覆盖未编辑字段。
         if (mountedRef.current) {
@@ -684,13 +799,159 @@ export function SettingsOverlay({
     [driver, driverReady, onReaderFontFamilyChanged, readerFontHydrated],
   );
 
+  /**
+   * 取消在途模型拉取：递增请求号让迟到响应失效、触发 abort、复位 loading。
+   */
+  const cancelPendingModelFetch = useCallback(() => {
+    fetchModelsRequestIdRef.current += 1;
+    const controller = fetchModelsAbortRef.current;
+    fetchModelsAbortRef.current = null;
+    if (controller !== null) {
+      controller.abort();
+    }
+    setFetchingModels(false);
+  }, []);
+
+  /** 切换厂商 / Base URL 时：中止在途拉取并清空旧厂商的模型面板与提示。 */
+  const resetModelPickerForEndpointChange = useCallback(() => {
+    cancelPendingModelFetch();
+    setFetchedModels(null);
+    setModelSearchQuery('');
+    setFetchModelsNotice(null);
+  }, [cancelPendingModelFetch]);
+
+  const handleFetchModels = useCallback(async () => {
+    if (driver === null || fetchingModels || savingAi || clearingKey) {
+      return;
+    }
+    if (apiKeyDraft.trim().length > 0) {
+      const currentOrigin: SavedAiOrigin = {
+        provider,
+        effectiveBaseUrl: resolveEffectiveBaseUrl({ provider, baseUrl: baseUrlDraft }),
+      };
+      const fetchedOrigin = draftKeyFetchedOriginRef.current;
+      if (
+        fetchedOrigin !== null &&
+        (fetchedOrigin.provider !== currentOrigin.provider ||
+          fetchedOrigin.effectiveBaseUrl !== currentOrigin.effectiveBaseUrl)
+      ) {
+        setFetchedModels(null);
+        setFetchModelsNotice('修改服务地址后，请重新粘贴 API Key 再获取模型');
+        return;
+      }
+      draftKeyFetchedOriginRef.current = currentOrigin;
+    }
+    cancelPendingModelFetch();
+    const requestId = fetchModelsRequestIdRef.current + 1;
+    fetchModelsRequestIdRef.current = requestId;
+    const controller = createManagedAbortSignal();
+    fetchModelsAbortRef.current = controller;
+    setFetchingModels(true);
+    setFetchModelsNotice(null);
+    try {
+      const outcome: FetchAiModelsOutcome = await fetchAvailableAiModels({
+        driver,
+        secretStore: expoSecureSecretStore,
+        draftProvider: provider,
+        draftBaseUrl: baseUrlDraft,
+        draftApiKey: apiKeyDraft,
+        signal: controller.signal,
+      });
+      if (requestId !== fetchModelsRequestIdRef.current) {
+        return;
+      }
+      setFetchingModels(false);
+      if (outcome.ok) {
+        setFetchedModels(outcome.models);
+        return;
+      }
+      if (outcome.kind === 'aborted') {
+        return;
+      }
+      setFetchedModels(null);
+      setFetchModelsNotice(outcome.message);
+    } catch {
+      if (requestId !== fetchModelsRequestIdRef.current) {
+        return;
+      }
+      setFetchingModels(false);
+      setFetchedModels(null);
+      setFetchModelsNotice(getErrorCopy('ai.network').message);
+    } finally {
+      if (fetchModelsAbortRef.current === controller) {
+        fetchModelsAbortRef.current = null;
+      }
+    }
+  }, [
+    apiKeyDraft,
+    baseUrlDraft,
+    cancelPendingModelFetch,
+    clearingKey,
+    driver,
+    fetchingModels,
+    provider,
+    savingAi,
+  ]);
+
+  /** 收起 AI 区时中止在途拉取。 */
+  useEffect(() => {
+    if (expandedSection !== 'ai') {
+      cancelPendingModelFetch();
+    }
+  }, [cancelPendingModelFetch, expandedSection]);
+
+  /** 组件卸载时中止在途拉取（仅 ref 操作，避免卸载后 setState）。 */
+  useEffect(
+    () => () => {
+      fetchModelsRequestIdRef.current += 1;
+      const controller = fetchModelsAbortRef.current;
+      fetchModelsAbortRef.current = null;
+      if (controller !== null) {
+        controller.abort();
+      }
+    },
+    [],
+  );
+
   const handleSaveAi = useCallback(async () => {
     if (driver === null || savingAi) {
+      return;
+    }
+    cancelPendingModelFetch();
+    if (
+      !aiHydrationFailedRef.current &&
+      isCrossOriginStoredKeyBlocked({
+        hasStoredApiKey: hasApiKey,
+        draftApiKey: apiKeyDraft,
+        draftProvider: provider,
+        draftBaseUrl: baseUrlDraft,
+        savedOrigin: savedAiOriginRef.current,
+      })
+    ) {
+      showPillToast({
+        message: AI_SAVE_CROSS_ORIGIN_BLOCKED_MESSAGE,
+        kind: 'poke',
+      });
       return;
     }
     setSavingAi(true);
     try {
       const trimmedKey = apiKeyDraft.trim();
+      if (trimmedKey.length === 0) {
+        const saveCheck = await checkSafeAiSettingsSave({
+          driver,
+          secretStore: expoSecureSecretStore,
+          draftProvider: provider,
+          draftBaseUrl: baseUrlDraft,
+          draftApiKey: apiKeyDraft,
+        });
+        if (!saveCheck.allowed) {
+          if (mountedRef.current) {
+            showPillToast({ message: saveCheck.message, kind: 'poke' });
+          }
+          return;
+        }
+      }
       const next = await saveAiSettings(driver, expoSecureSecretStore, {
         provider,
         baseUrl: baseUrlDraft.trim(),
@@ -698,6 +959,8 @@ export function SettingsOverlay({
         // 空 Key 绝不能传 `apiKey` 字段，否则会误清空既有密钥。
         ...(trimmedKey.length > 0 ? { apiKey: apiKeyDraft } : {}),
       });
+      aiHydrationFailedRef.current = false;
+      draftKeyFetchedOriginRef.current = null;
       if (!mountedRef.current) {
         return;
       }
@@ -706,6 +969,16 @@ export function SettingsOverlay({
       setBaseUrlDraft(next.baseUrl);
       setModelDraft(next.model);
       setApiKeyDraft('');
+      savedAiOriginRef.current = next.hasApiKey
+        ? { provider: next.provider, effectiveBaseUrl: resolveEffectiveBaseUrl(next) }
+        : null;
+      setCommittedModel(resolveEffectiveModel({ provider: next.provider, model: next.model }));
+      committedAiConfigRef.current = {
+        provider: next.provider,
+        baseUrl: next.baseUrl,
+        model: next.model,
+      };
+      setCommittedProvider(next.provider);
       onAiSettingsChanged?.(next.hasApiKey);
       showPillToast({ message: 'AI 配置已保存', kind: 'checkin' });
     } catch {
@@ -717,20 +990,35 @@ export function SettingsOverlay({
         setSavingAi(false);
       }
     }
-  }, [apiKeyDraft, baseUrlDraft, driver, modelDraft, onAiSettingsChanged, provider, savingAi]);
+  }, [
+    apiKeyDraft,
+    baseUrlDraft,
+    cancelPendingModelFetch,
+    driver,
+    hasApiKey,
+    modelDraft,
+    onAiSettingsChanged,
+    provider,
+    savingAi,
+  ]);
 
   const handleClearKey = useCallback(async () => {
     if (driver === null || clearingKey) {
       return;
     }
+    cancelPendingModelFetch();
     setClearingKey(true);
     try {
       await saveAiSettings(driver, expoSecureSecretStore, { apiKey: '' });
       if (!mountedRef.current) {
         return;
       }
+      savedAiOriginRef.current = null;
+      draftKeyFetchedOriginRef.current = null;
+      aiHydrationFailedRef.current = false;
       setHasApiKey(false);
       setApiKeyDraft('');
+      resetModelPickerForEndpointChange();
       onAiSettingsChanged?.(false);
       showPillToast({ message: '已清除保存的密钥', kind: 'checkin' });
     } catch {
@@ -742,7 +1030,13 @@ export function SettingsOverlay({
         setClearingKey(false);
       }
     }
-  }, [clearingKey, driver, onAiSettingsChanged]);
+  }, [
+    cancelPendingModelFetch,
+    clearingKey,
+    driver,
+    onAiSettingsChanged,
+    resetModelPickerForEndpointChange,
+  ]);
 
   const handleToggleReminder = useCallback(async () => {
     if (driver === null || reminderBusy) {
@@ -1375,6 +1669,16 @@ export function SettingsOverlay({
   const aiExpanded = expandedSection === 'ai';
   const reminderExpanded = expandedSection === 'reminder';
   const clubExpanded = expandedSection === 'club';
+  /** 模型选择面板的过滤结果（未拉取时为 null）。 */
+  const modelFilterResult =
+    fetchedModels === null ? null : filterAiModelOptions(fetchedModels, modelSearchQuery);
+  /** 草稿生效模型（用于区分「当前模型」与「待保存模型」）。 */
+  const effectiveDraftModel = resolveEffectiveModel({ provider, model: modelDraft });
+  /** 已点选 / 填写了与已落库生效模型不同的模型名：提示保存后生效。 */
+  const isModelDraftPending =
+    modelDraft.trim().length > 0 &&
+    (!aiHydrated || provider !== committedProvider || effectiveDraftModel !== committedModel);
+  const modelDraftPendingSave = fetchedModels !== null && isModelDraftPending;
 
   const renderUnboundClub = (): ReactElement => {
     // 未绑定只显示这一条同步提示（不再叠加状态行与待同步记录行造成三行重复）。
@@ -1890,6 +2194,7 @@ export function SettingsOverlay({
         <Hairline style={styles.sectionDivider} />
 
         {/* 2. AI 伴读与简评 */}
+        <View collapsable={false} onLayout={handleAiSectionLayout}>
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: aiExpanded }}
@@ -1934,8 +2239,28 @@ export function SettingsOverlay({
                     label={chip.label}
                     selected={provider === chip.value}
                     onPress={() => {
-                      markAiFieldEdited('provider');
-                      setProvider(chip.value);
+                      if (chip.value !== provider) {
+                        markAiFieldEdited('provider');
+                        markAiFieldEdited('baseUrl');
+                        markAiFieldEdited('model');
+                        resetModelPickerForEndpointChange();
+                        draftKeyFetchedOriginRef.current = null;
+                        const hadDraftKey = apiKeyDraft.length > 0;
+                        if (hadDraftKey) {
+                          setApiKeyDraft('');
+                        }
+                        if (aiHydrated && chip.value === committedAiConfigRef.current.provider) {
+                          setBaseUrlDraft(committedAiConfigRef.current.baseUrl);
+                          setModelDraft(committedAiConfigRef.current.model);
+                        } else {
+                          setBaseUrlDraft('');
+                          setModelDraft('');
+                        }
+                        setProvider(chip.value);
+                        if (hadDraftKey) {
+                          showPillToast({ message: '已切换服务商，请重新粘贴对应密钥', kind: 'poke' });
+                        }
+                      }
                     }}
                   />
                 ))}
@@ -1944,10 +2269,12 @@ export function SettingsOverlay({
                 <>
                   <SettingsField
                     label="API Key"
-                    hint="保存后只写入系统安全存储，可随时清除。"
+                    hint={describeAiApiKeyHint(provider)}
                     value={apiKeyDraft}
                     onChangeText={(text) => {
                       // API Key 输入框没有首屏回填（恒为空串），无需脏输入标记。
+                      resetModelPickerForEndpointChange();
+                      draftKeyFetchedOriginRef.current = null;
                       setApiKeyDraft(text);
                     }}
                     placeholder={hasApiKey ? '已保存密钥，留空保持不变' : '粘贴你的 API Key'}
@@ -1975,10 +2302,11 @@ export function SettingsOverlay({
                     <View style={styles.advancedFields}>
                       <SettingsField
                         label="Base URL"
-                        hint="留空则使用该厂商默认地址。"
+                        hint={describeAiBaseUrlHint(provider)}
                         value={baseUrlDraft}
                         onChangeText={(text) => {
                           markAiFieldEdited('baseUrl');
+                          resetModelPickerForEndpointChange();
                           setBaseUrlDraft(text);
                         }}
                         placeholder={placeholderBaseUrl(provider)}
@@ -1999,6 +2327,111 @@ export function SettingsOverlay({
                       />
                     </View>
                   ) : null}
+                  <View style={styles.modelFetchBlock}>
+                    <QuietCapsule
+                      size="small"
+                      label={
+                        fetchingModels
+                          ? '正在获取模型…'
+                          : fetchedModels !== null
+                            ? '重新获取模型'
+                            : '获取模型'
+                      }
+                      accessibilityLabel="从当前服务商获取可用模型列表"
+                      onPress={() => {
+                        void handleFetchModels();
+                      }}
+                      disabled={fetchingModels || savingAi || clearingKey}
+                    />
+                    {modelDraft.trim().length > 0 ? (
+                      <SansText variant="meta" style={styles.modelCurrentLine}>
+                        {`${isModelDraftPending ? '待保存模型' : '当前模型'}：${effectiveDraftModel}`}
+                      </SansText>
+                    ) : null}
+                    {fetchModelsNotice !== null ? (
+                      <SansText variant="caption" style={styles.modelFetchNotice}>
+                        {fetchModelsNotice}
+                      </SansText>
+                    ) : null}
+                    {fetchedModels !== null && modelFilterResult !== null ? (
+                      <WashWell style={styles.modelPickerWell}>
+                        {fetchedModels.length === 0 ? (
+                          <SansText variant="meta" style={styles.modelPickerEmpty}>
+                            服务商未返回可用模型，可在高级选项中手动填写模型名
+                          </SansText>
+                        ) : (
+                          <>
+                            <SettingsField
+                              label="筛选模型"
+                              hint="输入关键词可按模型 ID 或名称筛选。"
+                              value={modelSearchQuery}
+                              onChangeText={setModelSearchQuery}
+                              onFocus={scrollFieldIntoView}
+                              onBlur={handleFieldBlur}
+                              placeholder="输入模型名称关键词筛选"
+                              accessibilityLabel="筛选 AI 模型"
+                              editable={!savingAi && !clearingKey}
+                            />
+                            <ScrollView style={styles.modelPickerScroll} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                              {modelFilterResult.visible.map((model) => {
+                                const selected = modelDraft.trim() === model.id;
+                                return (
+                                  <Pressable
+                                    key={model.id}
+                                    accessibilityRole="button"
+                                    accessibilityState={{ selected }}
+                                    accessibilityLabel={
+                                      model.displayName === undefined
+                                        ? model.id
+                                        : `${model.displayName}（${model.id}）`
+                                    }
+                                    onPress={() => {
+                                      markAiFieldEdited('model');
+                                      setModelDraft(model.id);
+                                    }}
+                                    style={[
+                                      styles.modelOptionRow,
+                                      selected ? styles.modelOptionRowSelected : null,
+                                    ]}
+                                  >
+                                    <View style={styles.modelOptionText}>
+                                      <SansText variant="body" style={styles.modelOptionId}>
+                                        {model.id}
+                                      </SansText>
+                                      {model.displayName !== undefined &&
+                                      model.displayName !== model.id ? (
+                                        <SansText variant="caption" style={styles.modelOptionName}>
+                                          {model.displayName}
+                                        </SansText>
+                                      ) : null}
+                                    </View>
+                                    {selected ? (
+                                      <SansText
+                                        variant="caption"
+                                        style={styles.modelOptionSelectedMark}
+                                      >
+                                        {isModelDraftPending ? '待保存' : '当前'}
+                                      </SansText>
+                                    ) : null}
+                                  </Pressable>
+                                );
+                              })}
+                            </ScrollView>
+                            {modelFilterResult.hiddenCount > 0 ? (
+                              <SansText variant="caption" style={styles.modelPickerMoreHint}>
+                                {`还有 ${modelFilterResult.hiddenCount} 个模型，请输入关键词缩小范围`}
+                              </SansText>
+                            ) : null}
+                          </>
+                        )}
+                      </WashWell>
+                    ) : null}
+                    {modelDraftPendingSave ? (
+                      <SansText variant="caption" style={styles.modelDraftHint}>
+                        已填入草稿，点击下方「保存配置」生效
+                      </SansText>
+                    ) : null}
+                  </View>
                   <KeyCapsule
                     label={savingAi ? '保存中…' : '保存配置'}
                     onPress={() => {
@@ -2030,6 +2463,7 @@ export function SettingsOverlay({
             </View>
           </AccordionReveal>
         ) : null}
+        </View>
 
         <Hairline style={styles.sectionDivider} />
 
@@ -2440,6 +2874,62 @@ function createStyles(colors: ThemeColors) {
     borderLeftWidth: 2,
     borderLeftColor: colors.hairline,
     marginTop: 4,
+  },
+  modelFetchBlock: {
+    marginTop: 14,
+  },
+  modelCurrentLine: {
+    marginTop: 8,
+    color: colors.ink2,
+  },
+  modelFetchNotice: {
+    marginTop: 8,
+    color: colors.warning,
+  },
+  modelPickerWell: {
+    marginTop: 10,
+    padding: 12,
+  },
+  modelPickerEmpty: {
+    color: colors.ink2,
+  },
+  modelPickerScroll: {
+    maxHeight: 216,
+    marginTop: 4,
+  },
+  modelOptionRow: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
+    paddingHorizontal: 8,
+    borderRadius: radii.well,
+  },
+  modelOptionRowSelected: {
+    backgroundColor: colors.sheet,
+  },
+  modelOptionText: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'center',
+    paddingVertical: 6,
+  },
+  modelOptionId: {
+    color: colors.ink,
+  },
+  modelOptionName: {
+    color: colors.ink2,
+  },
+  modelOptionSelectedMark: {
+    color: colors.ink2,
+  },
+  modelPickerMoreHint: {
+    marginTop: 6,
+    color: colors.ink2,
+  },
+  modelDraftHint: {
+    marginTop: 6,
+    color: colors.ink2,
   },
   wellCapsule: {
     backgroundColor: colors.sheet,

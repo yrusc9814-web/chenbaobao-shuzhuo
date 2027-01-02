@@ -14,6 +14,10 @@ import {
   DEFAULT_AI_BASE_URLS,
   DEFAULT_AI_MODELS,
   DEFAULT_AI_TIMEOUT_MS,
+  MAX_AI_MODEL_DISPLAY_NAME_CHARS,
+  MAX_AI_MODEL_ID_CHARS,
+  MAX_AI_MODELS_LIST_ITEMS,
+  MAX_AI_MODELS_RESPONSE_CHARS,
   MAX_AI_TIMEOUT_MS,
   MAX_ROLEPLAY_ROUNDS,
   passageCompanionInputSchema,
@@ -23,13 +27,16 @@ import {
   roleplayTurnResultSchema,
   subjectiveGradeInputSchema,
   subjectiveGradeResultSchema,
+  buildAiModelsRequest,
   buildAiRequest,
+  extractAiModelsList,
   extractAiResponseText,
   performAiRequest,
   resolveHostAiFetch,
   createAiClient,
   extractAiJsonPayload,
   formatSafeAiErrorLog,
+  listAiModels,
   AiClientError,
   type AiAbortSignal,
   type AiClient,
@@ -37,6 +44,7 @@ import {
   type AiFetchLike,
   type AiFetchRequestInit,
   type AiFetchResponse,
+  type AiModelDescriptor,
   type PassageCompanionInput,
   type RoleplayRound,
   type RoleplayTurnInput,
@@ -457,6 +465,22 @@ describe('buildAiRequest 三厂商认证与 URL（安全红线）', () => {
     expect(body.messages).toEqual([{ role: 'user', content: 'usr' }]);
   });
 
+  it('anthropic：自定义基址已以 /v1 结尾时拼 /v1/messages，绝不出现 /v1/v1/messages', () => {
+    const proxy = resolveAiConfig({
+      provider: 'anthropic',
+      apiKey: SECRET,
+      baseUrl: 'https://proxy.example.com/v1/',
+    });
+    const proxyRequest = buildAiRequest(proxy, { system: 'sys', user: 'usr' });
+    expect(proxyRequest.url).toBe('https://proxy.example.com/v1/messages');
+    expect(proxyRequest.url.includes('/v1/v1/messages')).toBe(false);
+
+    const plain = resolveAiConfig({ provider: 'anthropic', apiKey: SECRET });
+    expect(buildAiRequest(plain, { system: 'sys', user: 'usr' }).url).toBe(
+      'https://api.anthropic.com/v1/messages',
+    );
+  });
+
   it('缺 Key（空 / 全空白）在任何 fetch 之前抛 ai.key_missing', () => {
     for (const badKey of ['', '   ', '\n\t']) {
       const resolved = resolveAiConfig({ provider: 'gemini', apiKey: badKey });
@@ -637,7 +661,7 @@ describe('createAiClient 三厂商 × 三场景成功路径', () => {
     if (provider === 'openai_compatible') {
       expect(url).toBe('https://api.openai.com/v1/chat/completions');
       expect(init.headers.authorization).toBe(`Bearer ${SECRET}`);
-      const body = JSON.parse(init.body) as { messages: { content: string }[] };
+      const body = JSON.parse(init.body ?? '') as { messages: { content: string }[] };
       expect(body.messages[1]!.content.length).toBeGreaterThan(0);
     } else if (provider === 'gemini') {
       expect(url).toBe(
@@ -646,12 +670,12 @@ describe('createAiClient 三厂商 × 三场景成功路径', () => {
       expect(init.headers['x-goog-api-key']).toBe(SECRET);
       expect(url.includes(SECRET)).toBe(false);
       expect(url.includes('key=')).toBe(false);
-      expect(init.body.includes(SECRET)).toBe(false);
+      expect((init.body ?? '').includes(SECRET)).toBe(false);
     } else {
       expect(url).toBe('https://api.anthropic.com/v1/messages');
       expect(init.headers['x-api-key']).toBe(SECRET);
       expect(init.headers['anthropic-version']).toBe('2023-06-01');
-      const body = JSON.parse(init.body) as { system: string; max_tokens: number };
+      const body = JSON.parse(init.body ?? '') as { system: string; max_tokens: number };
       expect(body.max_tokens).toBe(1024);
       expect(body.system.length).toBeGreaterThan(0);
     }
@@ -696,7 +720,7 @@ describe('createAiClient 三厂商 × 三场景成功路径', () => {
       ]),
     );
     const [, init] = fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit];
-    const body = JSON.parse(init.body) as { messages: { content: string }[] };
+    const body = JSON.parse(init.body ?? '') as { messages: { content: string }[] };
     const userPrompt = body.messages[1]!.content;
     expect(userPrompt).toContain('舌战群儒');
     expect(userPrompt).toContain('说服孙权联刘抗曹');
@@ -838,7 +862,7 @@ describe('输入校验在 fetch 之前（fetch 0 次）', () => {
       question: '这句话怎么理解？',
     });
     expect(minimal.answer).toBe('不带可选字段的回答。');
-    const body = JSON.parse((fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit])[1].body) as {
+    const body = JSON.parse((fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit])[1].body ?? '') as {
       messages: { content: string }[];
     };
     expect(body.messages[1]!.content).not.toContain('章节：');
@@ -959,7 +983,7 @@ describe('3 轮线性对练', () => {
       round: 1,
     });
     const body = JSON.parse(
-      (fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit])[1].body,
+      (fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit])[1].body ?? '',
     ) as { messages: { content: string }[] };
     const userPrompt = body.messages[1]!.content;
     expect(userPrompt).not.toContain('评分参考：');
@@ -1422,5 +1446,360 @@ describe('多轮调用互不缓存', () => {
     expect(first).toEqual(PASSAGE_RESULT);
     expect(second).toEqual(PASSAGE_RESULT);
     expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('模型列表协议：buildAiModelsRequest', () => {
+  it('OpenAI 兼容：GET {baseUrl}/models，Bearer 认证头，无 body', () => {
+    const request = buildAiModelsRequest(
+      resolveAiConfig({ provider: 'openai_compatible', apiKey: SECRET }),
+    );
+    expect(request.method).toBe('GET');
+    expect(request.url).toBe('https://api.openai.com/v1/models');
+    expect(request.headers).toEqual({ authorization: `Bearer ${SECRET}` });
+    expect('body' in request).toBe(false);
+  });
+
+  it('Gemini：GET {baseUrl}/models?pageSize=200，密钥只走 x-goog-api-key', () => {
+    const request = buildAiModelsRequest(resolveAiConfig({ provider: 'gemini', apiKey: SECRET }));
+    expect(request.method).toBe('GET');
+    expect(request.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',
+    );
+    expect(request.headers).toEqual({ 'x-goog-api-key': SECRET });
+    expect(request.url.includes(SECRET)).toBe(false);
+    expect(request.url.includes('key=')).toBe(false);
+  });
+
+  it('Anthropic：默认基址拼 /v1/models；基址已以 /v1 结尾时不重复拼', () => {
+    const plain = buildAiModelsRequest(resolveAiConfig({ provider: 'anthropic', apiKey: SECRET }));
+    expect(plain.url).toBe('https://api.anthropic.com/v1/models?limit=100');
+    expect(plain.headers).toEqual({
+      'x-api-key': SECRET,
+      'anthropic-version': '2023-06-01',
+    });
+
+    const withV1 = buildAiModelsRequest(
+      resolveAiConfig({
+        provider: 'anthropic',
+        apiKey: SECRET,
+        baseUrl: 'https://proxy.example.com/v1/',
+      }),
+    );
+    expect(withV1.url).toBe('https://proxy.example.com/v1/models?limit=100');
+  });
+
+  it('缺 Key（空 / 全空白）→ ai.key_missing；非法 provider → ai.network', () => {
+    for (const badKey of ['', '   ']) {
+      expect(() =>
+        buildAiModelsRequest(resolveAiConfig({ provider: 'gemini', apiKey: badKey })),
+      ).toThrow(AiClientError);
+      try {
+        buildAiModelsRequest(resolveAiConfig({ provider: 'gemini', apiKey: badKey }));
+      } catch (error) {
+        expect((error as AiClientError).code).toBe('ai.key_missing');
+      }
+    }
+    const badResolved = resolveAiConfig({
+      provider: 'bad' as unknown as AiClientConfig['provider'],
+      apiKey: SECRET,
+    });
+    try {
+      buildAiModelsRequest(badResolved);
+      throw new Error('expected throw');
+    } catch (error) {
+      expect(error).toBeInstanceOf(AiClientError);
+      expect((error as AiClientError).code).toBe('ai.network');
+    }
+  });
+});
+
+describe('模型列表协议：extractAiModelsList', () => {
+  it('非普通对象载荷 → null', () => {
+    const config = resolveAiConfig({ provider: 'openai_compatible', apiKey: SECRET });
+    expect(extractAiModelsList(config, null)).toBeNull();
+    expect(extractAiModelsList(config, 'text')).toBeNull();
+    expect(extractAiModelsList(config, [])).toBeNull();
+  });
+
+  it('OpenAI 兼容：过滤非法项、忽略 display_name、排序并冻结，空列表正常返回', () => {
+    const config = resolveAiConfig({ provider: 'openai_compatible', apiKey: SECRET });
+    expect(extractAiModelsList(config, { data: 'no' })).toBeNull();
+
+    const models = extractAiModelsList(config, {
+      data: [
+        { id: ' gpt-b ', display_name: '被忽略' },
+        { id: 'gpt-a' },
+        null,
+        { id: '   ' },
+        { id: 5 },
+      ],
+    });
+    expect(models).toBeDefined();
+    if (models === null) {
+      return;
+    }
+    expect(models).toHaveLength(2);
+    expect(models[0]).toEqual({ id: 'gpt-a' });
+    expect(models[1]).toEqual({ id: 'gpt-b' });
+    expect('displayName' in (models[1] as AiModelDescriptor)).toBe(false);
+    expect(Object.isFrozen(models)).toBe(true);
+    expect(Object.isFrozen(models[0])).toBe(true);
+
+    const empty = extractAiModelsList(config, { data: [] });
+    expect(empty).not.toBeNull();
+    expect(empty?.length).toBe(0);
+    expect(Object.isFrozen(empty)).toBe(true);
+  });
+
+  it('Anthropic：附带非空 display_name、排序去重保留首次出现（覆盖比较器相等分支）', () => {
+    const config = resolveAiConfig({ provider: 'anthropic', apiKey: SECRET });
+    expect(extractAiModelsList(config, { data: {} })).toBeNull();
+
+    const models = extractAiModelsList(config, {
+      data: [
+        { id: 'claude-b', display_name: '  第一版  ' },
+        { id: 'claude-a', display_name: '   ' },
+        { id: 'claude-b', display_name: '第二版' },
+        null,
+        { id: '' },
+      ],
+    });
+    expect(models).toEqual([
+      { id: 'claude-a' },
+      { id: 'claude-b', displayName: '第一版' },
+    ]);
+  });
+
+  it('Gemini：models[] 过滤向量模型、剥离 models/ 前缀、缺省方法字段兼容保留', () => {
+    const config = resolveAiConfig({ provider: 'gemini', apiKey: SECRET });
+    expect(extractAiModelsList(config, { models: 'no' })).toBeNull();
+
+    const models = extractAiModelsList(config, {
+      models: [
+        null,
+        'string-item',
+        { name: '   ' },
+        {
+          name: 'models/gemini-2.5-flash',
+          supportedGenerationMethods: ['generateContent'],
+          displayName: ' Gemini 2.5 Flash ',
+        },
+        {
+          name: 'models/text-embedding-004',
+          supportedGenerationMethods: ['embedContent'],
+        },
+        {
+          name: 'models/weird-methods',
+          supportedGenerationMethods: 'generateContent',
+        },
+        { name: 'models/no-methods-field' },
+        { name: 'names/no-prefix', supportedGenerationMethods: ['generateContent'] },
+        { name: 'models/', supportedGenerationMethods: ['generateContent'] },
+        {
+          name: 'models/gemini-plain',
+          supportedGenerationMethods: ['generateContent'],
+          displayName: '   ',
+        },
+      ],
+    });
+    expect(models).toEqual([
+      { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' },
+      { id: 'gemini-plain' },
+      { id: 'names/no-prefix' },
+      { id: 'no-methods-field' },
+    ]);
+  });
+
+  it('三厂商数组长度超过 MAX_AI_MODELS_LIST_ITEMS → null', () => {
+    const tooMany = Array.from({ length: MAX_AI_MODELS_LIST_ITEMS + 1 }, (_, index) => ({
+      id: `model-${index}`,
+      name: `models/model-${index}`,
+    }));
+    const openai = resolveAiConfig({ provider: 'openai_compatible', apiKey: SECRET });
+    const anthropic = resolveAiConfig({ provider: 'anthropic', apiKey: SECRET });
+    const gemini = resolveAiConfig({ provider: 'gemini', apiKey: SECRET });
+    expect(extractAiModelsList(openai, { data: tooMany })).toBeNull();
+    expect(extractAiModelsList(anthropic, { data: tooMany })).toBeNull();
+    expect(extractAiModelsList(gemini, { models: tooMany })).toBeNull();
+  });
+
+  it('单项 id 超长被跳过，display_name / displayName 超长时降级保留 { id }', () => {
+    const longId = 'i'.repeat(MAX_AI_MODEL_ID_CHARS + 1);
+    const longDisplayName = '名'.repeat(MAX_AI_MODEL_DISPLAY_NAME_CHARS + 1);
+    const openai = resolveAiConfig({ provider: 'openai_compatible', apiKey: SECRET });
+    const anthropic = resolveAiConfig({ provider: 'anthropic', apiKey: SECRET });
+    const gemini = resolveAiConfig({ provider: 'gemini', apiKey: SECRET });
+
+    expect(
+      extractAiModelsList(openai, {
+        data: [{ id: longId, display_name: '超长 id' }, { id: 'gpt-ok' }],
+      }),
+    ).toEqual([{ id: 'gpt-ok' }]);
+
+    expect(
+      extractAiModelsList(anthropic, {
+        data: [
+          { id: longId, display_name: '超长 id' },
+          { id: 'claude-long-name', display_name: longDisplayName },
+          { id: 'claude-short-name', display_name: '短名' },
+        ],
+      }),
+    ).toEqual([{ id: 'claude-long-name' }, { id: 'claude-short-name', displayName: '短名' }]);
+
+    expect(
+      extractAiModelsList(gemini, {
+        models: [
+          { name: `models/${longId}`, displayName: '超长 id' },
+          { name: 'models/gemini-long-name', displayName: longDisplayName },
+          { name: 'models/gemini-short-name', displayName: '短名' },
+        ],
+      }),
+    ).toEqual([{ id: 'gemini-long-name' }, { id: 'gemini-short-name', displayName: '短名' }]);
+  });
+
+  it('非法 provider → null', () => {
+    const config = resolveAiConfig({
+      provider: 'bad' as unknown as AiClientConfig['provider'],
+      apiKey: SECRET,
+    });
+    expect(extractAiModelsList(config, { data: [] })).toBeNull();
+  });
+});
+
+describe('模型列表协议：listAiModels 与 GET 传输', () => {
+  it('三厂商成功路径：GET 请求不带 body 键，URL / headers 正确', async () => {
+    const cases: readonly {
+      readonly provider: AiClientConfig['provider'];
+      readonly baseUrl?: string;
+      readonly payload: unknown;
+      readonly expectUrl: string;
+    }[] = [
+      {
+        provider: 'openai_compatible',
+        payload: { data: [{ id: 'gpt-4o-mini' }, { id: 'gpt-4.1' }] },
+        expectUrl: 'https://api.openai.com/v1/models',
+      },
+      {
+        provider: 'gemini',
+        payload: {
+          models: [{ name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' }],
+        },
+        expectUrl: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',
+      },
+      {
+        provider: 'anthropic',
+        baseUrl: 'https://proxy.example.com/v1',
+        payload: { data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' }] },
+        expectUrl: 'https://proxy.example.com/v1/models?limit=100',
+      },
+    ];
+    for (const testCase of cases) {
+      const fetchFn = vi.fn(async () => okResponse(JSON.stringify(testCase.payload)));
+      const models = await listAiModels({
+        provider: testCase.provider,
+        apiKey: SECRET,
+        ...(testCase.baseUrl === undefined ? {} : { baseUrl: testCase.baseUrl }),
+        fetch: asFetchLike(fetchFn),
+      });
+      expect(models.length).toBeGreaterThan(0);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit];
+      expect(url).toBe(testCase.expectUrl);
+      expect(init.method).toBe('GET');
+      expect(Object.hasOwn(init, 'body')).toBe(false);
+      expect(url.includes(SECRET)).toBe(false);
+      expect(url.includes('key=')).toBe(false);
+    }
+  });
+
+  it('GET 携带 signal 时透传且仍不附带 body', async () => {
+    const fetchFn = vi.fn(async () =>
+      okResponse(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] })),
+    );
+    const config = resolveAiConfig({
+      provider: 'openai_compatible',
+      apiKey: SECRET,
+      fetch: asFetchLike(fetchFn),
+      signal: { aborted: false },
+    });
+    await performAiRequest(config, { method: 'GET', url: 'https://x/models', headers: {} });
+    const [, init] = fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit];
+    expect(init.method).toBe('GET');
+    expect(Object.hasOwn(init, 'body')).toBe(false);
+    expect(init.signal).toEqual({ aborted: false });
+  });
+
+  it('POST 缺省 body 时回落空串（兼容旧调用形状）', async () => {
+    const fetchFn = vi.fn(async () => okResponse('{}'));
+    const config = resolveAiConfig({
+      provider: 'openai_compatible',
+      apiKey: SECRET,
+      fetch: asFetchLike(fetchFn),
+    });
+    await performAiRequest(config, { url: 'https://x', headers: {} });
+    const [, init] = fetchFn.mock.calls[0] as unknown as [string, AiFetchRequestInit];
+    expect(init.method).toBe('POST');
+    expect(init.body).toBe('');
+  });
+
+  it('HTTP 429 → ai.too_busy；JSON 失败 / 结构不符 → ai.parse_failed', async () => {
+    const limitedFetch = vi.fn(async () => statusResponse(429, ''));
+    const limitedError = await expectAiError(
+      listAiModels({
+        provider: 'openai_compatible',
+        apiKey: SECRET,
+        fetch: asFetchLike(limitedFetch),
+      }),
+    );
+    expect(limitedError.code).toBe('ai.too_busy');
+    expect(limitedError.statusCode).toBe(429);
+
+    const brokenJsonFetch = vi.fn(async () => okResponse('not-json'));
+    const brokenError = await expectAiError(
+      listAiModels({
+        provider: 'gemini',
+        apiKey: SECRET,
+        fetch: asFetchLike(brokenJsonFetch),
+      }),
+    );
+    expect(brokenError.code).toBe('ai.parse_failed');
+
+    const badShapeFetch = vi.fn(async () => okResponse(JSON.stringify({ data: 'no' })));
+    const shapeError = await expectAiError(
+      listAiModels({
+        provider: 'openai_compatible',
+        apiKey: SECRET,
+        fetch: asFetchLike(badShapeFetch),
+      }),
+    );
+    expect(shapeError.code).toBe('ai.parse_failed');
+  });
+
+  it('响应文本超过 MAX_AI_MODELS_RESPONSE_CHARS → ai.parse_failed', async () => {
+    const oversized = 'x'.repeat(MAX_AI_MODELS_RESPONSE_CHARS + 1);
+    const fetchFn = vi.fn(async () => okResponse(oversized));
+    const error = await expectAiError(
+      listAiModels({
+        provider: 'openai_compatible',
+        apiKey: SECRET,
+        fetch: asFetchLike(fetchFn),
+      }),
+    );
+    expect(error.code).toBe('ai.parse_failed');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('缺 Key → ai.key_missing 且 fetch 0 次', async () => {
+    const fetchFn = vi.fn(async () => okResponse('{}'));
+    const error = await expectAiError(
+      listAiModels({
+        provider: 'anthropic',
+        apiKey: '   ',
+        fetch: asFetchLike(fetchFn),
+      }),
+    );
+    expect(error.code).toBe('ai.key_missing');
+    expect(fetchFn).toHaveBeenCalledTimes(0);
   });
 });

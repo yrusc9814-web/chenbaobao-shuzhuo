@@ -22,15 +22,27 @@ import type {
   AiAbortSignal,
   AiErrorCode,
   AiFetchLike,
+  AiFetchRequestInit,
+  AiModelDescriptor,
   AiProvider,
   ResolvedAiConfig,
 } from './types';
 
-/** 构造请求前的完整请求描述。 */
+/** 模型列表响应的最大条目数（超出即视为异常载荷，整包拒绝）。 */
+export const MAX_AI_MODELS_LIST_ITEMS = 2000;
+
+/** 单个模型 id 的最大字符数（超长项跳过）。 */
+export const MAX_AI_MODEL_ID_CHARS = 256;
+
+/** 单个模型展示名的最大字符数（超长时降级为不带展示名）。 */
+export const MAX_AI_MODEL_DISPLAY_NAME_CHARS = 256;
+
+/** 构造请求前的完整请求描述（GET 可省略 `body`）。 */
 export interface AiHttpRequest {
+  readonly method?: 'POST' | 'GET';
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
+  readonly body?: string;
 }
 
 /** 场景提示词对：系统提示 + 用户提示。 */
@@ -86,6 +98,14 @@ export function resolveHostAiFetch(): AiFetchLike | null {
 /* ------------------------------------------------------------------ */
 
 /**
+ * Anthropic `/v1` 基址统一口径：已以 `/v1` 结尾则原样使用，否则追加 `/v1`。
+ * 保证 `buildAiRequest` 与 `buildAiModelsRequest` 在自定义 `/v1` 代理下拼出同一基址。
+ */
+function resolveAnthropicV1BaseUrl(baseUrl: string): string {
+  return baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`;
+}
+
+/**
  * 构造三厂商请求：
  * - openai_compatible：`POST {baseUrl}/chat/completions`，
  *   `authorization: Bearer <key>` + `content-type: application/json`；
@@ -98,7 +118,10 @@ export function resolveHostAiFetch(): AiFetchLike | null {
  * provider 运行时非法（switch default）→ `AiClientError('ai.network')`。
  * header 键一律小写；`JSON.stringify` 的字面量键序固定，body 具备确定性。
  */
-export function buildAiRequest(config: ResolvedAiConfig, prompt: AiPromptPair): AiHttpRequest {
+export function buildAiRequest(
+  config: ResolvedAiConfig,
+  prompt: AiPromptPair,
+): AiHttpRequest & { readonly body: string } {
   if (config.apiKey.trim().length === 0) {
     throw new AiClientError('ai.key_missing', config.provider);
   }
@@ -138,7 +161,7 @@ export function buildAiRequest(config: ResolvedAiConfig, prompt: AiPromptPair): 
     }
     case 'anthropic': {
       return {
-        url: `${config.baseUrl}/v1/messages`,
+        url: `${resolveAnthropicV1BaseUrl(config.baseUrl)}/messages`,
         headers: {
           'x-api-key': config.apiKey,
           'anthropic-version': '2023-06-01',
@@ -151,6 +174,48 @@ export function buildAiRequest(config: ResolvedAiConfig, prompt: AiPromptPair): 
           system: prompt.system,
           messages: [{ role: 'user', content: prompt.user }],
         }),
+      };
+    }
+    default: {
+      // provider 类型上已限定，这里只兜运行时坏值。
+      throw new AiClientError('ai.network', config.provider);
+    }
+  }
+}
+
+/**
+ * 构造三厂商模型列表请求（GET，无 body）：
+ * - 缺 Key（trim 后为空）在任何 fetch 之前抛 `AiClientError('ai.key_missing')`；
+ * - Gemini 密钥只走 `x-goog-api-key` 请求头，URL 绝不拼 `key=`；
+ * - Anthropic 基址已以 `/v1` 结尾时不重复拼 `/v1`。
+ */
+export function buildAiModelsRequest(config: ResolvedAiConfig): AiHttpRequest {
+  if (config.apiKey.trim().length === 0) {
+    throw new AiClientError('ai.key_missing', config.provider);
+  }
+  switch (config.provider) {
+    case 'openai_compatible': {
+      return {
+        method: 'GET',
+        url: `${config.baseUrl}/models`,
+        headers: { authorization: `Bearer ${config.apiKey}` },
+      };
+    }
+    case 'gemini': {
+      return {
+        method: 'GET',
+        url: `${config.baseUrl}/models?pageSize=200`,
+        headers: { 'x-goog-api-key': config.apiKey },
+      };
+    }
+    case 'anthropic': {
+      return {
+        method: 'GET',
+        url: `${resolveAnthropicV1BaseUrl(config.baseUrl)}/models?limit=100`,
+        headers: {
+          'x-api-key': config.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
       };
     }
     default: {
@@ -251,6 +316,133 @@ export function extractAiResponseText(config: ResolvedAiConfig, payload: unknown
     }
     default: {
       // 非法 provider：静默返回 null，不抛。
+      return null;
+    }
+  }
+}
+
+/** 从 OpenAI 兼容 / Anthropic 的 `data[]` 中提取单个模型描述。 */
+function describeDataListItem(
+  item: unknown,
+  includeDisplayName: boolean,
+): AiModelDescriptor | null {
+  if (!isPlainRecord(item) || !isNonEmptyTrimmedText(item.id)) {
+    return null;
+  }
+  const id = item.id.trim();
+  if (id.length > MAX_AI_MODEL_ID_CHARS) {
+    return null;
+  }
+  if (includeDisplayName && isNonEmptyTrimmedText(item.display_name)) {
+    const displayName = item.display_name.trim();
+    if (displayName.length <= MAX_AI_MODEL_DISPLAY_NAME_CHARS) {
+      return { id, displayName };
+    }
+  }
+  return { id };
+}
+
+/** 遍历 `data[]` 收集模型描述（非法项跳过）。 */
+function collectDataModels(
+  data: readonly unknown[],
+  includeDisplayName: boolean,
+): AiModelDescriptor[] {
+  const collected: AiModelDescriptor[] = [];
+  for (const item of data) {
+    const descriptor = describeDataListItem(item, includeDisplayName);
+    if (descriptor !== null) {
+      collected.push(descriptor);
+    }
+  }
+  return collected;
+}
+
+/** 遍历 Gemini `models[]`：过滤向量模型、剥离 `models/` 前缀并保留展示名。 */
+function collectGeminiModels(models: readonly unknown[]): AiModelDescriptor[] {
+  const collected: AiModelDescriptor[] = [];
+  for (const item of models) {
+    if (!isPlainRecord(item) || !isNonEmptyTrimmedText(item.name)) {
+      continue;
+    }
+    const methods = item.supportedGenerationMethods;
+    if (methods !== undefined) {
+      if (!Array.isArray(methods) || !methods.includes('generateContent')) {
+        continue;
+      }
+    }
+    const rawName = item.name.trim();
+    const id = rawName.startsWith('models/')
+      ? rawName.slice('models/'.length).trim()
+      : rawName;
+    if (id.length === 0 || id.length > MAX_AI_MODEL_ID_CHARS) {
+      continue;
+    }
+    if (isNonEmptyTrimmedText(item.displayName)) {
+      const displayName = item.displayName.trim();
+      if (displayName.length <= MAX_AI_MODEL_DISPLAY_NAME_CHARS) {
+        collected.push({ id, displayName });
+      } else {
+        collected.push({ id });
+      }
+    } else {
+      collected.push({ id });
+    }
+  }
+  return collected;
+}
+
+/** 确定性收尾：按 id 稳定排序、去重保首次出现、逐项与数组冻结。 */
+function finalizeModelDescriptors(
+  items: readonly AiModelDescriptor[],
+): readonly AiModelDescriptor[] {
+  const sorted = [...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const seen = new Set<string>();
+  const unique: AiModelDescriptor[] = [];
+  for (const item of sorted) {
+    if (seen.has(item.id)) {
+      continue;
+    }
+    seen.add(item.id);
+    unique.push(Object.freeze({ ...item }));
+  }
+  return Object.freeze(unique);
+}
+
+/**
+ * 从三厂商模型列表响应中提取模型描述（结构校验，不信任形状）：
+ * - openai_compatible：`data[]` 每项 `id` 非空；`data` 非数组 → `null`；
+ * - anthropic：`data[]` 每项 `id` 非空，`display_name` 非空时附 `displayName`；
+ * - gemini：`models[]` 剥离 `models/` 前缀；带 `supportedGenerationMethods` 时只保留含
+ *   `generateContent` 的项，缺省该字段时兼容保留；
+ * - 非对象载荷 / 结构非法 / 非法 provider → `null`；合法空列表返回空冻结数组。
+ */
+export function extractAiModelsList(
+  config: ResolvedAiConfig,
+  payload: unknown,
+): readonly AiModelDescriptor[] | null {
+  if (!isPlainRecord(payload)) {
+    return null;
+  }
+  switch (config.provider) {
+    case 'openai_compatible': {
+      if (!Array.isArray(payload.data) || payload.data.length > MAX_AI_MODELS_LIST_ITEMS) {
+        return null;
+      }
+      return finalizeModelDescriptors(collectDataModels(payload.data, false));
+    }
+    case 'anthropic': {
+      if (!Array.isArray(payload.data) || payload.data.length > MAX_AI_MODELS_LIST_ITEMS) {
+        return null;
+      }
+      return finalizeModelDescriptors(collectDataModels(payload.data, true));
+    }
+    case 'gemini': {
+      if (!Array.isArray(payload.models) || payload.models.length > MAX_AI_MODELS_LIST_ITEMS) {
+        return null;
+      }
+      return finalizeModelDescriptors(collectGeminiModels(payload.models));
+    }
+    default: {
       return null;
     }
   }
@@ -414,12 +606,19 @@ function raceAiTransport(
       }
     }
 
-    const init: AiFetchRequestInitLike = {
-      method: 'POST',
-      headers: request.headers,
-      body: request.body,
-      ...(signal !== undefined ? { signal } : {}),
-    };
+    const init: AiFetchRequestInit =
+      request.method === 'GET'
+        ? {
+            method: 'GET',
+            headers: request.headers,
+            ...(signal !== undefined ? { signal } : {}),
+          }
+        : {
+            method: 'POST',
+            headers: request.headers,
+            body: request.body ?? '',
+            ...(signal !== undefined ? { signal } : {}),
+          };
     // fetch 的同步抛错与 text() reject 都必须转成静态 `ai.network`：
     // 整条传输链（请求 + 读体）统一收敛，绝不透传底层信息。
     const failWithNetwork = (): void => {
@@ -439,14 +638,6 @@ function raceAiTransport(
       );
   });
 }
-
-/** `raceAiTransport` 内部构造的请求参数形状（复用平台无关类型，避免引入 DOM Headers）。 */
-type AiFetchRequestInitLike = {
-  readonly method: 'POST';
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-  readonly signal?: AiAbortSignal;
-};
 
 /** 供类型消费者引用的 provider 别名（保持导出面稳定，无运行时行为）。 */
 export type { AiProvider, ResolvedAiConfig };

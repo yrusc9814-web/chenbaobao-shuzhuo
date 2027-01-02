@@ -61,7 +61,7 @@ import {
 export interface ObsidianMilestoneBadge3DProps {
   /** 徽章边长（dp），默认 116。 */
   readonly size?: number;
-  /** 标题（衬线，外部渲染），默认「白泽共读 · 十二日连读」。 */
+  /** 标题（衬线，外部渲染），默认「陈饱饱书桌 · 十二日连读」。 */
   readonly title?: string;
   /** 副标题（无衬线，外部渲染），默认「十二月一日至十二月十二日 · 每日共读」。 */
   readonly subtitle?: string;
@@ -301,7 +301,7 @@ export function resolveMilestoneTextColors(
  */
 export function ObsidianMilestoneBadge3D({
   size = 116,
-  title = '白泽共读 · 十二日连读',
+  title = '陈饱饱书桌 · 十二日连读',
   subtitle = '十二月一日至十二月十二日 · 每日共读',
   surface = 'paper',
   titleColor,

@@ -162,6 +162,12 @@ describe('语义抽查', () => {
     expect(entry.message).toContain('设置');
   });
 
+  it('AI 鉴权失败文案提示核对服务商与自定义地址', () => {
+    const entry = ERROR_COPY_MAP['ai.auth_expired'];
+    expect(entry.message).toContain('服务商');
+    expect(entry.message).toContain('地址');
+  });
+
   it('邀请码与换机码文案说明位数与各自有效期', () => {
     const invite = ERROR_COPY_MAP['auth.invite_invalid'];
     expect(invite.message).toContain('8 位');

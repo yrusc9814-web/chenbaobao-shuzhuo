@@ -7,9 +7,11 @@ import type { LibraryBookSummary } from '../../db/library-store';
 import {
   filterLibraryBooks,
   formatReadingProgressPercent,
+  resolveConciseBookIntro,
   selectRecentShelfBooks,
   toBookDetailItem,
   toShelfMorphBook,
+  toVinylShelfBook,
 } from '../view-model';
 
 function makeBook(overrides: Partial<LibraryBookSummary> = {}): LibraryBookSummary {
@@ -63,7 +65,134 @@ describe('formatReadingProgressPercent 与 captionFor（B-02）', () => {
     expect(formatReadingProgressPercent(Number.NaN)).toBe(0);
     const book = makeBook({ progress: 0 });
     expect(toBookDetailItem(book).caption).toBe('共 1 章 · 尚未开读');
-    expect(toShelfMorphBook(book).compactCaption).toBe('1 章 · 未读');
+    expect(toShelfMorphBook(book).compactCaption).toBe('导入 · 未读');
+  });
+
+  it('内置书海报架短文案：两字分类简称打头（未读 / 阅读中 / 已读），完整 caption 不变', () => {
+    const unread = makeBook({
+      packId: 'book-10-guan-jian-dui-hua',
+      chapterCount: 3,
+      progress: 0,
+    });
+    expect(toShelfMorphBook(unread).compactCaption).toBe('沟通 · 未读');
+    expect(toShelfMorphBook(unread).caption).toBe('共 3 章 · 尚未开读');
+    expect(toShelfMorphBook(unread).categoryLabel).toBe('沟通谈判');
+
+    const reading = makeBook({
+      packId: 'book-10-guan-jian-dui-hua',
+      chapterCount: 3,
+      progress: 1555 / 1556,
+    });
+    expect(toShelfMorphBook(reading).compactCaption).toBe('沟通 · 99%');
+
+    const finished = makeBook({
+      packId: 'book-10-guan-jian-dui-hua',
+      chapterCount: 3,
+      progress: 1,
+      readChapterCount: 3,
+    });
+    expect(toShelfMorphBook(finished).compactCaption).toBe('沟通 · 已读');
+  });
+});
+
+describe('resolveConciseBookIntro 精炼简介', () => {
+  it('优先使用一句话定位 subtitle', () => {
+    const intro = resolveConciseBookIntro({
+      subtitle: '  一句定位  ',
+      summary: '更长的摘要第一句。第二句。',
+      chapterCount: 3,
+      paragraphCount: 10,
+      questionCount: 0,
+    });
+    expect(intro).toBe('一句定位');
+  });
+
+  it('无 subtitle 时取 summary 首句，超 48 码点截断为 47 字 + 省略号', () => {
+    expect(
+      resolveConciseBookIntro({
+        summary: '第一句摘要。第二句不该出现。',
+        chapterCount: 3,
+        paragraphCount: 10,
+        questionCount: 0,
+      }),
+    ).toBe('第一句摘要');
+
+    const exact48 = '甲'.repeat(48);
+    expect(
+      resolveConciseBookIntro({
+        summary: exact48,
+        chapterCount: 3,
+        paragraphCount: 10,
+        questionCount: 0,
+      }),
+    ).toBe(exact48);
+
+    expect(
+      resolveConciseBookIntro({
+        summary: '甲'.repeat(60),
+        chapterCount: 3,
+        paragraphCount: 10,
+        questionCount: 0,
+      }),
+    ).toBe(`${'甲'.repeat(47)}…`);
+  });
+
+  it('无 subtitle 与 summary 时回落统计文案', () => {
+    expect(
+      resolveConciseBookIntro({
+        chapterCount: 0,
+        paragraphCount: 0,
+        questionCount: 12,
+      }),
+    ).toBe('纯题包 · 12 道练习题');
+    expect(
+      resolveConciseBookIntro({
+        subtitle: '   ',
+        summary: '   ',
+        chapterCount: 0,
+        paragraphCount: 0,
+        questionCount: 0,
+      }),
+    ).toBe('本地藏书 · 暂无正文');
+    expect(
+      resolveConciseBookIntro({
+        chapterCount: 4,
+        paragraphCount: 120,
+        questionCount: 30,
+      }),
+    ).toBe('4 章 · 120 段 · 30 道题');
+  });
+
+  it('toBookDetailItem：fullSummary 仅在长于 / 不同于 intro 时输出，caption 保持原样', () => {
+    const withFull = makeBook({
+      packId: 'book-10-guan-jian-dui-hua',
+      subtitle: '一句定位',
+      summary: '完整摘要第一句。第二句展开。',
+      chapterCount: 3,
+    });
+    const detail = toBookDetailItem(withFull);
+    expect(detail.intro).toBe('一句定位');
+    expect(detail.fullSummary).toBe('完整摘要第一句。第二句展开。');
+    expect(detail.categoryLabel).toBe('沟通谈判');
+    expect(detail.caption).toBe('共 3 章 · 尚未开读');
+
+    const sameAsIntro = makeBook({
+      subtitle: '一句定位',
+      summary: '  一句定位  ',
+      chapterCount: 3,
+    });
+    expect(toBookDetailItem(sameAsIntro).fullSummary).toBeUndefined();
+
+    const noSummary = makeBook({ subtitle: null, summary: null, chapterCount: 3 });
+    expect(toBookDetailItem(noSummary).fullSummary).toBeUndefined();
+  });
+
+  it('toVinylShelfBook：透传精炼简介与分类标签', () => {
+    const vinyl = toVinylShelfBook(
+      makeBook({ packId: 'book-02-ying-xiang-li', subtitle: '一句定位', chapterCount: 12 }),
+    );
+    expect(vinyl.intro).toBe('一句定位');
+    expect(vinyl.categoryLabel).toBe('说服影响');
   });
 });
 

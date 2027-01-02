@@ -71,9 +71,11 @@ import {
   ROLEPLAY_HISTORY_EMPTY,
   ROLEPLAY_HISTORY_TITLE,
   ROLEPLAY_IMPROVEMENT_LABEL,
+  ROLEPLAY_INITIAL_SCENARIO_LIMIT,
   ROLEPLAY_KEY_MISSING_HINT,
   ROLEPLAY_OPEN_SETTINGS_UNAVAILABLE,
   ROLEPLAY_SCENARIO_EMPTY,
+  formatRoleplayScenarioPickerHeading,
   performLeaveDrillForOrdinary,
   practiceModeLabel,
   questionTypeLabel,
@@ -101,6 +103,7 @@ import {
   roleplaySubmitLabel,
   roleplaySummaryHeadline,
   rubricLines,
+  sliceVisibleRoleplayScenarios,
   subjectiveAnswerHeadline,
   subjectiveScoreLabel,
   summaryDetail,
@@ -1137,6 +1140,7 @@ export function PracticeScreen({
         />
       ) : isRoleplay ? (
         <RoleplayPanel
+          scopeBookId={scopeBookId}
           scenarios={roleplayScenarios}
           summaries={roleplaySummaries}
           session={roleplaySession}
@@ -1356,6 +1360,7 @@ export function PracticeScreen({
  * 输入、AI 点评一律 `<SansText>`（生僻字不落衬线子集）。
  */
 function RoleplayPanel({
+  scopeBookId,
   scenarios,
   summaries,
   session,
@@ -1367,6 +1372,7 @@ function RoleplayPanel({
   onRetrySave,
   onReset,
 }: {
+  readonly scopeBookId: string | null;
   readonly scenarios: readonly RoleplayScenarioItem[];
   readonly summaries: readonly RoleplaySummaryItem[];
   readonly session: RoleplaySessionState | null;
@@ -1380,6 +1386,12 @@ function RoleplayPanel({
 }): React.JSX.Element {
   const { colors } = useTheme();
   const styles = useMemo(() => getThemedStyles(colors), [colors]);
+  /** 情境卡片列表是否已展开全部（切书作用域时自动复位）。 */
+  const [scenariosExpanded, setScenariosExpanded] = useState(false);
+  useEffect(() => {
+    setScenariosExpanded(false);
+  }, [scopeBookId]);
+  const scenarioList = sliceVisibleRoleplayScenarios(scenarios, scenariosExpanded);
   const completed = session !== null && (session.terminal !== null || session.saved !== null);
   const inputState = resolveRoleplayInputState({
     hasAiKey,
@@ -1435,8 +1447,37 @@ function RoleplayPanel({
           </FreeCard>
         </View>
       ) : null}
-      {/* 1. 情境选择区：横向滚动 Chip；空范围给温和文案，不渲染死入口。 */}
-      {scenarios.length === 0 ? (
+      {/* 1. 情境选择区：未开局给卡片化情境列表；已开局收成顶部紧凑切换条。 */}
+      {session !== null ? (
+        <View style={styles.roleplaySwitchBlock}>
+          <SansText variant="meta" style={styles.roleplaySwitchLabel}>
+            换一个情境
+          </SansText>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.roleplayScenarioRowContent}
+            style={styles.roleplayScenarioRow}
+          >
+            {scenarios.map((scenario) => {
+              const selected =
+                session.scenarioId === scenario.scenarioId &&
+                session.bookId === scenario.bookId;
+              return (
+                <Chip
+                  key={`${scenario.bookId}\u0000${scenario.scenarioId}`}
+                  label={roleplayScenarioChipLabel(scenario)}
+                  surface="paper"
+                  selected={selected}
+                  onPress={() => {
+                    onStartScenario(scenario);
+                  }}
+                />
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : scenarios.length === 0 ? (
         <View style={styles.roleplayEmptyWrap}>
           <FreeCard>
             <SansText variant="body" style={styles.roleplayEmptyBody}>
@@ -1445,29 +1486,58 @@ function RoleplayPanel({
           </FreeCard>
         </View>
       ) : (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.roleplayScenarioRowContent}
-          style={styles.roleplayScenarioRow}
-        >
-          {scenarios.map((scenario) => {
-            const selected =
-              session?.scenarioId === scenario.scenarioId &&
-              session?.bookId === scenario.bookId;
-            return (
-              <Chip
-                key={`${scenario.bookId}\u0000${scenario.scenarioId}`}
-                label={roleplayScenarioChipLabel(scenario)}
-                surface="paper"
-                selected={selected}
+        <View style={styles.roleplayScenarioPicker}>
+          <SansText variant="meta" style={styles.roleplayScenarioPickerHeading}>
+            {formatRoleplayScenarioPickerHeading(scenarios.length)}
+          </SansText>
+          {scenarioList.visible.map((scenario) => (
+            <FreeCard
+              key={`${scenario.bookId}\u0000${scenario.scenarioId}`}
+              style={styles.roleplayScenarioCard}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={roleplayScenarioChipLabel(scenario)}
                 onPress={() => {
                   onStartScenario(scenario);
                 }}
+                style={styles.roleplayScenarioCardPress}
+              >
+                <SansText variant="meta" style={styles.roleplayScenarioCardBook}>
+                  {scenario.source === 'card_fallback'
+                    ? `《${scenario.bookTitle}》 · ${roleplayScenarioSourceLabel(scenario.source)}`
+                    : `《${scenario.bookTitle}》`}
+                </SansText>
+                <SerifText variant="name" style={styles.roleplayScenarioCardTitle}>
+                  {scenario.title}
+                </SerifText>
+                <SansText
+                  variant="body"
+                  numberOfLines={2}
+                  style={styles.roleplayScenarioCardContext}
+                >
+                  {scenario.context}
+                </SansText>
+                <SansText variant="link" style={{ color: colors.link }}>{hasAiKey === false ? '预览情境' : '开始对练'}</SansText>
+              </Pressable>
+            </FreeCard>
+          ))}
+          {scenarios.length > ROLEPLAY_INITIAL_SCENARIO_LIMIT ? (
+            <View style={styles.roleplayScenarioExpandRow}>
+              <QuietCapsule
+                size="small"
+                surface="felt"
+                label={scenariosExpanded ? '收起部分情境' : `展开全部 ${scenarios.length} 个情境`}
+                accessibilityLabel={
+                  scenariosExpanded ? '收起部分情境' : `展开全部 ${scenarios.length} 个情境`
+                }
+                onPress={() => {
+                  setScenariosExpanded((previous) => !previous);
+                }}
               />
-            );
-          })}
-        </ScrollView>
+            </View>
+          ) : null}
+        </View>
       )}
 
       {/* 2. 当前情境卡（开局后出现）。 */}
@@ -1673,13 +1743,9 @@ function RoleplayPanel({
           {ROLEPLAY_HISTORY_TITLE}
         </SansText>
         {summaries.length === 0 ? (
-          <View style={styles.roleplayEmptyWrap}>
-            <FreeCard>
-              <SansText variant="body" style={styles.roleplayEmptyBody}>
-                {ROLEPLAY_HISTORY_EMPTY}
-              </SansText>
-            </FreeCard>
-          </View>
+          <SansText variant="meta" style={styles.roleplayHistoryEmptyQuiet}>
+            {ROLEPLAY_HISTORY_EMPTY}
+          </SansText>
         ) : (
           summaries.map((item) => (
             <FreeCard key={item.clientEventId}>
@@ -2846,6 +2912,41 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     columnGap: 8,
     alignItems: 'center',
   },
+  roleplaySwitchBlock: {
+    rowGap: 6,
+  },
+  roleplaySwitchLabel: {
+    paddingHorizontal: 16,
+    color: colors.onBaize2,
+  },
+  roleplayScenarioPicker: {
+    rowGap: 8,
+  },
+  roleplayScenarioPickerHeading: {
+    paddingHorizontal: 16,
+    color: colors.onBaize2,
+  },
+  roleplayScenarioCard: {
+    paddingVertical: 14,
+  },
+  roleplayScenarioCardPress: {
+    minHeight: 48,
+  },
+  roleplayScenarioCardBook: {
+    color: colors.ink2,
+  },
+  roleplayScenarioCardTitle: {
+    marginTop: 4,
+    color: colors.ink,
+  },
+  roleplayScenarioCardContext: {
+    marginTop: 6,
+    color: colors.ink2,
+  },
+  roleplayScenarioExpandRow: {
+    paddingHorizontal: 16,
+    alignItems: 'flex-start',
+  },
   roleplayEmptyWrap: {
     paddingHorizontal: 0,
   },
@@ -2941,7 +3042,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     rowGap: 2,
   },
   roleplayKeyMissingHint: {
-    color: colors.ink3,
+    color: colors.ink2,
   },
   roleplayReviewTitle: {
     marginTop: 8,
@@ -2974,6 +3075,10 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     paddingBottom: 8,
   },
   roleplayHistoryTitle: {
+    color: colors.onBaize2,
+  },
+  roleplayHistoryEmptyQuiet: {
+    paddingHorizontal: 16,
     color: colors.onBaize2,
   },
   roleplayHistoryItemTitle: {

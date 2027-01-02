@@ -1,9 +1,17 @@
 import { Platform } from 'react-native';
 
+/** 原生主题揭幕方向：expand 入夜（浅→深）向外漫开；shrink 回昼（深→浅）向按钮收拢。 */
+export type ThemeRevealDirection = 'expand' | 'shrink';
+
 /** 原生主题揭幕模块接口（Android：com.glint.themereveal.GlintThemeRevealModule）。 */
 export interface GlintThemeRevealNativeModule {
   captureCurrentWindow(): Promise<boolean>;
-  startReveal(originXDp: number, originYDp: number, durationMs: number): Promise<boolean>;
+  startReveal(
+    originXDp: number,
+    originYDp: number,
+    durationMs: number,
+    direction?: string,
+  ): Promise<boolean>;
   cancelReveal(): void;
 }
 
@@ -51,18 +59,19 @@ export async function captureThemeRevealSnapshot(): Promise<boolean> {
   }
 }
 
-/** 以点击坐标（dp）为圆心播放揭幕动画；失败或无原生模块时返回 false。 */
+/** 以点击坐标（dp）为圆心播放双向揭幕动画；失败或无原生模块时返回 false。 */
 export async function startThemeReveal(
   originX: number,
   originY: number,
-  durationMs: number = 350,
+  durationMs: number = 520,
+  direction: ThemeRevealDirection = 'expand',
 ): Promise<boolean> {
   const native = loadNativeModule();
   if (!native) {
     return false;
   }
   try {
-    return await native.startReveal(originX, originY, durationMs);
+    return await native.startReveal(originX, originY, durationMs, direction);
   } catch {
     return false;
   }

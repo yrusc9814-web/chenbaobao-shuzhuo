@@ -159,8 +159,8 @@ export const ERROR_COPY_MAP: Record<ErrorCode, ErrorCopyEntry> = {
   'ai.auth_expired': {
     code: 'ai.auth_expired',
     category: 'ai',
-    title: '授权失效了',
-    message: '授权好像过期了，需要重新填写一次密钥，填好就能继续用。',
+    title: '密钥未通过验证',
+    message: '密钥可能填错或已过期，也请确认所选服务商和自定义地址与该密钥一致。',
     actionLabel: '重新填写',
     recoverable: true,
   },

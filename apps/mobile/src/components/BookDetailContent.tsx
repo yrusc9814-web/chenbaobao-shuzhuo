@@ -66,6 +66,10 @@ export interface BookDetailItem {
   readonly notesCount?: number;
   /** 一句话简介。 */
   readonly intro: string;
+  /** 中文分类标签（可选）。 */
+  readonly categoryLabel?: string;
+  /** 完整简介：仅优先于精炼简介时展示（长于 / 不同于 `intro`），可展开阅读。 */
+  readonly fullSummary?: string;
   /** 试读节选文案。 */
   readonly excerpt: string;
   readonly hue: PosterHue;
@@ -126,6 +130,15 @@ export {
   type BookRemovalConfirmCopy,
 } from './book-removal-copy';
 
+/** 详情页底部主阅读按钮文案：有阅读进度（> 0）显示「继续阅读」，否则显示「开始阅读」。 */
+export function resolveBookPrimaryReadLabel(
+  progress: number | undefined,
+): '开始阅读' | '继续阅读' {
+  return typeof progress === 'number' && Number.isFinite(progress) && progress > 0
+    ? '继续阅读'
+    : '开始阅读';
+}
+
 /**
  * 书籍详情内容主体。
  *
@@ -159,6 +172,16 @@ export function BookDetailContent({
   const highlights = stats?.highlightCount ?? book.notesCount ?? 0;
   const chapters = book.chapters ?? [];
   const pack = book.pack ?? null;
+  const trimmedFullSummary =
+    typeof book.fullSummary === 'string' ? book.fullSummary.trim() : '';
+  const hasFullSummary =
+    trimmedFullSummary.length > 0 && trimmedFullSummary !== book.intro.trim();
+
+  /** 完整简介展开态：默认收起，切换书籍自动复位。 */
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  useEffect(() => {
+    setSummaryExpanded(false);
+  }, [book.bookId]);
 
   /** 移除二次确认：仅在本页题包卡下方原地展开，不弹新层、不嵌套 Pressable。 */
   const [removalPreview, setRemovalPreview] = useState<BookRemovalPreview | null>(null);
@@ -340,7 +363,7 @@ export function BookDetailContent({
         // KeyCapsule 是 stretch 高度，必须用纵向堆叠而非单个容器。
         <View style={styles.actions}>
           <KeyCapsule
-            label="继续阅读"
+            label={resolveBookPrimaryReadLabel(book.progress)}
             onPress={() => {
               onStartReading?.(book);
             }}
@@ -369,13 +392,39 @@ export function BookDetailContent({
               {book.title}
             </SerifText>
             <SansText variant="meta" numberOfLines={1} style={styles.meta}>
-              {`${book.author} · ${book.caption}`}
+              {book.categoryLabel
+                ? `${book.categoryLabel} · ${book.author} · ${book.caption}`
+                : `${book.author} · ${book.caption}`}
             </SansText>
             <SansText variant="body" numberOfLines={2} style={styles.intro}>
               {book.intro}
             </SansText>
           </View>
         </View>
+        {hasFullSummary ? (
+          <View style={styles.summarySection}>
+            {summaryExpanded ? (
+              <SansText variant="body" style={styles.fullSummaryText}>
+                {trimmedFullSummary}
+              </SansText>
+            ) : null}
+            <Pressable
+              onPress={() => {
+                setSummaryExpanded((previous) => !previous);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={summaryExpanded ? '收起完整简介' : '展开完整简介'}
+              style={({ pressed }) => [
+                styles.summaryToggle,
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText variant="link" style={{ color: colors.link }}>
+                {summaryExpanded ? '收起' : '展开完整简介'}
+              </SansText>
+            </Pressable>
+          </View>
+        ) : null}
         <Hairline style={styles.cardDivider} />
         <FactTrio
           items={[
@@ -631,6 +680,19 @@ function createStyles(colors: ThemeColors) {
   },
   intro: {
     color: colors.ink2,
+  },
+  /** 完整简介展开区：卡片全宽，独立的展开 / 收起按键（不嵌套任何 Pressable）。 */
+  summarySection: {
+    marginTop: 4,
+  },
+  fullSummaryText: {
+    color: colors.ink2,
+  },
+  summaryToggle: {
+    minWidth: 48,
+    minHeight: 48,
+    justifyContent: 'center',
+    alignSelf: 'flex-start',
   },
   cardDivider: {
     marginVertical: 10,

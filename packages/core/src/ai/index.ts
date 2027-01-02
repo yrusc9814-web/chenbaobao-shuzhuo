@@ -30,6 +30,7 @@ export type {
   AiFetchLike,
   AiFetchRequestInit,
   AiFetchResponse,
+  AiModelDescriptor,
   AiProvider,
   PassageCompanionInput,
   PassageCompanionResult,
@@ -43,7 +44,23 @@ export type {
   SubjectiveGradeInput,
   SubjectiveGradeResult,
 } from './types';
-export { buildAiRequest, extractAiResponseText, performAiRequest, resolveHostAiFetch } from './adapters';
+export {
+  buildAiModelsRequest,
+  buildAiRequest,
+  extractAiModelsList,
+  extractAiResponseText,
+  MAX_AI_MODEL_DISPLAY_NAME_CHARS,
+  MAX_AI_MODEL_ID_CHARS,
+  MAX_AI_MODELS_LIST_ITEMS,
+  performAiRequest,
+  resolveHostAiFetch,
+} from './adapters';
 export type { AiHttpRequest, AiPromptPair } from './adapters';
-export { createAiClient, extractAiJsonPayload, formatSafeAiErrorLog } from './client';
+export {
+  createAiClient,
+  extractAiJsonPayload,
+  formatSafeAiErrorLog,
+  listAiModels,
+  MAX_AI_MODELS_RESPONSE_CHARS,
+} from './client';
 export type { AiClient } from './client';

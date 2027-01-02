@@ -44,7 +44,7 @@ export interface BackPriorityHandlers {
   readonly exitReader: () => void;
   readonly closeBookDetail: () => void;
   readonly backToTodayTab: () => void;
-  /** 弹出「再按一次返回退出书见」提示。 */
+  /** 弹出「再按一次返回退出陈饱饱书桌」提示。 */
   readonly promptExitAgain: () => void;
   /** 真正退出 App（内部调用 `BackHandler.exitApp()`）。 */
   readonly exitApp: () => void;

@@ -18,7 +18,13 @@
  *
  * 平台红线：不触碰 `node:*` / `Buffer` / `process` / DOM / Node 类型。
  */
-import { buildAiRequest, extractAiResponseText, performAiRequest } from './adapters';
+import {
+  buildAiModelsRequest,
+  buildAiRequest,
+  extractAiModelsList,
+  extractAiResponseText,
+  performAiRequest,
+} from './adapters';
 import type { AiPromptPair } from './adapters';
 import {
   passageCompanionResultSchema,
@@ -33,6 +39,7 @@ import {
 import type {
   AiClientConfig,
   AiClientPublicConfig,
+  AiModelDescriptor,
   PassageCompanionInput,
   PassageCompanionResult,
   ResolvedAiConfig,
@@ -41,6 +48,9 @@ import type {
   SubjectiveGradeInput,
   SubjectiveGradeResult,
 } from './types';
+
+/** 模型列表响应体最大字符数（超限直接判 `ai.parse_failed`，防止巨型响应拖垮解析）。 */
+export const MAX_AI_MODELS_RESPONSE_CHARS = 1_048_576;
 
 /** AI 客户端：只读配置快照 + 3 个按需场景方法。 */
 export interface AiClient {
@@ -158,6 +168,37 @@ export function formatSafeAiErrorLog(error: unknown): string {
     return `[ai] provider=${error.provider} code=${error.code} status=${status} retryable=${error.retryable}`;
   }
   return '[ai] provider=unknown code=ai.network status=- retryable=false';
+}
+
+/**
+ * 拉取当前配置对应厂商的可用模型列表（零 Node / DOM 依赖）。
+ *
+ * 缺 Key 在发请求前抛 `ai.key_missing`；HTTP 状态映射与超时 / 取消沿用
+ * `performAiRequest`（429 → `ai.too_busy`）；响应体不是合法 JSON 或结构不符
+ * 一律抛 `ai.parse_failed`（不泄露上游原始内容）。
+ */
+export async function listAiModels(
+  config: AiClientConfig,
+): Promise<readonly AiModelDescriptor[]> {
+  const resolved = resolveAiConfig(config);
+  const request = buildAiModelsRequest(resolved);
+  const raw = await performAiRequest(resolved, request);
+  if (raw.length > MAX_AI_MODELS_RESPONSE_CHARS) {
+    throw new AiClientError('ai.parse_failed', resolved.provider);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new AiClientError('ai.parse_failed', resolved.provider);
+  }
+
+  const models = extractAiModelsList(resolved, parsed);
+  if (models === null) {
+    throw new AiClientError('ai.parse_failed', resolved.provider);
+  }
+  return models;
 }
 
 /* ------------------------------------------------------------------ */

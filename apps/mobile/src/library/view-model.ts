@@ -21,6 +21,7 @@ import {
   type CloudPackLocalBook,
   type CloudPackManifestEntry,
 } from '../sync';
+import { resolveBookCategory } from './book-categories';
 import type { CloudPackViewItem } from './types';
 
 /**
@@ -125,10 +126,38 @@ function captionFor(book: LibraryBookSummary): string {
   return `读了 ${percent}%`;
 }
 
-/** 一句话简介：优先真实 summary，其次由统计生成。 */
-function introFor(book: LibraryBookSummary): string {
-  if (book.summary !== null && book.summary.trim().length > 0) {
-    return book.summary.trim();
+/** 简介句末标点（含换行）：用于从长摘要切出第一句。 */
+const SUMMARY_SENTENCE_SPLIT = /[。！？!?；;\r\n]+/;
+/** 精炼简介的最大码点数。 */
+const CONCISE_INTRO_MAX_CHARS = 48;
+
+/**
+ * 精炼简介（1–2 句）：
+ * 1. 优先一句话定位 `subtitle`（21 内置 + 9 云端均已有 15–34 字）；
+ * 2. 无 `subtitle` 时取 `summary` 首句，超 48 码点截断为前 47 字 + `…`；
+ * 3. 两者皆空时回落统计文案（纯题包看题量，有正文看章 / 段 / 题量）。
+ */
+export function resolveConciseBookIntro(book: {
+  readonly subtitle?: string | null;
+  readonly summary?: string | null;
+  readonly chapterCount: number;
+  readonly paragraphCount: number;
+  readonly questionCount: number;
+}): string {
+  if (typeof book.subtitle === 'string' && book.subtitle.trim().length > 0) {
+    return book.subtitle.trim();
+  }
+  if (typeof book.summary === 'string' && book.summary.trim().length > 0) {
+    const trimmedSummary = book.summary.trim();
+    const firstNonEmpty = trimmedSummary
+      .split(SUMMARY_SENTENCE_SPLIT)
+      .map((part) => part.trim())
+      .find((part) => part.length > 0);
+    const sentence = firstNonEmpty ?? trimmedSummary;
+    const chars = Array.from(sentence);
+    return chars.length > CONCISE_INTRO_MAX_CHARS
+      ? `${chars.slice(0, CONCISE_INTRO_MAX_CHARS - 1).join('')}…`
+      : sentence;
   }
   if (book.chapterCount === 0) {
     return book.questionCount > 0
@@ -144,13 +173,20 @@ function introFor(book: LibraryBookSummary): string {
 
 /** 汇总 → 详情页基础数据（章节与题包由 `withBookDetail` 补齐）。 */
 export function toBookDetailItem(book: LibraryBookSummary): BookDetailItem {
+  const category = resolveBookCategory(book.packId);
+  const intro = resolveConciseBookIntro(book);
+  const trimmedSummary = typeof book.summary === 'string' ? book.summary.trim() : '';
+  const fullSummary =
+    trimmedSummary.length > 0 && trimmedSummary !== intro ? trimmedSummary : undefined;
   return {
     bookId: book.id,
     title: book.title,
     author: book.author,
     progress: book.progress,
     caption: captionFor(book),
-    intro: introFor(book),
+    intro,
+    categoryLabel: category.label,
+    ...(fullSummary === undefined ? {} : { fullSummary }),
     excerpt: book.excerpt,
     hue: book.hue,
     motif: book.motif,
@@ -196,7 +232,8 @@ export function toVinylShelfBook(book: LibraryBookSummary): VinylShelfBook {
     title: book.title,
     author: book.author,
     progress: book.progress,
-    intro: introFor(book),
+    intro: resolveConciseBookIntro(book),
+    categoryLabel: resolveBookCategory(book.packId).label,
     hue: book.hue,
     motif: book.motif,
   };
@@ -205,17 +242,27 @@ export function toVinylShelfBook(book: LibraryBookSummary): VinylShelfBook {
 /** 汇总 → 海报架 / 详单条目。 */
 export function toShelfMorphBook(book: LibraryBookSummary): ShelfMorphBook {
   const percent = formatReadingProgressPercent(book.progress);
-  // 四列海报架窄列专用文案：未读且有正文时给更短的一句，避免「共 N 章 · 尚未开读」被截断；
-  // 其余状态（纯题包 / 已读 / 阅读中）回落完整 `caption`，详单与单书详情不受影响。
-  const compactCaption =
-    percent <= 0 && book.chapterCount > 0 ? `${book.chapterCount} 章 · 未读` : undefined;
+  const category = resolveBookCategory(book.packId);
+  const short = category.shortLabel;
+  // 四列海报架窄列专用文案：两字分类简称打头（`沟通 · 未读`），
+  // 在 360dp 四列里不再被截断；单书详情 / 通栏详单的完整 `caption` 保持不变。
+  let compactCaption = `${short} · ${percent}%`;
+  if (book.chapterCount === 0 && book.questionCount > 0) {
+    compactCaption = `${short} · ${book.masteredQuestionCount}/${book.questionCount}题`;
+  } else if (book.progress >= 1) {
+    compactCaption = `${short} · 已读`;
+  } else if (percent <= 0) {
+    compactCaption = `${short} · 未读`;
+  }
   return {
     bookId: book.id,
     title: book.title,
     author: book.author,
     progress: book.progress,
     caption: captionFor(book),
-    ...(compactCaption === undefined ? {} : { compactCaption }),
+    compactCaption,
+    categoryLabel: category.label,
+    intro: resolveConciseBookIntro(book),
     hue: book.hue,
     motif: book.motif,
   };
